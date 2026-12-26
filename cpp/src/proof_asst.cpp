@@ -1,0 +1,2121 @@
+#include "proof_asst.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "compress.hpp"
+#include "str_util.hpp"
+
+namespace mm {
+
+namespace {
+
+constexpr long kMatchLimit = 100;
+constexpr long kProveFloatMaxDepth = 40;
+constexpr long kMaxGrowthFactor = 2;
+
+inline bool spansEqual(std::span<const TokenId> a, std::span<const TokenId> b) noexcept {
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+
+inline bool hasDummyVarToken(std::span<const TokenId> m, TokenId numMathTokens) noexcept {
+  for (TokenId tok : m) {
+    if (tok > numMathTokens) return true;
+  }
+  return false;
+}
+
+inline void replaceAllToken(MathString& str, TokenId targetTok,
+                            std::span<const TokenId> replacement,
+                            long& numSubs, bool& stepChanged) {
+  std::size_t hits = 0;
+  for (TokenId tok : str) {
+    if (tok == targetTok) ++hits;
+  }
+  if (hits == 0) return;
+
+  MathString out;
+  out.reserve(str.size() + hits * (replacement.size() > 0 ? replacement.size() - 1 : 0));
+  for (TokenId tok : str) {
+    if (tok == targetTok) {
+      out.insert(out.end(), replacement.begin(), replacement.end());
+    } else {
+      out.push_back(tok);
+    }
+  }
+  str = std::move(out);
+  numSubs += static_cast<long>(hits);
+  stepChanged = true;
+}
+
+}  // namespace
+
+ProofAssistant::ProofAssistant(Database& db, Parser& parser, Verifier& verifier,
+                               Unifier& unifier, ConsoleIO& io)
+    : inDiffMathboxesFn([](StmtId, StmtId) { return false; }),
+      getMathboxUserFn([](StmtId) { return std::string{}; }),
+      db_(db),
+      parser_(parser),
+      verifier_(verifier),
+      unifier_(unifier),
+      io_(io) {}
+
+void ProofAssistant::resetAll() {
+  pip.clear();
+  undoStack.clear();
+  undoPos = -1;
+  undoOverflowed_ = false;
+  undoAborted_ = false;
+  proofChangedFlag = false;
+  pipDummyVars = 0;
+  pfDepth_ = 0;
+  pfTrials_ = 0;
+  pfMaxDepthExceeded_ = false;
+  qmfMark_.clear();
+  qmfGen_ = 1;
+  newVarMark_.clear();
+  newVarGen_ = 1;
+}
+
+bool ProofAssistant::lacksDummyVarMapping(StmtId stmtNum) const noexcept {
+  if (stmtNum < 1 || stmtNum > db_.numStatements) return true;
+  const Statement& s = db_.statements[static_cast<std::size_t>(stmtNum)];
+  if (s.hasVarWithoutHyp) return true;
+  for (StmtId hyp : db_.reqHypSpan(stmtNum)) {
+    if (hyp < 1 || hyp > db_.numStatements) return true;
+    if (db_.statements[static_cast<std::size_t>(hyp)].hasVarWithoutHyp) return true;
+  }
+  return false;
+}
+
+void ProofAssistant::mapReqVarsToDummyVars(StmtId stmtNum, long numVars) {
+  if (numVars + pipDummyVars > db_.dummyVars) {
+    declareDummyVars(numVars + pipDummyVars - db_.dummyVars);
+  }
+  const auto reqVars = db_.reqVarSpan(stmtNum);
+  const long count = std::min<long>(numVars, static_cast<long>(reqVars.size()));
+  for (long var = 0; var < count; ++var) {
+    const TokenId vTok = reqVars[static_cast<std::size_t>(var)];
+    if (vTok >= 0 && static_cast<std::size_t>(vTok) < db_.mathTokens.size()) {
+      db_.mathTokens[static_cast<std::size_t>(vTok)].tmp =
+          db_.dummyVarBase + 1 + pipDummyVars + var;
+    }
+  }
+}
+
+void ProofAssistant::applyDummyMap(MathString& tokens) const {
+  const std::size_t nToks = db_.mathTokens.size();
+  for (TokenId& sym : tokens) {
+    if (sym >= 0 && static_cast<std::size_t>(sym) < nToks &&
+        db_.mathTokens[static_cast<std::size_t>(sym)].tokenType == kTokVar) {
+      sym = db_.mathTokens[static_cast<std::size_t>(sym)].tmp;
+    }
+  }
+}
+
+void ProofAssistant::declareDummyVars(TokenId numNewVars) {
+  db_.declareDummyVars(numNewVars);
+}
+
+void ProofAssistant::interactiveMatch(long step, long maxEssential) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.proof.size()) return;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+
+  io_.printLongLine(
+      "Step " + std::to_string(step + 1) + ":  " + db_.cvtMToString(pip.target[uStep]),
+      "  ", " ");
+  if (!pip.user[uStep].empty()) {
+    io_.printLongLine(
+        "Step " + std::to_string(step + 1) + "(user):  " + db_.cvtMToString(pip.user[uStep]),
+        "  ", " ");
+  }
+
+  const StmtId proveStmt = db_.proveStatement;
+  std::vector<StmtId> matchList;
+  std::vector<StmtId> timeoutList;
+
+  for (StmtId stmt = 1; stmt < proveStmt && stmt <= db_.numStatements; ++stmt) {
+    const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+    if (type != kStmtE && type != kStmtF && type != kStmtA && type != kStmtP) continue;
+
+    if (maxEssential != -1) {
+      long essHypCount = 0;
+      for (StmtId hyp : db_.reqHypSpan(stmt)) {
+        if (hyp >= 1 && hyp <= db_.numStatements &&
+            db_.statements[static_cast<std::size_t>(hyp)].type == kStmtE) {
+          ++essHypCount;
+          if (essHypCount > maxEssential) break;
+        }
+      }
+      if (essHypCount > maxEssential) continue;
+    }
+
+    const char unifFlag = checkStmtMatch(stmt, step);
+    if (unifFlag == 1) {
+      matchList.push_back(stmt);
+    } else if (unifFlag == 2) {
+      timeoutList.push_back(stmt);
+    }
+  }
+
+  if (matchList.empty() && timeoutList.empty()) {
+    io_.print("No statements match step %ld.  The proof has an error.\n", step + 1);
+    return;
+  }
+
+  if (static_cast<long>(matchList.size()) > kMatchLimit) {
+    const std::string prompt = "There are " + std::to_string(matchList.size()) +
+                               " matches for step " + std::to_string(step + 1) +
+                               ".  View them (Y, N) <N>? ";
+    const std::string ans = io_.cmdInput1(prompt);
+    if (ans.empty() || (ans[0] != 'Y' && ans[0] != 'y')) {
+      return;
+    }
+  }
+
+  const std::string matchStr = db_.cvtRToString(matchList, false, 0, io_);
+  const std::string timeoutStr = db_.cvtRToString(timeoutList, false, 0, io_);
+
+  io_.printLongLine(
+      "Step " + std::to_string(step + 1) + " matches statements:  " + matchStr,
+      "  ", " ");
+  if (!timeoutList.empty()) {
+    io_.printLongLine(
+        "In addition, there were unification timeouts with the following steps, "
+        "which may or may not match:  " +
+            timeoutStr,
+        "  ", " ");
+  }
+
+  StmtId chosenStmt = 0;
+  if (matchList.size() == 1 && timeoutList.empty() && maxEssential == -1) {
+    chosenStmt = matchList[0];
+    io_.print("Step %ld was assigned statement %s since it is the only match.\n",
+              step + 1, db_.stmtMeta[static_cast<std::size_t>(chosenStmt)].labelName.c_str());
+  } else {
+    const std::string choices = " " + matchStr + " " + timeoutStr + " ";
+    std::string ans;
+    while (true) {
+      const std::string prompt = "What statement to select for step " +
+                                 std::to_string(step + 1) + " (<return> to bypass)? ";
+      ans = io_.cmdInput1(prompt);
+      if (ans.empty()) return;
+
+      bool found = false;
+      if (instr(1, choices, " " + ans + " ") != 0) {
+        for (StmtId st : matchList) {
+          if (db_.stmtMeta[static_cast<std::size_t>(st)].labelName == ans) {
+            chosenStmt = st;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          for (StmtId st : timeoutList) {
+            if (db_.stmtMeta[static_cast<std::size_t>(st)].labelName == ans) {
+              chosenStmt = st;
+              found = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!found) {
+        io_.print("\"%s\" is not one of the choices.  Try again.\n", ans.c_str());
+      } else {
+        break;
+      }
+    }
+    io_.print("Step %ld was assigned statement %s.\n",
+              step + 1, db_.stmtMeta[static_cast<std::size_t>(chosenStmt)].labelName.c_str());
+  }
+
+  assignStatement(chosenStmt, step);
+  proofChangedFlag = true;
+}
+
+void ProofAssistant::assignStatement(StmtId statemNum, long step) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.proof.size()) return;
+  if (statemNum < 1 || statemNum > db_.numStatements) return;
+  if (pip.proof[static_cast<std::size_t>(step)] != kProofUnknown) {
+    io_.bug(1802);
+    return;
+  }
+
+  const std::size_t numHyps = db_.reqHypSpan(statemNum).size();
+  ProofString hypList(numHyps + 1, kProofUnknown);
+  hypList[numHyps] = statemNum;
+  addSubProof(hypList, step);
+  initStep(step + static_cast<long>(numHyps));
+}
+
+ProofString ProofAssistant::proveByReplacement(StmtId prfStmt,
+                                               long prfStep,
+                                               bool noDistinct,
+                                               bool dummyVarFlag,
+                                               bool searchMethod,
+                                               long improveDepth,
+                                               int overrideFlag,
+                                               bool mathboxFlag) {
+  if (prfStmt < 1 || prfStmt > db_.numStatements) return {};
+  if (prfStep < 0 || static_cast<std::size_t>(prfStep) >= pip.target.size()) return {};
+
+  const std::span<const TokenId> prfMath = pip.target[static_cast<std::size_t>(prfStep)];
+  if (prfMath.empty()) return {};
+
+  for (StmtId trialStmt = 1; trialStmt < prfStmt; ++trialStmt) {
+    if (quickMatchFilter(trialStmt, prfMath, dummyVarFlag) == 0) continue;
+
+    if (overrideFlag == 0 && db_.getMarkupFlag(trialStmt, kMarkupUsageDiscouraged)) {
+      continue;
+    }
+
+    if (!mathboxFlag && inDiffMathboxesFn && inDiffMathboxesFn(trialStmt, prfStmt)) {
+      continue;
+    }
+
+    if (noDistinct && !db_.reqDisjASpan(trialStmt).empty()) {
+      continue;
+    }
+
+    ProofString trialPrf = replaceStatement(trialStmt, prfStep, prfStmt,
+                                            false,  // scan whole proof
+                                            noDistinct, searchMethod, improveDepth,
+                                            overrideFlag, mathboxFlag);
+    if (!trialPrf.empty()) {
+      if (overrideFlag == 1 && db_.getMarkupFlag(trialStmt, kMarkupUsageDiscouraged)) {
+        io_.print(">>> ?Warning: Overriding discouraged usage of statement \"%s\".\n",
+                  db_.stmtMeta[static_cast<std::size_t>(trialStmt)].labelName.c_str());
+      }
+      return trialPrf;
+    }
+  }
+  return {};
+}
+
+ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
+                                             long prfStep,
+                                             StmtId provStmtNum,
+                                             bool subProofFlag,
+                                             bool noDistinct,
+                                             bool searchMethod,
+                                             long improveDepth,
+                                             int overrideFlag,
+                                             bool mathboxFlag) {
+  if (replStatemNum < 1 || replStatemNum > db_.numStatements) return {};
+  if (provStmtNum < 1 || provStmtNum > db_.numStatements) return {};
+  if (prfStep < 0 || static_cast<std::size_t>(prfStep) >= pip.proof.size()) return {};
+
+  if (overrideFlag == 0 && db_.getMarkupFlag(replStatemNum, kMarkupUsageDiscouraged)) {
+    io_.bug(1868);
+  }
+
+  const std::span<const TokenId> prfMath = pip.target[static_cast<std::size_t>(prfStep)];
+  if (prfMath.empty()) return {};
+
+  long scanUpperBound = 0;
+  long scanLowerBound = 0;
+  if (subProofFlag) {
+    const long subPfLen = subproofLen(pip.proof, prfStep);
+    scanUpperBound = prfStep;
+    scanLowerBound = scanUpperBound - subPfLen + 1;
+  } else {
+    scanUpperBound = static_cast<long>(pip.proof.size()) - 1;
+    scanLowerBound = 0;
+  }
+
+  const char replType = db_.statements[static_cast<std::size_t>(replStatemNum)].type;
+  if (replType != kStmtA && replType != kStmtP) {
+    io_.bug(1822);
+    return {};
+  }
+
+  if (lacksDummyVarMapping(replStatemNum)) return {};
+
+  const auto replReqHyps = db_.reqHypSpan(replStatemNum);
+  const long schReqHyps = static_cast<long>(replReqHyps.size());
+  const std::size_t uSchReqHyps = static_cast<std::size_t>(schReqHyps);
+  const long reqVars = static_cast<long>(db_.reqVarSpan(replStatemNum).size());
+
+  const auto replStmtScheme = db_.mathSpan(replStatemNum);
+  MathString scheme(replStmtScheme.begin(), replStmtScheme.end());
+  mapReqVarsToDummyVars(replStatemNum, reqVars);
+  applyDummyMap(scheme);
+
+  std::vector<MathString> hypList(uSchReqHyps);
+  std::vector<long> hypSortMap(uSchReqHyps);
+  std::vector<ProofString> hypProofList(uSchReqHyps);
+
+  for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+    const std::size_t uHyp = static_cast<std::size_t>(hyp);
+    const auto hSpan = db_.mathSpan(replReqHyps[uHyp]);
+    hypList[uHyp].assign(hSpan.begin(), hSpan.end());
+    applyDummyMap(hypList[uHyp]);
+    hypSortMap[uHyp] = hyp;
+  }
+
+  // Move all $e hypotheses to the front.
+  long schEHyps = 0;
+  for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+    const StmtId hStmt = replReqHyps[static_cast<std::size_t>(hypSortMap[static_cast<std::size_t>(hyp)])];
+    if (db_.statements[static_cast<std::size_t>(hStmt)].type == kStmtE) {
+      std::swap(hypSortMap[static_cast<std::size_t>(hyp)],
+                hypSortMap[static_cast<std::size_t>(schEHyps)]);
+      ++schEHyps;
+    }
+  }
+
+  // Sort $e hypotheses by decreasing length for early rejection.
+  for (long hyp = 0; hyp < schEHyps; ++hyp) {
+    for (long i = hyp + 1; i < schEHyps; ++i) {
+      if (hypList[static_cast<std::size_t>(hypSortMap[static_cast<std::size_t>(i)])].size() >
+          hypList[static_cast<std::size_t>(hypSortMap[static_cast<std::size_t>(hyp)])].size()) {
+        std::swap(hypSortMap[static_cast<std::size_t>(hyp)],
+                  hypSortMap[static_cast<std::size_t>(i)]);
+      }
+    }
+  }
+
+  std::string indepKnownSteps;
+  if (!subProofFlag) {
+    indepKnownSteps = getIndepKnownSteps(provStmtNum, prfStep);
+  }
+
+  enum class HypReEntry : uint8_t {
+    Fresh = 1,
+    ReEntry = 2,
+    FromProveFloat = 3,
+  };
+
+  std::vector<UnifyState> hypStateVectorList(uSchReqHyps);
+  std::vector<HypReEntry> hypReEntryFlagList(uSchReqHyps, HypReEntry::Fresh);
+  std::vector<long> hypStepList(uSchReqHyps, 0);
+  std::vector<MathString> hypMakeSubstList(uSchReqHyps);
+  std::vector<uint8_t> hasFloatingProof(uSchReqHyps, 0);
+  std::vector<uint8_t> tryFloatingProofLater(uSchReqHyps, 0);
+
+  UnifyState stateVector;
+  unifier_.unifTrialCount = 1;
+  bool reEntryFlag = false;
+
+  const auto provReqHyps = db_.reqHypSpan(provStmtNum);
+  const long reqHyps = static_cast<long>(provReqHyps.size());
+  const std::size_t nToks = db_.mathTokens.size();
+  const TokenId numMathToks = db_.numMathTokens;
+
+  while (true) {
+    const char tmpFlag = unifier_.unifyH(scheme, prfMath, stateVector, reEntryFlag);
+    if (tmpFlag == 0) break;
+    if (tmpFlag == 2) {
+      io_.print("Unification timed out.  "
+                "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
+      unifier_.unifTrialCount = 1;
+      break;
+    }
+
+    reEntryFlag = true;
+
+    bool noHypMatch = false;
+    for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+      const std::size_t uHyp = static_cast<std::size_t>(hyp);
+      const std::size_t mapped = static_cast<std::size_t>(hypSortMap[uHyp]);
+
+      bool dummyVarFlag = false;
+      hypMakeSubstList[mapped] = unifier_.makeSubstUnif(dummyVarFlag, hypList[mapped], stateVector);
+
+      hasFloatingProof[uHyp] = 0;
+      tryFloatingProofLater[uHyp] = 0;
+
+      for (long i = 0; i < hyp && i < schEHyps; ++i) {
+        const std::size_t uI = static_cast<std::size_t>(i);
+        if (hasFloatingProof[uI]) continue;
+        const std::size_t mappedI = static_cast<std::size_t>(hypSortMap[uI]);
+        hypMakeSubstList[mapped] =
+            unifier_.makeSubstUnif(dummyVarFlag, hypMakeSubstList[mapped],
+                                   hypStateVectorList[mappedI]);
+      }
+
+      const char hType = db_.statements[static_cast<std::size_t>(replReqHyps[mapped])].type;
+      if (hyp < schEHyps) {
+        if (hType != kStmtE) io_.bug(1823);
+      } else {
+        if (hType != kStmtF) io_.bug(1824);
+      }
+
+      bool foundTrialStepMatch = false;
+      bool reenterFFlag = false;
+      long trialStep = 0;
+      if (hypReEntryFlagList[mapped] == HypReEntry::ReEntry) {
+        trialStep = hypStepList[mapped];
+        if (hyp >= schEHyps || hasFloatingProof[uHyp]) {
+          reenterFFlag = true;
+        }
+      } else if (hypReEntryFlagList[mapped] == HypReEntry::Fresh) {
+        trialStep = scanLowerBound - reqHyps;
+      } else if (hypReEntryFlagList[mapped] == HypReEntry::FromProveFloat) {
+        hypReEntryFlagList[mapped] = HypReEntry::Fresh;
+        reenterFFlag = true;
+        trialStep = scanUpperBound;
+      } else {
+        io_.bug(1826);
+      }
+
+      for (; trialStep < scanUpperBound; ++trialStep) {
+        std::span<const TokenId> hypTestPtr;
+        bool hypOrSubproofFlag = false;
+        if (trialStep < scanLowerBound) {
+          hypOrSubproofFlag = false;
+          const std::size_t rIdx = static_cast<std::size_t>(trialStep - (scanLowerBound - reqHyps));
+          hypTestPtr = db_.mathSpan(provReqHyps[rIdx]);
+        } else {
+          hypOrSubproofFlag = true;
+          hypTestPtr = pip.target[static_cast<std::size_t>(trialStep)];
+          if (!subProofFlag) {
+            const char flag = indepKnownSteps[static_cast<std::size_t>(trialStep)];
+            if (flag != 'Y') {
+              if (flag != 'N') io_.bug(1836);
+              continue;
+            }
+          }
+        }
+
+        const MathString& hSubst = hypMakeSubstList[mapped];
+        if (!dummyVarFlag) {
+          if (!spansEqual(hypTestPtr, hSubst)) continue;
+        }
+
+        if (!hypTestPtr.empty() && !hSubst.empty()) {
+          const TokenId t0 = hypTestPtr[0];
+          const TokenId s0 = hSubst[0];
+          if (t0 >= 0 && static_cast<std::size_t>(t0) < nToks &&
+              s0 >= 0 && static_cast<std::size_t>(s0) < nToks &&
+              db_.mathTokens[static_cast<std::size_t>(t0)].tokenType == kTokCon &&
+              db_.mathTokens[static_cast<std::size_t>(s0)].tokenType == kTokCon &&
+              t0 != s0) {
+            continue;
+          }
+        }
+
+        unifier_.unifTrialCount = 1;
+        if (hypReEntryFlagList[mapped] != HypReEntry::Fresh &&
+            hypReEntryFlagList[mapped] != HypReEntry::ReEntry) {
+          io_.bug(1851);
+        }
+        const bool hypReEntry = (hypReEntryFlagList[mapped] == HypReEntry::ReEntry);
+        const char uFlag = unifier_.unifyH(hSubst, hypTestPtr,
+                                           hypStateVectorList[mapped], hypReEntry);
+        if (uFlag == 0 || uFlag == 2) {
+          if (uFlag == 2) {
+            io_.print("Unification timed out.  "
+                      "SET UNIFICATION_TIMEOUT larger for better results.\n");
+            unifier_.unifTrialCount = 1;
+            hypStateVectorList[mapped].clear();
+          }
+          if (!dummyVarFlag && hypReEntry) {
+            trialStep = scanUpperBound - 1;
+          }
+          hypReEntryFlagList[mapped] = HypReEntry::Fresh;
+          continue;
+        }
+
+        if (uFlag != 1) io_.bug(1828);
+
+        // Speedup: skip duplicate earlier hypothesis/subproof math string.
+        if (hypReEntryFlagList[mapped] == HypReEntry::Fresh) {
+          bool dup = false;
+          for (long i = scanLowerBound - reqHyps; i < trialStep; ++i) {
+            std::span<const TokenId> prev;
+            if (i < scanLowerBound) {
+              const std::size_t rIdx = static_cast<std::size_t>(i - (scanLowerBound - reqHyps));
+              prev = db_.mathSpan(provReqHyps[rIdx]);
+            } else {
+              prev = pip.target[static_cast<std::size_t>(i)];
+            }
+            if (spansEqual(hypTestPtr, prev)) {
+              dup = true;
+              break;
+            }
+          }
+          if (dup) {
+            hypStateVectorList[mapped].clear();
+            continue;
+          }
+        }
+
+        hypReEntryFlagList[mapped] = HypReEntry::ReEntry;
+        hypStepList[mapped] = trialStep;
+
+        if (!hypOrSubproofFlag) {
+          const std::size_t rIdx = static_cast<std::size_t>(trialStep - (scanLowerBound - reqHyps));
+          hypProofList[mapped] = {provReqHyps[rIdx]};
+        } else {
+          const long spLen = subproofLen(pip.proof, trialStep);
+          const std::size_t spStart = static_cast<std::size_t>(trialStep - spLen + 1);
+          const std::size_t spEnd = static_cast<std::size_t>(trialStep + 1);
+          hypProofList[mapped].assign(pip.proof.begin() + static_cast<std::ptrdiff_t>(spStart),
+                                      pip.proof.begin() + static_cast<std::ptrdiff_t>(spEnd));
+        }
+        foundTrialStepMatch = true;
+        break;
+      }
+
+      if (!foundTrialStepMatch) {
+        const bool hasDummy = hasDummyVarToken(hypMakeSubstList[mapped], numMathToks);
+        if ((hyp >= schEHyps || searchMethod) && !reenterFFlag) {
+          if (hasDummy) {
+            if (hyp < schEHyps) {
+              tryFloatingProofLater[uHyp] = 1;
+              const bool hypReEntry = (hypReEntryFlagList[mapped] == HypReEntry::ReEntry);
+              const char selfUnif = unifier_.unifyH(hypMakeSubstList[mapped],
+                                                    hypMakeSubstList[mapped],
+                                                    hypStateVectorList[mapped], hypReEntry);
+              if (selfUnif != 1) io_.bug(1849);
+              foundTrialStepMatch = true;
+            }
+          } else {
+            const long saveTrialCount = unifier_.unifTrialCount;
+            ProofString hypProof = proveFloating(hypMakeSubstList[mapped], provStmtNum,
+                                                 improveDepth, prfStep, noDistinct,
+                                                 overrideFlag, mathboxFlag);
+            unifier_.unifTrialCount = saveTrialCount;
+            if (!hypProof.empty()) {
+              hypProofList[mapped] = std::move(hypProof);
+              foundTrialStepMatch = true;
+              hypReEntryFlagList[mapped] = HypReEntry::FromProveFloat;
+              hasFloatingProof[uHyp] = 1;
+            }
+          }
+        }
+      }
+
+      if (hyp == schEHyps - 1 && foundTrialStepMatch) {
+        for (long i = 0; i < schEHyps; ++i) {
+          const std::size_t uI = static_cast<std::size_t>(i);
+          if (!tryFloatingProofLater[uI]) continue;
+          const std::size_t mappedI = static_cast<std::size_t>(hypSortMap[uI]);
+
+          for (long j = i + 1; j < schEHyps; ++j) {
+            const std::size_t uJ = static_cast<std::size_t>(j);
+            if (hasFloatingProof[uJ]) continue;
+            const std::size_t mappedJ = static_cast<std::size_t>(hypSortMap[uJ]);
+            bool tmpDummy = false;
+            hypMakeSubstList[mappedI] =
+                unifier_.makeSubstUnif(tmpDummy, hypMakeSubstList[mappedI],
+                                       hypStateVectorList[mappedJ]);
+          }
+
+          if (hasDummyVarToken(hypMakeSubstList[mappedI], numMathToks)) {
+            foundTrialStepMatch = false;
+            hyp = 0;
+            break;
+          }
+
+          const long saveTrialCount = unifier_.unifTrialCount;
+          ProofString hypProof = proveFloating(hypMakeSubstList[mappedI], provStmtNum,
+                                               improveDepth, prfStep, noDistinct,
+                                               overrideFlag, mathboxFlag);
+          unifier_.unifTrialCount = saveTrialCount;
+          if (!hypProof.empty()) {
+            hypProofList[mappedI] = std::move(hypProof);
+            foundTrialStepMatch = true;
+            hypReEntryFlagList[mappedI] = HypReEntry::FromProveFloat;
+            hasFloatingProof[uI] = 1;
+          } else {
+            foundTrialStepMatch = false;
+            hyp = 0;
+            break;
+          }
+        }
+      }
+
+      if (!foundTrialStepMatch) {
+        for (long i = hyp - 1; i >= 0; --i) {
+          if (!tryFloatingProofLater[static_cast<std::size_t>(i)]) break;
+          --hyp;
+        }
+        if (hyp == 0) {
+          noHypMatch = true;
+          break;
+        }
+        hyp -= 2;
+      }
+    }
+
+    if (noHypMatch) continue;
+
+    // Assemble replacement proof.
+    std::size_t totalLen = 1;
+    for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+      const std::size_t uHyp = static_cast<std::size_t>(hyp);
+      if (hypProofList[uHyp].empty()) io_.bug(1852);
+      totalLen += hypProofList[uHyp].size();
+    }
+    ProofString proof;
+    proof.reserve(totalLen);
+    for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+      const ProofString& hp = hypProofList[static_cast<std::size_t>(hyp)];
+      proof.insert(proof.end(), hp.begin(), hp.end());
+    }
+    proof.push_back(replStatemNum);
+    return proof;
+  }
+
+  return {};
+}
+
+std::string ProofAssistant::getIndepKnownSteps(StmtId /*proofStmt*/, long refStep) const {
+  const long proofLen = static_cast<long>(pip.proof.size());
+  std::string indepSteps(static_cast<std::size_t>(proofLen), 'N');
+
+  for (long prfStep = proofLen - 2; prfStep >= 0; --prfStep) {
+    const long wrkSubPfLen = subproofLen(pip.proof, prfStep);
+    if (prfStep >= refStep && prfStep - wrkSubPfLen + 1 <= refStep) {
+      continue;
+    }
+    for (long step2 = prfStep - wrkSubPfLen + 1; step2 <= prfStep; ++step2) {
+      if (indepSteps[static_cast<std::size_t>(step2)] == 'Y') io_.bug(1832);
+      indepSteps[static_cast<std::size_t>(step2)] = 'Y';
+    }
+    prfStep = prfStep - wrkSubPfLen + 1;
+  }
+
+  for (long prfStep = 0; prfStep < proofLen; ++prfStep) {
+    const std::size_t uStep = static_cast<std::size_t>(prfStep);
+    if (indepSteps[uStep] == 'N') continue;
+
+    const StmtId st = pip.proof[uStep];
+    if (st < 0) {
+      if (st != kProofUnknown) io_.bug(1833);
+    } else if (st >= 1 && st <= db_.numStatements) {
+      const char type = db_.statements[static_cast<std::size_t>(st)].type;
+      if (type == kStmtE || type == kStmtF) {
+        indepSteps[uStep] = 'N';
+      } else if (type != kStmtP && type != kStmtA) {
+        io_.bug(1834);
+      }
+    } else {
+      indepSteps[uStep] = 'N';
+    }
+
+    if (indepSteps[uStep] == 'N') continue;
+
+    const std::span<const TokenId> content = pip.target[uStep];
+    if (content.empty()) {
+      io_.bug(1835);
+      indepSteps[uStep] = 'N';
+      continue;
+    }
+    if (hasDummyVarToken(content, db_.numMathTokens)) {
+      indepSteps[uStep] = 'N';
+    }
+  }
+
+  const std::string knownSubPrf = getKnownSubProofs();
+  for (long prfStep = 0; prfStep < proofLen; ++prfStep) {
+    const std::size_t uStep = static_cast<std::size_t>(prfStep);
+    if (uStep < knownSubPrf.size() && knownSubPrf[uStep] == 'U') {
+      indepSteps[uStep] = 'N';
+    }
+  }
+
+  return indepSteps;
+}
+
+std::string ProofAssistant::getKnownSubProofs() const {
+  const std::size_t proofLen = pip.proof.size();
+  std::string known(proofLen, ' ');
+  std::vector<char> stack;
+  stack.reserve(proofLen);
+
+  for (std::size_t prfStep = 0; prfStep < proofLen; ++prfStep) {
+    const StmtId stmt = pip.proof[prfStep];
+    if (stmt < 0) {
+      if (stmt != kProofUnknown) io_.bug(1837);
+      known[prfStep] = 'U';
+      stack.push_back('U');
+      continue;
+    }
+    if (stmt < 1 || stmt > db_.numStatements) {
+      io_.bug(1838);
+      known[prfStep] = 'U';
+      stack.push_back('U');
+      continue;
+    }
+    const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+    if (type == kStmtE || type == kStmtF) {
+      known[prfStep] = 'K';
+      stack.push_back('K');
+      continue;
+    }
+    if (type != kStmtA && type != kStmtP) {
+      io_.bug(1838);
+    }
+    char status = 'K';
+    const std::size_t numHyps = db_.reqHypSpan(stmt).size();
+    for (std::size_t hyp = 0; hyp < numHyps; ++hyp) {
+      if (stack.empty()) {
+        io_.bug(1839);
+        status = 'U';
+        break;
+      }
+      if (stack.back() == 'U') status = 'U';
+      stack.pop_back();
+    }
+    known[prfStep] = status;
+    stack.push_back(status);
+  }
+  if (stack.size() != 1) io_.bug(1841);
+  return known;
+}
+
+void ProofAssistant::addSubProof(std::span<const StmtId> subProof, long step) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.proof.size()) return;
+  if (subProof.empty()) return;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+
+  if (pip.proof[uStep] != kProofUnknown) io_.bug(1803);
+  if (!pip.source[uStep].empty()) io_.bug(1804);
+
+  const std::ptrdiff_t pos = static_cast<std::ptrdiff_t>(uStep);
+  const std::size_t extra = subProof.size() - 1;
+
+  pip.proof[uStep] = subProof.back();
+  if (extra > 0) {
+    pip.proof.insert(pip.proof.begin() + pos, subProof.begin(),
+                     subProof.begin() + static_cast<std::ptrdiff_t>(extra));
+    pip.target.insert(pip.target.begin() + pos, extra, MathString{});
+    pip.source.insert(pip.source.begin() + pos, extra, MathString{});
+    pip.user.insert(pip.user.begin() + pos, extra, MathString{});
+  }
+}
+
+ProofString ProofAssistant::expandProof(std::span<const StmtId> rawTargetProof,
+                                        StmtId sourceStmtNum) {
+  ProofString sourceProof = unsquishProof(db_, parser_.getProof(sourceStmtNum, false), io_);
+  ProofString origTargetProof = unsquishProof(db_, rawTargetProof, io_);
+  ProofString expandedTargetProof = origTargetProof;
+
+  if (sourceStmtNum < 1 || sourceStmtNum > db_.numStatements ||
+      db_.statements[static_cast<std::size_t>(sourceStmtNum)].type != kStmtP) {
+    io_.bug(1871);
+    return expandedTargetProof;
+  }
+
+  const auto sourceReqHyps = db_.reqHypSpan(sourceStmtNum);
+  const std::size_t sourceHyps = sourceReqHyps.size();
+  std::vector<ProofString> hypSubproofs(sourceHyps);
+  bool hasDummyVar = false;
+  bool hasUnknownStep = false;
+
+  while (true) {
+    ProofString targetProof = expandedTargetProof;
+    bool foundMatch = false;
+    for (long targetStep = static_cast<long>(targetProof.size()) - 1; targetStep >= 0;
+         --targetStep) {
+      if (targetProof[static_cast<std::size_t>(targetStep)] != sourceStmtNum) continue;
+      foundMatch = true;
+
+      const long targetSubpLen = subproofLen(targetProof, targetStep);
+      long hypStep = targetStep - 1;
+      long totalSubpLen = 0;
+      for (long srcHyp = static_cast<long>(sourceHyps) - 1; srcHyp >= 0; --srcHyp) {
+        const long spLen = subproofLen(targetProof, hypStep);
+        const std::size_t spStart = static_cast<std::size_t>(hypStep + 1 - spLen);
+        const std::size_t spEnd = static_cast<std::size_t>(hypStep + 1);
+        hypSubproofs[static_cast<std::size_t>(srcHyp)].assign(
+            targetProof.begin() + static_cast<std::ptrdiff_t>(spStart),
+            targetProof.begin() + static_cast<std::ptrdiff_t>(spEnd));
+        hypStep -= spLen;
+        totalSubpLen += spLen;
+      }
+      if (totalSubpLen != targetSubpLen - 1) {
+        io_.bug(1872);
+        return targetProof;
+      }
+
+      ProofString expandedSubproof;
+      expandedSubproof.reserve(sourceProof.size() + static_cast<std::size_t>(targetSubpLen));
+      for (StmtId srcStmt : sourceProof) {
+        if (srcStmt < 0) {
+          if (srcStmt == kProofUnknown) {
+            hasUnknownStep = true;
+          } else {
+            io_.bug(1873);
+          }
+          expandedSubproof.push_back(kProofUnknown);
+          continue;
+        }
+        const char srcStepType = db_.statements[static_cast<std::size_t>(srcStmt)].type;
+        if (srcStepType == kStmtE || srcStepType == kStmtF) {
+          long srcHypNum = -1;
+          for (std::size_t srcHyp = 0; srcHyp < sourceHyps; ++srcHyp) {
+            if (sourceReqHyps[srcHyp] == srcStmt) {
+              srcHypNum = static_cast<long>(srcHyp);
+              break;
+            }
+          }
+          if (srcHypNum >= 0) {
+            const ProofString& hp = hypSubproofs[static_cast<std::size_t>(srcHypNum)];
+            expandedSubproof.insert(expandedSubproof.end(), hp.begin(), hp.end());
+          } else if (srcStepType == kStmtE) {
+            io_.bug(1874);
+          } else {
+            hasDummyVar = true;
+            expandedSubproof.push_back(kProofUnknown);
+          }
+        } else if (srcStepType != kStmtA && srcStepType != kStmtP) {
+          io_.bug(1875);
+        } else {
+          expandedSubproof.push_back(srcStmt);
+        }
+      }
+
+      const std::size_t eraseStart = static_cast<std::size_t>(targetStep + 1 - targetSubpLen);
+      const std::size_t eraseEnd = static_cast<std::size_t>(targetStep + 1);
+      expandedTargetProof.clear();
+      expandedTargetProof.reserve(targetProof.size() - static_cast<std::size_t>(targetSubpLen) +
+                                  expandedSubproof.size());
+      expandedTargetProof.insert(expandedTargetProof.end(),
+                                 targetProof.begin(),
+                                 targetProof.begin() + static_cast<std::ptrdiff_t>(eraseStart));
+      expandedTargetProof.insert(expandedTargetProof.end(),
+                                 expandedSubproof.begin(), expandedSubproof.end());
+      expandedTargetProof.insert(expandedTargetProof.end(),
+                                 targetProof.begin() + static_cast<std::ptrdiff_t>(eraseEnd),
+                                 targetProof.end());
+      break;
+    }
+    if (!foundMatch) break;
+  }
+
+  if (origTargetProof != expandedTargetProof) {
+    const std::string& label = db_.stmtMeta[static_cast<std::size_t>(sourceStmtNum)].labelName;
+    if (hasDummyVar) {
+      io_.printLongLine(
+          "******* Note: The expansion of \"" + label +
+              "\" has dummy variable(s) that need to be assigned.",
+          " ", " ");
+    }
+    if (hasUnknownStep) {
+      io_.printLongLine(
+          "******* Note: The expansion of \"" + label +
+              "\" has unknown step(s) that need to be assigned.",
+          " ", " ");
+    }
+  }
+
+  return expandedTargetProof;
+}
+
+void ProofAssistant::deleteSubProof(long step) {
+  // Guard against out-of-range steps (fuzz/cases/delete-step-out-of-range.cmd).
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.proof.size()) return;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+  if (pip.proof[uStep] == kProofUnknown) return;
+
+  const long sbPfLen = subproofLen(pip.proof, step);
+  const std::size_t start = static_cast<std::size_t>(step - sbPfLen + 1);
+
+  pip.proof[uStep] = kProofUnknown;
+  pip.source[uStep].clear();
+
+  if (start < uStep) {
+    const std::ptrdiff_t pStart = static_cast<std::ptrdiff_t>(start);
+    const std::ptrdiff_t pEnd = static_cast<std::ptrdiff_t>(uStep);
+    pip.proof.erase(pip.proof.begin() + pStart, pip.proof.begin() + pEnd);
+    pip.target.erase(pip.target.begin() + pStart, pip.target.begin() + pEnd);
+    pip.source.erase(pip.source.begin() + pStart, pip.source.begin() + pEnd);
+    pip.user.erase(pip.user.begin() + pStart, pip.user.begin() + pEnd);
+  }
+}
+
+char ProofAssistant::checkStmtMatch(StmtId statemNum, long step) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.target.size()) return 0;
+  if (statemNum < 1 || statemNum > db_.numStatements) return 0;
+
+  const std::size_t uStep = static_cast<std::size_t>(step);
+  const std::span<const TokenId> target = pip.target[uStep];
+  if (target.empty()) {
+    io_.bug(1807);
+    return 0;
+  }
+
+  const char type = db_.statements[static_cast<std::size_t>(statemNum)].type;
+  const std::span<const TokenId> mString = db_.mathSpan(statemNum);
+  if (mString.empty()) return 0;
+
+  UnifyState stateVector;
+  char targetFlag = 0;
+  char userFlag = 1;
+
+  if (type == kStmtE || type == kStmtF) {
+    if (db_.proveStatement < 1 || db_.proveStatement > db_.numStatements) return 0;
+    bool isHyp = false;
+    for (StmtId h : db_.reqHypSpan(db_.proveStatement)) {
+      if (h == statemNum) {
+        isHyp = true;
+        break;
+      }
+    }
+    if (!isHyp) {
+      for (StmtId h : db_.stmtMeta[static_cast<std::size_t>(db_.proveStatement)].optHypList) {
+        if (h == statemNum) {
+          isHyp = true;
+          break;
+        }
+      }
+    }
+    if (!isHyp) return 0;
+
+    unifier_.unifTrialCount = 1;
+    targetFlag = unifier_.unifyH(target, mString, stateVector, false);
+    if (!pip.user[uStep].empty()) {
+      unifier_.unifTrialCount = 1;
+      userFlag = unifier_.unifyH(pip.user[uStep], mString, stateVector, false);
+    }
+  } else {
+    const std::size_t nToks = db_.mathTokens.size();
+    auto isCon = [&](TokenId t) noexcept {
+      return t >= 0 && static_cast<std::size_t>(t) < nToks &&
+             db_.mathTokens[static_cast<std::size_t>(t)].tokenType == kTokCon;
+    };
+
+    bool firstSymbsAreConsts = false;
+    const TokenId s0 = mString.front();
+    const TokenId t0 = target.front();
+    if (isCon(s0) && isCon(t0)) {
+      firstSymbsAreConsts = true;
+      if (s0 != t0) return 0;
+    }
+
+    const TokenId sLast = mString.back();
+    const TokenId tLast = target.back();
+    if (sLast != tLast && isCon(sLast) && isCon(tLast)) return 0;
+
+    if (target.size() > 1 && mString.size() > 1 && firstSymbsAreConsts) {
+      const TokenId s1 = mString[1];
+      const TokenId t1 = target[1];
+      if (s1 != t1 && isCon(s1) && isCon(t1)) return 0;
+    }
+
+    if (lacksDummyVarMapping(statemNum)) return 0;
+
+    MathString scheme(mString.begin(), mString.end());
+    mapReqVarsToDummyVars(statemNum, static_cast<long>(db_.reqVarSpan(statemNum).size()));
+    applyDummyMap(scheme);
+
+    unifier_.unifTrialCount = 1;
+    targetFlag = unifier_.unifyH(target, scheme, stateVector, false);
+    if (!pip.user[uStep].empty()) {
+      unifier_.unifTrialCount = 1;
+      userFlag = unifier_.unifyH(pip.user[uStep], scheme, stateVector, false);
+    }
+  }
+
+  if (targetFlag == 0 || userFlag == 0) return 0;
+  if (targetFlag == 1 && userFlag == 1) return 1;
+  return 2;
+}
+
+char ProofAssistant::checkMStringMatch(std::span<const TokenId> mString, long step) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.target.size()) return 0;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+
+  UnifyState stateVector;
+  unifier_.unifTrialCount = 1;
+  const char targetFlag = unifier_.unifyH(mString, pip.target[uStep], stateVector, false);
+  char sourceFlag = 1;
+  if (!pip.source[uStep].empty()) {
+    unifier_.unifTrialCount = 1;
+    sourceFlag = unifier_.unifyH(mString, pip.source[uStep], stateVector, false);
+  }
+
+  if (targetFlag == 0 || sourceFlag == 0) return 0;
+  if (targetFlag == 1 && sourceFlag == 1) return 1;
+  return 2;
+}
+
+ProofString ProofAssistant::proveFloating(std::span<const TokenId> mString,
+                                          StmtId statemNum,
+                                          long maxEDepth,
+                                          long step,
+                                          bool noDistinct,
+                                          int overrideFlag,
+                                          bool mathboxFlag) {
+  if (mString.empty() || statemNum < 1 || statemNum > db_.numStatements) return {};
+
+  if (pfDepth_ == 0) {
+    pfTrials_ = 0;
+    pfMaxDepthExceeded_ = false;
+  } else {
+    ++pfTrials_;
+  }
+  ++pfDepth_;
+
+  struct DepthGuard {
+    long& d;
+    ~DepthGuard() { --d; }
+  } depthGuard{pfDepth_};
+
+  if (pfTrials_ > userMaxProveFloat) {
+    io_.print("Exceeded trial limit at step %ld.  You may increase with SET SEARCH_LIMIT.\n",
+              step + 1);
+    return {};
+  }
+
+  if (pfMaxDepthExceeded_) {
+    return {};
+  }
+
+  if (pfDepth_ > kProveFloatMaxDepth) {
+    io_.printLongLine(
+        "?Warning: A possible infinite loop was found in $f hypothesis backtracking "
+        "(i.e., depth > " +
+            std::to_string(kProveFloatMaxDepth) +
+            ").  The last proof attempt was for math string \"" +
+            db_.cvtMToString(mString) +
+            "\".  Your axiom system may have an error or you may have to "
+            "SET EMPTY_SUBSTITUTION ON.",
+        " ", " ");
+    pfMaxDepthExceeded_ = true;
+    return {};
+  }
+
+  // Check required and optional hypotheses first.
+  for (StmtId h : db_.reqHypSpan(statemNum)) {
+    if (spansEqual(mString, db_.mathSpan(h))) {
+      return {h};
+    }
+  }
+  for (StmtId h : db_.stmtMeta[static_cast<std::size_t>(statemNum)].optHypList) {
+    if (spansEqual(mString, db_.mathSpan(h))) {
+      return {h};
+    }
+  }
+
+  // Self-scan existing proved steps in pip (backwards).
+  for (long selfScanStep = static_cast<long>(pip.proof.size()) - 1; selfScanStep >= 0;
+       --selfScanStep) {
+    const std::size_t uSelf = static_cast<std::size_t>(selfScanStep);
+    if (!spansEqual(mString, pip.target[uSelf])) continue;
+    const long spLen = subproofLen(pip.proof, selfScanStep);
+    const std::size_t spStart = static_cast<std::size_t>(selfScanStep - spLen + 1);
+    const std::size_t spEnd = static_cast<std::size_t>(selfScanStep + 1);
+    bool hasUnknown = false;
+    for (std::size_t k = spStart; k < spEnd; ++k) {
+      if (pip.proof[k] == kProofUnknown) {
+        hasUnknown = true;
+        break;
+      }
+    }
+    if (hasUnknown) continue;
+    return ProofString(pip.proof.begin() + static_cast<std::ptrdiff_t>(spStart),
+                       pip.proof.begin() + static_cast<std::ptrdiff_t>(spEnd));
+  }
+
+  // Scan statements backwards from statemNum - 1 down to 1.
+  UnifyState stateVector;
+  for (StmtId stmt = statemNum - 1; stmt >= 1; --stmt) {
+    if (quickMatchFilter(stmt, mString, false) == 0) continue;
+
+    if (overrideFlag == 0 && db_.getMarkupFlag(stmt, kMarkupUsageDiscouraged)) {
+      continue;
+    }
+
+    if (!mathboxFlag && inDiffMathboxesFn && inDiffMathboxesFn(stmt, statemNum)) {
+      continue;
+    }
+
+    if (noDistinct && !db_.reqDisjASpan(stmt).empty()) {
+      continue;
+    }
+
+    const std::span<const TokenId> stmtMath = db_.mathSpan(stmt);
+    const std::span<const StmtId> stmtReqHyps = db_.reqHypSpan(stmt);
+    const std::span<const TokenId> stmtReqVars = db_.reqVarSpan(stmt);
+    const long schReqHyps = static_cast<long>(stmtReqHyps.size());
+    const std::size_t uSchReqHyps = static_cast<std::size_t>(schReqHyps);
+
+    bool skipStmt = false;
+    bool firstEHyp = true;
+    for (StmtId hypStmt : stmtReqHyps) {
+      if (db_.statements[static_cast<std::size_t>(hypStmt)].type != kStmtE) continue;
+      if (pfDepth_ > maxEDepth) {
+        skipStmt = true;
+        break;
+      }
+      if (firstEHyp) {
+        if (newVarMark_.size() < db_.mathTokens.size()) {
+          newVarMark_.resize(db_.mathTokens.size(), 0);
+        }
+        if (++newVarGen_ == 0) {
+          std::fill(newVarMark_.begin(), newVarMark_.end(), 0);
+          newVarGen_ = 1;
+        }
+        for (TokenId v : stmtReqVars) {
+          if (v >= 0 && static_cast<std::size_t>(v) < newVarMark_.size()) {
+            newVarMark_[static_cast<std::size_t>(v)] = newVarGen_;
+          }
+        }
+        for (TokenId sym : stmtMath) {
+          if (sym >= 0 && static_cast<std::size_t>(sym) < newVarMark_.size()) {
+            newVarMark_[static_cast<std::size_t>(sym)] = 0;
+          }
+        }
+        for (TokenId v : stmtReqVars) {
+          if (v >= 0 && static_cast<std::size_t>(v) < newVarMark_.size() &&
+              newVarMark_[static_cast<std::size_t>(v)] == newVarGen_) {
+            skipStmt = true;
+            break;
+          }
+        }
+        if (skipStmt) break;
+        firstEHyp = false;
+      }
+    }
+    if (skipStmt) continue;
+
+    if (lacksDummyVarMapping(stmt)) continue;
+
+    MathString scheme(stmtMath.begin(), stmtMath.end());
+    mapReqVarsToDummyVars(stmt, static_cast<long>(stmtReqVars.size()));
+    applyDummyMap(scheme);
+
+    std::vector<MathString> hypList(uSchReqHyps);
+    std::vector<long> hypOrdMap(uSchReqHyps);
+    std::vector<ProofString> hypProofList(uSchReqHyps);
+
+    for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+      const std::size_t uHyp = static_cast<std::size_t>(hyp);
+      const auto hSpan = db_.mathSpan(stmtReqHyps[uHyp]);
+      hypList[uHyp].assign(hSpan.begin(), hSpan.end());
+      applyDummyMap(hypList[uHyp]);
+      hypOrdMap[uHyp] = hyp;
+    }
+
+    unifier_.unifTrialCount = 1;
+    bool reEntryFlag = false;
+
+    while (true) {
+      const char tmpFlag = unifier_.unifyH(scheme, mString, stateVector, reEntryFlag);
+      if (tmpFlag == 0) break;
+      if (tmpFlag == 2) {
+        io_.print("Unification timed out.  "
+                  "SET UNIFICATION_TIMEOUT larger for better results.\n");
+        unifier_.unifTrialCount = 1;
+        break;
+      }
+      reEntryFlag = true;
+
+      bool breakFlag = false;
+      long failedHyp = 0;
+      for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+        const std::size_t mapped = static_cast<std::size_t>(hypOrdMap[static_cast<std::size_t>(hyp)]);
+        bool newVar = false;
+        MathString subst = unifier_.makeSubstUnif(newVar, hypList[mapped], stateVector);
+        if (newVar) {
+          io_.bug(1808);
+          breakFlag = true;
+          failedHyp = hyp;
+          break;
+        }
+        const long saveTrialCount = unifier_.unifTrialCount;
+        ProofString hypProof = proveFloating(subst, statemNum, maxEDepth, step,
+                                             noDistinct, overrideFlag, mathboxFlag);
+        unifier_.unifTrialCount = saveTrialCount;
+
+        if (hypProof.empty()) {
+          breakFlag = true;
+          failedHyp = hyp;
+          break;
+        }
+        hypProofList[mapped] = std::move(hypProof);
+      }
+
+      if (breakFlag) {
+        if (pfTrials_ > userMaxProveFloat) {
+          return {};
+        }
+        // Move failing hypothesis to the front of hypOrdMap for faster next trial.
+        const long j = hypOrdMap[static_cast<std::size_t>(failedHyp)];
+        for (long i = failedHyp; i >= 1; --i) {
+          hypOrdMap[static_cast<std::size_t>(i)] = hypOrdMap[static_cast<std::size_t>(i - 1)];
+        }
+        hypOrdMap[0] = j;
+        continue;
+      }
+
+      // All hypotheses proved: assemble proof.
+      std::size_t totalLen = 1;
+      for (const ProofString& hp : hypProofList) totalLen += hp.size();
+      ProofString proof;
+      proof.reserve(totalLen);
+      for (const ProofString& hp : hypProofList) {
+        proof.insert(proof.end(), hp.begin(), hp.end());
+      }
+
+      if (db_.getMarkupFlag(stmt, kMarkupUsageDiscouraged)) {
+        switch (overrideFlag) {
+          case 0: io_.bug(1869); break;
+          case 2: break;
+          case 1:
+            io_.print(">>> ?Warning: Overriding discouraged usage of statement \"%s\".\n",
+                      db_.stmtMeta[static_cast<std::size_t>(stmt)].labelName.c_str());
+            break;
+          default: io_.bug(1870); break;
+        }
+      }
+
+      if (mathboxFlag && inDiffMathboxesFn && inDiffMathboxesFn(stmt, db_.proveStatement)) {
+        const std::string mboxUser = getMathboxUserFn ? getMathboxUserFn(stmt) : std::string{};
+        io_.printLongLine(
+            "Used \"" + db_.stmtMeta[static_cast<std::size_t>(stmt)].labelName +
+                "\" from the mathbox for " + mboxUser + ".",
+            "  ", " ");
+      }
+
+      proof.push_back(stmt);
+      return proof;
+    }
+  }
+
+  return {};
+}
+
+char ProofAssistant::quickMatchFilter(StmtId trialStmt,
+                                      std::span<const TokenId> mString,
+                                      bool dummyVarFlag) const {
+  if (trialStmt < 1 || trialStmt > db_.numStatements) return 0;
+  const char type = db_.statements[static_cast<std::size_t>(trialStmt)].type;
+  if (type != kStmtP && type != kStmtA) return 0;
+
+  const std::span<const TokenId> stmtMath = db_.mathSpan(trialStmt);
+  if (mString.empty() || stmtMath.empty()) return 0;
+
+  const std::size_t nToks = db_.mathTokens.size();
+  auto isCon = [&](TokenId t) noexcept {
+    return t >= 0 && static_cast<std::size_t>(t) < nToks &&
+           db_.mathTokens[static_cast<std::size_t>(t)].tokenType == kTokCon;
+  };
+
+  const TokenId firstSymbol = isCon(mString.front()) ? mString.front() : 0;
+  const TokenId secondSymbol =
+      (firstSymbol && mString.size() > 1 && isCon(mString[1])) ? mString[1] : 0;
+  const TokenId lastSymbol = isCon(mString.back()) ? mString.back() : 0;
+
+  if (firstSymbol && firstSymbol != stmtMath.front() && isCon(stmtMath.front())) return 0;
+  if (secondSymbol && stmtMath.size() > 1 && secondSymbol != stmtMath[1] &&
+      isCon(stmtMath.front()) && isCon(stmtMath[1])) {
+    return 0;
+  }
+  if (lastSymbol && lastSymbol != stmtMath.back() && isCon(stmtMath.back())) return 0;
+
+  if (!dummyVarFlag) {
+    if (qmfMark_.size() < nToks) {
+      qmfMark_.resize(nToks, 0);
+    }
+    if (++qmfGen_ == 0) {
+      std::fill(qmfMark_.begin(), qmfMark_.end(), 0);
+      qmfGen_ = 1;
+    }
+    for (TokenId sym : stmtMath) {
+      if (sym >= 0 && static_cast<std::size_t>(sym) < qmfMark_.size()) {
+        qmfMark_[static_cast<std::size_t>(sym)] = qmfGen_;
+      }
+    }
+    for (TokenId sym : mString) {
+      if (sym >= 0 && static_cast<std::size_t>(sym) < qmfMark_.size()) {
+        qmfMark_[static_cast<std::size_t>(sym)] = 0;
+      }
+    }
+    for (TokenId sym : stmtMath) {
+      if (isCon(sym) && qmfMark_[static_cast<std::size_t>(sym)] == qmfGen_) {
+        return 0;
+      }
+    }
+  }
+
+  return 1;
+}
+
+void ProofAssistant::minimizeProof(StmtId repStatemNum,
+                                   StmtId prvStatemNum,
+                                   bool allowGrowthFlag) {
+  const std::size_t startingPlen = allowGrowthFlag ? pip.proof.size() : 0;
+  const TokenId numMathToks = db_.numMathTokens;
+
+  while (true) {
+    const long plen = static_cast<long>(pip.proof.size());
+    bool foundFlag = false;
+
+    for (long step = plen - 1; step >= 0; --step) {
+      const std::size_t uStep = static_cast<std::size_t>(step);
+      if (hasDummyVarToken(pip.target[uStep], numMathToks)) continue;
+      if (checkStmtMatch(repStatemNum, step) == 0) continue;
+
+      ProofString newSubProof;
+      if (pip.proof[uStep] != repStatemNum || !allowGrowthFlag) {
+        newSubProof = replaceStatement(repStatemNum, step, prvStatemNum,
+                                       true,   // scan just subproof for speed
+                                       false,  // noDistinct
+                                       false,  // searchMethod
+                                       0,      // improveDepth
+                                       2,      // overrideFlag (silent)
+                                       true);  // mathboxFlag
+      }
+      if (newSubProof.empty()) continue;
+
+      if (elementIn(1, std::span<const StmtId>(newSubProof), kProofUnknown) != 0) {
+        continue;
+      }
+
+      const long sublen = subproofLen(pip.proof, step);
+      if (sublen > static_cast<long>(newSubProof.size()) || allowGrowthFlag) {
+        if (pip.proof[uStep] == kProofUnknown) {
+          if (!allowGrowthFlag) io_.bug(1831);
+        } else {
+          deleteSubProof(step);
+        }
+        const long insertStep = step - sublen + 1;
+        addSubProof(newSubProof, insertStep);
+        assignKnownSteps(insertStep, static_cast<long>(newSubProof.size()));
+        foundFlag = true;
+        break;
+      }
+    }
+
+    if (!foundFlag) break;
+
+    if (allowGrowthFlag &&
+        static_cast<std::size_t>(plen) > static_cast<std::size_t>(kMaxGrowthFactor) * startingPlen) {
+      io_.print("Suppressed excessive MAY_GROW growth.\n");
+      break;
+    }
+  }
+}
+
+void ProofAssistant::initStep(long step) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.proof.size()) return;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+  const StmtId stmt = pip.proof[uStep];
+
+  if (stmt < 0) {
+    if (stmt == kProofUnknown) {
+      pip.source[uStep].clear();
+    } else {
+      io_.print("step %ld stmt %ld\n", step, static_cast<long>(stmt));
+      io_.bug(1809);
+    }
+    return;
+  }
+  if (stmt < 1 || stmt > db_.numStatements) return;
+
+  const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+  const auto stmtMath = db_.mathSpan(stmt);
+  if (type == kStmtE || type == kStmtF) {
+    pip.source[uStep].assign(stmtMath.begin(), stmtMath.end());
+    return;
+  }
+
+  pip.source[uStep].assign(stmtMath.begin(), stmtMath.end());
+
+  const auto reqHyps = db_.reqHypSpan(stmt);
+  const long numHyps = static_cast<long>(reqHyps.size());
+  std::vector<long> reqHypPos(static_cast<std::size_t>(numHyps), 0);
+  long pos = step - 1;
+  for (long hyp = numHyps - 1; hyp >= 0; --hyp) {
+    if (pos < 0 || static_cast<std::size_t>(pos) >= pip.target.size()) break;
+    reqHypPos[static_cast<std::size_t>(hyp)] = pos;
+    const auto hMath = db_.mathSpan(reqHyps[static_cast<std::size_t>(hyp)]);
+    pip.target[static_cast<std::size_t>(pos)].assign(hMath.begin(), hMath.end());
+    if (hyp > 0) {
+      pos -= subproofLen(pip.proof, pos);
+    }
+  }
+
+  if (lacksDummyVarMapping(stmt)) return;
+
+  const long reqVars = static_cast<long>(db_.reqVarSpan(stmt).size());
+  mapReqVarsToDummyVars(stmt, reqVars);
+  applyDummyMap(pip.source[uStep]);
+  for (long hyp = 0; hyp < numHyps; ++hyp) {
+    const long hPos = reqHypPos[static_cast<std::size_t>(hyp)];
+    if (hPos >= 0 && static_cast<std::size_t>(hPos) < pip.target.size()) {
+      applyDummyMap(pip.target[static_cast<std::size_t>(hPos)]);
+    }
+  }
+  pipDummyVars += reqVars;
+}
+
+void ProofAssistant::assignKnownSubProofs() {
+  const long plen = static_cast<long>(pip.proof.size());
+  for (long pos = plen - 1; pos >= 0; --pos) {
+    const long subplen = subproofLen(pip.proof, pos);
+    bool hasUnknown = false;
+    for (long q = pos - subplen + 1; q <= pos; ++q) {
+      if (pip.proof[static_cast<std::size_t>(q)] == kProofUnknown) {
+        hasUnknown = true;
+        break;
+      }
+    }
+    if (hasUnknown) continue;
+    assignKnownSteps(pos - subplen + 1, subplen);
+    pos = pos - subplen + 1;
+  }
+}
+
+void ProofAssistant::assignKnownSteps(long startStep, long sbProofLen) {
+  if (sbProofLen <= 0 || startStep < 0 ||
+      static_cast<std::size_t>(startStep + sbProofLen) > pip.proof.size()) {
+    return;
+  }
+
+  std::vector<long> stack;
+  stack.reserve(static_cast<std::size_t>(sbProofLen));
+  MathString instance;
+  MathString scheme;
+  MathString assertion;
+  UnifyState stateVector;
+  const TokenId sep = db_.numMathTokens;
+
+  auto assignTargets = [&]() {
+    for (long pos = startStep; pos < startStep + sbProofLen - 1; ++pos) {
+      const std::size_t uPos = static_cast<std::size_t>(pos);
+      pip.target[uPos] = pip.source[uPos];
+    }
+  };
+
+  for (long pos = startStep; pos < startStep + sbProofLen; ++pos) {
+    const std::size_t uPos = static_cast<std::size_t>(pos);
+    const StmtId stmt = pip.proof[uPos];
+
+    if (stmt <= 0) {
+      if (stmt != kProofUnknown) io_.bug(1810);
+      else io_.bug(1830);
+      assignTargets();
+      return;
+    }
+
+    const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+    if (type == kStmtE || type == kStmtF) {
+      const auto ms = db_.mathSpan(stmt);
+      pip.source[uPos].assign(ms.begin(), ms.end());
+      stack.push_back(pos);
+      continue;
+    }
+
+    const auto reqHyps = db_.reqHypSpan(stmt);
+    const std::size_t numHyps = reqHyps.size();
+    if (stack.size() < numHyps) {
+      io_.bug(1850);
+      assignTargets();
+      return;
+    }
+
+    // Build instance = $|$ h_0 $|$ h_1 $|$ ... $|$
+    std::size_t instLen = 1;
+    for (std::size_t k = stack.size() - numHyps; k < stack.size(); ++k) {
+      instLen += pip.source[static_cast<std::size_t>(stack[k])].size() + 1;
+    }
+    instance.clear();
+    instance.reserve(instLen);
+    instance.push_back(sep);
+    for (std::size_t k = stack.size() - numHyps; k < stack.size(); ++k) {
+      const MathString& src = pip.source[static_cast<std::size_t>(stack[k])];
+      instance.insert(instance.end(), src.begin(), src.end());
+      instance.push_back(sep);
+    }
+    if (instance.size() != instLen) io_.bug(1811);
+
+    // Build scheme = $|$ reqHyp_0 $|$ reqHyp_1 $|$ ... $|$
+    std::size_t schemeLen = 1;
+    for (StmtId h : reqHyps) {
+      schemeLen += db_.mathSpan(h).size() + 1;
+    }
+    scheme.clear();
+    scheme.reserve(schemeLen);
+    scheme.push_back(sep);
+    for (StmtId h : reqHyps) {
+      const auto hs = db_.mathSpan(h);
+      scheme.insert(scheme.end(), hs.begin(), hs.end());
+      scheme.push_back(sep);
+    }
+    if (scheme.size() != schemeLen) io_.bug(1812);
+
+    if (lacksDummyVarMapping(stmt)) {
+      assignTargets();
+      return;
+    }
+
+    mapReqVarsToDummyVars(stmt, static_cast<long>(db_.reqVarSpan(stmt).size()));
+    applyDummyMap(scheme);
+
+    const auto stmtMath = db_.mathSpan(stmt);
+    assertion.assign(stmtMath.begin(), stmtMath.end());
+    applyDummyMap(assertion);
+
+    unifier_.unifTrialCount = 0;  // No timeout
+    const char u1 = unifier_.unifyH(scheme, instance, stateVector, false);
+    if (u1 == 0) {
+      io_.printLongLine(
+          "?Error in step " + std::to_string(pos + 1) +
+              ":  Could not simultaneously unify the hypotheses of \"" +
+              db_.stmtMeta[static_cast<std::size_t>(stmt)].labelName + "\":\n    " +
+              db_.cvtMToString(scheme) +
+              "\nwith the following statement list:\n    " +
+              db_.cvtMToString(instance) +
+              "\n(The $|$ tokens are internal statement separation markers)" +
+              "\nZapping targets so we can proceed (but you should exit the "
+              "Proof Assistant and fix this problem)" +
+              "\n(This may take a while; please wait...)",
+          "", " ");
+      assignTargets();
+      return;
+    }
+
+    bool newVar = false;
+    pip.source[uPos] = unifier_.makeSubstUnif(newVar, assertion, stateVector);
+    if (newVar) io_.bug(1814);
+
+    if (unifier_.unifyH(scheme, instance, stateVector, true) != 0) {
+      io_.bug(1815);
+    }
+
+    stack.resize(stack.size() - numHyps);
+    stack.push_back(pos);
+  }
+
+  if (stack.size() != 1) io_.bug(1816);
+  assignTargets();
+}
+
+void ProofAssistant::interactiveUnifyStep(long step, char messageFlag) {
+  if (step < 0 || static_cast<std::size_t>(step) >= pip.target.size()) return;
+  const std::size_t uStep = static_cast<std::size_t>(step);
+
+  if (pip.target[uStep].empty()) {
+    io_.bug(1817);
+    return;
+  }
+
+  UnifyState stateVector;
+  char unifFlag = 0;
+  bool attempted = false;
+
+  if (!pip.user[uStep].empty()) {
+    if (pip.target[uStep] != pip.user[uStep]) {
+      if (messageFlag == 0) io_.print("Step %ld:\n", step + 1);
+      unifFlag = interactiveUnify(pip.target[uStep], pip.user[uStep], stateVector);
+      attempted = true;
+    } else if (!pip.source[uStep].empty() && pip.source[uStep] != pip.user[uStep]) {
+      if (messageFlag == 0) io_.print("Step %ld:\n", step + 1);
+      unifFlag = interactiveUnify(pip.source[uStep], pip.user[uStep], stateVector);
+      attempted = true;
+    }
+  } else if (!pip.source[uStep].empty() && pip.target[uStep] != pip.source[uStep]) {
+    if (messageFlag == 0) io_.print("Step %ld:\n", step + 1);
+    unifFlag = interactiveUnify(pip.target[uStep], pip.source[uStep], stateVector);
+    attempted = true;
+  }
+
+  if (!attempted) {
+    if (messageFlag == 1) {
+      io_.print("?Step %ld is already unified.\n", step + 1);
+    }
+    return;
+  }
+
+  if (unifFlag == 1) {
+    proofChangedFlag = true;
+    makeSubstAll(stateVector);
+  }
+}
+
+char ProofAssistant::interactiveUnify(std::span<const TokenId> schemeA,
+                                      std::span<const TokenId> schemeB,
+                                      UnifyState& state) {
+  if (spansEqual(schemeA, schemeB)) io_.bug(1818);
+
+  unifier_.unifTrialCount = 1;
+  long unifCount = 0;
+  bool reEntryFlag = false;
+  long minUnifWeight = -1;
+  long maxUnifWeight = 0;
+  std::vector<long> unifWeights;
+  const TokenId numMathToks = db_.numMathTokens;
+
+  while (true) {
+    const char unifFlag = unifier_.unifyH(schemeA, schemeB, state, reEntryFlag);
+    if (unifFlag == 2) {
+      io_.printLongLine("Unify:  " + db_.cvtMToString(schemeA), "    ", " ");
+      io_.printLongLine(" with:  " + db_.cvtMToString(schemeB), "    ", " ");
+      io_.print("The unification timed out.  Increase timeout (SET UNIFICATION_TIMEOUT) or\n");
+      io_.print("assign some variables (LET VARIABLE) or the step (LET STEP) manually.\n");
+      return 2;
+    }
+    if (unifFlag == 0) break;
+    reEntryFlag = true;
+
+    long thisUnifWeight = state.stackTop * 2;
+    long onesCount = 0;
+    long unkCount = 0;
+    for (long var = 0; var <= state.stackTop; ++var) {
+      const std::size_t uv = static_cast<std::size_t>(var);
+      const long len = state.stackUnkVarLen[uv];
+      thisUnifWeight += len;
+      if (len == 1) ++onesCount;
+      const std::size_t start = static_cast<std::size_t>(state.stackUnkVarStart[uv]);
+      for (long k = 0; k < len; ++k) {
+        if (state.unifiedScheme[start + static_cast<std::size_t>(k)] > numMathToks) {
+          ++unkCount;
+        }
+      }
+    }
+    thisUnifWeight = thisUnifWeight - onesCount + 7 * unkCount;
+
+    if (minUnifWeight == -1 || thisUnifWeight < minUnifWeight) minUnifWeight = thisUnifWeight;
+    if (thisUnifWeight > maxUnifWeight) maxUnifWeight = thisUnifWeight;
+    unifWeights.push_back(thisUnifWeight);
+    ++unifCount;
+  }
+
+  if (unifCount == 0) {
+    io_.print("The unification is not possible.  The proof has an error.\n");
+    return 0;
+  }
+
+  if (unifCount > 1) {
+    io_.printLongLine(
+        "There are " + std::to_string(unifCount) +
+            " possible unifications.  Please select the correct one or QUIT if "
+            "you want to UNIFY later.",
+        "    ", " ");
+    io_.printLongLine("Unify:  " + db_.cvtMToString(schemeA), "    ", " ");
+    io_.printLongLine(" with:  " + db_.cvtMToString(schemeB), "    ", " ");
+  }
+
+  long unifTrials = 0;
+  for (long trialWeight = minUnifWeight; trialWeight <= maxUnifWeight; ++trialWeight) {
+    if (elementIn(1, std::span<const long>(unifWeights), trialWeight) == 0) continue;
+
+    unifier_.unifTrialCount = 1;
+    reEntryFlag = false;
+    for (long unifNum = 1; unifNum <= unifCount; ++unifNum) {
+      const char unifFlag = unifier_.unifyH(schemeA, schemeB, state, reEntryFlag);
+      if (unifFlag != 1) io_.bug(1819);
+      reEntryFlag = true;
+      if (unifWeights[static_cast<std::size_t>(unifNum - 1)] != trialWeight) continue;
+
+      if (unifCount == 1) {
+        io_.print("Step was successfully unified.\n");
+        return 1;
+      }
+
+      ++unifTrials;
+      io_.print("Unification #%ld of %ld (weight = %ld):\n",
+                unifTrials, unifCount, trialWeight);
+      for (long var = 0; var <= state.stackTop; ++var) {
+        const std::size_t uv = static_cast<std::size_t>(var);
+        const std::size_t start = static_cast<std::size_t>(state.stackUnkVarStart[uv]);
+        const std::size_t len = static_cast<std::size_t>(state.stackUnkVarLen[uv]);
+        const std::string& vName =
+            db_.mathTokens[static_cast<std::size_t>(state.stackUnkVar[uv])].tokenName;
+        const std::span<const TokenId> valSpan(state.unifiedScheme.data() + start, len);
+        io_.printLongLine(
+            "  Replace \"" + vName + "\" with \"" + db_.cvtMToString(valSpan) + "\"",
+            "    ", " ");
+      }
+
+      while (true) {
+        const std::string ans = io_.cmdInput1("  Accept (A), reject (R), or quit (Q) <A>? ");
+        if (ans.empty()) return 1;
+        if (ans.size() == 1) {
+          if (ans[0] == 'R' || ans[0] == 'r') break;
+          if (ans[0] == 'Q' || ans[0] == 'q') return 3;
+          if (ans[0] == 'A' || ans[0] == 'a') return 1;
+        }
+      }
+    }
+  }
+
+  if (unifTrials != unifCount) io_.bug(1829);
+  return 3;
+}
+
+void ProofAssistant::autoUnify(bool congrats) {
+  const std::size_t plen = pip.proof.size();
+  UnifyState stateVector;
+  bool somethingChanged = true;
+  bool somethingNotUnified = false;
+
+  while (somethingChanged) {
+    somethingChanged = false;
+    for (std::size_t step = 0; step < plen; ++step) {
+      for (int pass = 0; pass < 3; ++pass) {
+        std::span<const TokenId> schemeA;
+        std::span<const TokenId> schemeB;
+        switch (pass) {
+          case 0:
+            schemeA = pip.target[step];
+            if (schemeA.empty()) {
+              io_.print("?Bad unification selected:  "
+                        "A proof step should never be completely empty\n");
+            }
+            schemeB = pip.user[step];
+            break;
+          case 1:
+            schemeA = pip.source[step];
+            schemeB = pip.user[step];
+            break;
+          case 2:
+            schemeA = pip.target[step];
+            schemeB = pip.source[step];
+            break;
+          default:
+            break;
+        }
+        if (schemeA.empty() || schemeB.empty()) continue;
+        if (spansEqual(schemeA, schemeB)) continue;
+
+        unifier_.unifTrialCount = 1;
+        const char unifFlag = unifier_.uniqueUnif(schemeA, schemeB, stateVector);
+        if (unifFlag != 1) somethingNotUnified = true;
+        if (unifFlag == 2) {
+          io_.print("A unification timeout occurred at step %ld.\n",
+                    static_cast<long>(step + 1));
+        }
+        if (unifFlag == 0) {
+          io_.print("Step %ld cannot be unified.  THERE IS AN ERROR IN THE PROOF.\n",
+                    static_cast<long>(step + 1));
+          continue;
+        }
+        if (unifFlag == 1) {
+          makeSubstAll(stateVector);
+          somethingChanged = true;
+          proofChangedFlag = true;
+        }
+      }
+    }
+  }
+
+  if (congrats && !somethingNotUnified &&
+      elementIn(1, std::span<const StmtId>(pip.proof), kProofUnknown) == 0) {
+    io_.print("CONGRATULATIONS!  The proof is complete.  Use SAVE NEW_PROOF to save it.\n");
+    io_.print("Note:  The Proof Assistant does not detect $d violations.  After saving\n");
+    io_.print("the proof, you should verify it with VERIFY PROOF.\n");
+  }
+}
+
+void ProofAssistant::makeSubstAll(const UnifyState& state) {
+  const std::size_t plen = pip.proof.size();
+  bool tmpFlag = false;
+  for (std::size_t step = 0; step < plen; ++step) {
+    pip.target[step] = unifier_.makeSubstUnif(tmpFlag, pip.target[step], state);
+    if (!pip.source[step].empty()) {
+      pip.source[step] = unifier_.makeSubstUnif(tmpFlag, pip.source[step], state);
+    }
+    if (!pip.user[step].empty()) {
+      pip.user[step] = unifier_.makeSubstUnif(tmpFlag, pip.user[step], state);
+    }
+  }
+}
+
+void ProofAssistant::replaceDummyVar(TokenId dummyVar, std::span<const TokenId> mString) {
+  long numSubs = 0;
+  long numSteps = 0;
+  const TokenId targetTok = dummyVar + db_.dummyVarBase;
+  const std::size_t plen = pip.proof.size();
+
+  for (std::size_t step = 0; step < plen; ++step) {
+    bool stepChanged = false;
+    replaceAllToken(pip.target[step], targetTok, mString, numSubs, stepChanged);
+    replaceAllToken(pip.source[step], targetTok, mString, numSubs, stepChanged);
+    replaceAllToken(pip.user[step], targetTok, mString, numSubs, stepChanged);
+    if (stepChanged) ++numSteps;
+  }
+
+  if (numSubs > 0) {
+    proofChangedFlag = true;
+    io_.print("%ld substitutions were made in %ld steps.\n", numSubs, numSteps);
+  } else {
+    io_.print("?The dummy variable $%ld is nowhere in the proof.\n",
+              static_cast<long>(dummyVar));
+  }
+}
+
+long ProofAssistant::subproofLen(std::span<const StmtId> proof, long endStep) const {
+  if (proof.empty() || endStep < 0 || static_cast<std::size_t>(endStep) >= proof.size()) {
+    io_.bug(1821);
+    return 0;
+  }
+  long lvl = 1;
+  long p = endStep + 1;
+  while (lvl > 0) {
+    --p;
+    --lvl;
+    if (p < 0) {
+      io_.bug(1821);
+      return endStep + 1;
+    }
+    const StmtId stmt = proof[static_cast<std::size_t>(p)];
+    if (stmt < 0) continue;
+    if (stmt < 1 || stmt > db_.numStatements) continue;
+    const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+    if (type == kStmtE || type == kStmtF) continue;
+    lvl += static_cast<long>(db_.reqHypSpan(stmt).size());
+  }
+  return endStep - p + 1;
+}
+
+char ProofAssistant::checkDummyVarIsolation(long testStep) const {
+  if (testStep < 0 || static_cast<std::size_t>(testStep) >= pip.proof.size()) return 0;
+  const std::size_t uStep = static_cast<std::size_t>(testStep);
+  const TokenId numMathToks = db_.numMathTokens;
+
+  std::vector<TokenId> dummyVarList;
+  for (TokenId tok : pip.target[uStep]) {
+    if (tok > numMathToks &&
+        elementIn(1, std::span<const TokenId>(dummyVarList), tok) == 0) {
+      dummyVarList.push_back(tok);
+    }
+  }
+  if (dummyVarList.empty()) return 0;
+
+  const long proofLen = static_cast<long>(pip.proof.size());
+  if (testStep == proofLen - 1) return 1;
+
+  const long parentStep = getParentStep(testStep);
+  if (parentStep < 0 || static_cast<std::size_t>(parentStep) >= pip.proof.size()) return 1;
+
+  for (TokenId tok : pip.target[static_cast<std::size_t>(parentStep)]) {
+    if (tok > numMathToks &&
+        elementIn(1, std::span<const TokenId>(dummyVarList), tok) != 0) {
+      return 2;
+    }
+  }
+
+  const StmtId parentStmt = pip.proof[static_cast<std::size_t>(parentStep)];
+  if (parentStmt < 0) {
+    io_.bug(1845);
+    return 1;
+  }
+  const char pType = db_.statements[static_cast<std::size_t>(parentStmt)].type;
+  if (pType != kStmtA && pType != kStmtP) {
+    io_.bug(1846);
+    return 1;
+  }
+
+  const auto parentHyps = db_.reqHypSpan(parentStmt);
+  bool sawTestStep = false;
+  long prfStep = parentStep - 1;
+  for (long hyp = static_cast<long>(parentHyps.size()) - 1; hyp >= 0; --hyp) {
+    if (hyp < static_cast<long>(parentHyps.size()) - 1) {
+      prfStep -= subproofLen(pip.proof, prfStep);
+    }
+    if (prfStep == testStep) {
+      sawTestStep = true;
+      continue;
+    }
+    const char hypType =
+        db_.statements[static_cast<std::size_t>(parentHyps[static_cast<std::size_t>(hyp)])].type;
+    if (hypType == kStmtE) {
+      for (TokenId tok : pip.target[static_cast<std::size_t>(prfStep)]) {
+        if (tok > numMathToks &&
+            elementIn(1, std::span<const TokenId>(dummyVarList), tok) != 0) {
+          return 2;
+        }
+      }
+    } else if (hypType != kStmtF) {
+      io_.bug(1848);
+    }
+  }
+  if (!sawTestStep) io_.bug(1847);
+  return 1;
+}
+
+long ProofAssistant::getParentStep(long startStep) const {
+  const long proofLen = static_cast<long>(pip.proof.size());
+  if (startStep < 0 || startStep >= proofLen) return startStep;
+
+  long stackPtr = 0;
+  for (long prfStep = startStep + 1; prfStep < proofLen; ++prfStep) {
+    const StmtId stmt = pip.proof[static_cast<std::size_t>(prfStep)];
+    if (stmt < 0) {
+      if (stmt != kProofUnknown) io_.bug(1842);
+      ++stackPtr;
+    } else if (stmt >= 1 && stmt <= db_.numStatements) {
+      const char type = db_.statements[static_cast<std::size_t>(stmt)].type;
+      if (type == kStmtE || type == kStmtF) {
+        ++stackPtr;
+      } else {
+        if (type != kStmtA && type != kStmtP) io_.bug(1843);
+        stackPtr = stackPtr - static_cast<long>(db_.reqHypSpan(stmt).size()) + 1;
+        if (stackPtr <= 0) return prfStep;
+      }
+    } else {
+      io_.bug(1843);
+      ++stackPtr;
+    }
+  }
+  if (startStep != proofLen - 1) io_.bug(1844);
+  return startStep;
+}
+
+void ProofAssistant::initProofStruct(ProofInProgress& proofStruct,
+                                     std::span<const StmtId> proof,
+                                     StmtId proveStmt) {
+  const bool swapped = (&proofStruct != &pip);
+  if (swapped) std::swap(proofStruct, pip);
+
+  ProofString tmpProof = unsquishProof(db_, proof, io_);
+  if (!pip.proof.empty()) io_.bug(1876);
+
+  pip.proof = std::move(tmpProof);
+  const std::size_t plen = pip.proof.size();
+  pip.target.assign(plen, MathString{});
+  pip.source.assign(plen, MathString{});
+  pip.user.assign(plen, MathString{});
+
+  if (plen > 0 && proveStmt >= 1 && proveStmt <= db_.numStatements) {
+    const auto stmtMath = db_.mathSpan(proveStmt);
+    pip.target[plen - 1].assign(stmtMath.begin(), stmtMath.end());
+    pipDummyVars = 0;
+    assignKnownSubProofs();
+    for (std::size_t step = 0; step < plen; ++step) {
+      if (pip.source[step].empty()) {
+        initStep(static_cast<long>(step));
+      }
+    }
+    autoUnify(false);
+  }
+
+  if (swapped) std::swap(proofStruct, pip);
+}
+
+void ProofAssistant::initProofStruct(std::span<const StmtId> proof, StmtId proveStmt) {
+  initProofStruct(pip, proof, proveStmt);
+}
+
+long ProofAssistant::processUndoStack(ProofInProgress& proofStruct,
+                                      UndoAction action,
+                                      std::string_view info,
+                                      long newStackSize) {
+  const long stackEnd = static_cast<long>(undoStack.size()) - 1;
+  if (undoPos < -1 || undoPos > stackEnd || undoPos > maxUndoStackSize ||
+      stackEnd < -1 || stackEnd > maxUndoStackSize) {
+    io_.bug(1858);
+  }
+
+  switch (action) {
+    case UndoAction::GetSize:
+    case UndoAction::GetStatus:
+      break;
+
+    case UndoAction::Init:
+      undoStack.clear();
+      undoPos = -1;
+      undoOverflowed_ = false;
+      undoAborted_ = false;
+      break;
+
+    case UndoAction::NewSize:
+      if (undoPos > 0) {
+        io_.print("The previous UNDOs are no longer available.\n");
+        undoAborted_ = true;
+      }
+      if (undoOverflowed_) undoAborted_ = true;
+      undoStack.clear();
+      undoPos = -1;
+      undoOverflowed_ = false;
+      if (newStackSize < 0) {
+        io_.bug(1867);
+        newStackSize = 0;
+      }
+      maxUndoStackSize = newStackSize;
+      break;
+
+    case UndoAction::Push: {
+      if (proofStruct.proof.empty()) {
+        io_.bug(1854);
+        break;
+      }
+      if (undoPos < stackEnd) {
+        undoStack.erase(undoStack.begin() + static_cast<std::ptrdiff_t>(undoPos + 1),
+                        undoStack.end());
+      }
+      if (undoPos == maxUndoStackSize) {
+        undoOverflowed_ = true;
+        if (!undoStack.empty()) {
+          undoStack.pop_front();
+          --undoPos;
+        }
+      }
+      ++undoPos;
+      undoStack.push_back(UndoEntry{proofStruct, std::string(info), pipDummyVars});
+      break;
+    }
+
+    case UndoAction::Undo:
+      if (undoPos < 0) {
+        io_.bug(1864);
+        break;
+      }
+      if (undoPos == 0) {
+        if (!undoOverflowed_) {
+          io_.print("There is nothing to undo.\n");
+        } else {
+          io_.printLongLine(
+              "Exceeded maximum of " + std::to_string(maxUndoStackSize) +
+                  " UNDOs.  To increase the number, see HELP SET UNDO.",
+              "", " ");
+        }
+        break;
+      }
+      io_.printLongLine(
+          "Undid:  " + undoStack[static_cast<std::size_t>(undoPos)].info, "", " ");
+      --undoPos;
+      proofStruct = undoStack[static_cast<std::size_t>(undoPos)].pip;
+      pipDummyVars = undoStack[static_cast<std::size_t>(undoPos)].pipDummyVars;
+      break;
+
+    case UndoAction::Redo:
+      if (undoPos >= stackEnd) {
+        io_.print("There is nothing more to redo.\n");
+        break;
+      }
+      ++undoPos;
+      proofStruct = undoStack[static_cast<std::size_t>(undoPos)].pip;
+      pipDummyVars = undoStack[static_cast<std::size_t>(undoPos)].pipDummyVars;
+      io_.printLongLine(
+          "Redid:  " + undoStack[static_cast<std::size_t>(undoPos)].info, "", " ");
+      break;
+
+    default:
+      io_.bug(1865);
+      break;
+  }
+
+  const long newEnd = static_cast<long>(undoStack.size()) - 1;
+  if (undoPos < -1 || undoPos > newEnd || undoPos > maxUndoStackSize ||
+      newEnd < -1 || newEnd > maxUndoStackSize) {
+    io_.bug(1866);
+  }
+
+  if (action == UndoAction::GetStatus) {
+    return (undoOverflowed_ || undoAborted_ || undoPos != 0) ? 1 : 0;
+  }
+  return maxUndoStackSize;
+}
+
+long ProofAssistant::processUndoStack(UndoAction action,
+                                      std::string_view info,
+                                      long newStackSize) {
+  return processUndoStack(pip, action, info, newStackSize);
+}
+
+}  // namespace mm

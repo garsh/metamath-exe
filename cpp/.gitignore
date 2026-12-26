@@ -1,0 +1,8 @@
+build/
+build-test/
+build-san/
+metamath-cpp
+metamath-cpp-test
+metamath-cpp-san
+*.o
+*.d

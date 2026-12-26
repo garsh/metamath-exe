@@ -1,0 +1,792 @@
+#include "database.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
+
+#include "fatal.hpp"
+
+namespace mm {
+
+void Database::clear() {
+  sourceBuf.clear();
+  sourceBuf.shrink_to_fit();
+
+  statements.clear();
+  statements.emplace_back();  // index 0
+  stmtMeta.clear();
+  stmtMeta.emplace_back();
+  stmtMeta[0].labelName = "(N/A)";
+  numStatements = 0;
+
+  mathPool.clear();
+  reqHypPool.clear();
+  reqVarPool.clear();
+  reqDisjAPool.clear();
+  reqDisjBPool.clear();
+
+  mathTokens.clear();
+  numMathTokens = 0;
+  dummyVarBase = 0;
+  dummyVars = 0;
+
+  assertionLabelMap.clear();
+  allLabelMap.clear();
+  mathTokenFirst.clear();
+  mathTokenMulti.clear();
+  maxSymbolLen = 0;
+  symbolLenExists.clear();
+
+  includeCalls.clear();
+  wrkProof.releaseAll();
+
+  proveStatement = 0;
+  currentScope = 0;
+  sourceHasBeenRead = false;
+  sourceChanged = false;
+  hasEmptySubst = false;
+
+  resetMarkupCache();
+  contribCacheInit_ = false;
+  contribList_.clear();
+  contribDateList_.clear();
+  reviserList_.clear();
+  reviseDateList_.clear();
+  shortenerList_.clear();
+  shortenDateList_.clear();
+  mostRecentDateList_.clear();
+  contribErrList_.clear();
+}
+
+void Database::resetMarkupCache() {
+  markupCacheInit_ = false;
+  commentSearched_.clear();
+  proofDiscouraged_.clear();
+  usageDiscouraged_.clear();
+}
+
+void Database::setMathString(StmtId stmt, std::span<const TokenId> tokens) {
+  Statement& s = statements[static_cast<std::size_t>(stmt)];
+  s.mathOffset = static_cast<uint32_t>(mathPool.size());
+  s.mathLen = static_cast<uint32_t>(tokens.size());
+  mathPool.insert(mathPool.end(), tokens.begin(), tokens.end());
+}
+
+void Database::setReqHypList(StmtId stmt, std::span<const StmtId> hyps) {
+  Statement& s = statements[static_cast<std::size_t>(stmt)];
+  s.reqHypOffset = static_cast<uint32_t>(reqHypPool.size());
+  s.reqHypLen = static_cast<uint32_t>(hyps.size());
+  reqHypPool.insert(reqHypPool.end(), hyps.begin(), hyps.end());
+}
+
+void Database::setReqVarList(StmtId stmt, std::span<const TokenId> vars) {
+  Statement& s = statements[static_cast<std::size_t>(stmt)];
+  s.reqVarOffset = static_cast<uint32_t>(reqVarPool.size());
+  s.reqVarLen = static_cast<uint32_t>(vars.size());
+  reqVarPool.insert(reqVarPool.end(), vars.begin(), vars.end());
+}
+
+void Database::setReqDisjVars(StmtId stmt, std::span<const TokenId> disjA,
+                              std::span<const TokenId> disjB,
+                              std::span<const StmtId> disjStmt) {
+  Statement& s = statements[static_cast<std::size_t>(stmt)];
+  s.reqDisjOffset = static_cast<uint32_t>(reqDisjAPool.size());
+  s.reqDisjLen = static_cast<uint32_t>(disjA.size());
+  reqDisjAPool.insert(reqDisjAPool.end(), disjA.begin(), disjA.end());
+  reqDisjBPool.insert(reqDisjBPool.end(), disjB.begin(), disjB.end());
+  StatementMeta& m = stmtMeta[static_cast<std::size_t>(stmt)];
+  m.reqDisjVarsStmt.assign(disjStmt.begin(), disjStmt.end());
+}
+
+void Database::declareDummyVars(TokenId numNewVars) {
+  if (numNewVars <= 0) return;
+  const std::size_t needed = static_cast<std::size_t>(dummyVarBase + dummyVars + numNewVars + 1);
+  if (mathTokens.size() < needed) {
+    mathTokens.resize(needed);
+  }
+  for (TokenId i = 0; i < numNewVars; ++i) {
+    ++dummyVars;
+    const TokenId idx = dummyVarBase + dummyVars;
+    MathToken& tok = mathTokens[static_cast<std::size_t>(idx)];
+    tok.tokenName = "$" + std::to_string(dummyVars);
+    tok.tokenType = kTokVar;
+    tok.active = false;
+    tok.scope = 0;
+    tok.tmp = 0;
+    tok.statement = 0;
+    tok.endStatement = numStatements;
+  }
+}
+
+StmtId Database::lookupLabel(std::string_view label) const noexcept {
+  auto it = assertionLabelMap.find(label);
+  return it == assertionLabelMap.end() ? -1 : it->second;
+}
+
+StmtId Database::lookupAnyLabel(std::string_view label) const noexcept {
+  auto it = allLabelMap.find(label);
+  return it == allLabelMap.end() ? -1 : it->second;
+}
+
+bool Database::hasAnyLabel(std::string_view label) const noexcept {
+  return allLabelMap.find(label) != allLabelMap.end();
+}
+
+bool Database::matchesLabelList(std::string_view testString, std::string_view pattern,
+                                char wildCard, char oneCharWildCard) const {
+  const long entries = numEntries(pattern);
+  for (long i = 1; i <= entries; ++i) {
+    if (matchesLabel(testString, entryView(i, pattern), wildCard, oneCharWildCard)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Database::matchesLabel(std::string_view testString, std::string_view pattern,
+                            char wildCard, char oneCharWildCard) const {
+  if (wildCard == '*') {
+    const std::size_t tilde = pattern.find('~');
+    if (tilde != std::string_view::npos) {
+      const StmtId s1 = (tilde == 0) ? 1 : lookupLabel(pattern.substr(0, tilde));
+      const StmtId s2 = lookupLabel(testString);
+      const StmtId s3 = (tilde + 1 == pattern.size())
+                            ? numStatements
+                            : lookupLabel(pattern.substr(tilde + 1));
+      return s1 >= 1 && s2 >= 1 && s3 >= 1 && s1 <= s2 && s2 <= s3;
+    }
+    if (!pattern.empty() && pattern[0] == '#') {
+      const StmtId s1 = static_cast<StmtId>(val(pattern.substr(1)));
+      if (s1 < 1 || s1 > numStatements) return false;
+      return stmtMeta[static_cast<std::size_t>(s1)].labelName == testString;
+    }
+    if (!pattern.empty() && pattern[0] == '@') {
+      const StmtId s1 = lookupLabel(testString);
+      if (s1 < 1) return false;
+      const int32_t pink = static_cast<int32_t>(val(pattern.substr(1)));
+      return stmtMeta[static_cast<std::size_t>(s1)].pinkNumber == pink;
+    }
+    if (pattern == "=") {
+      return proveStatement == lookupLabel(testString);
+    }
+    if (pattern == "%") {
+      const StmtId s1 = lookupLabel(testString);
+      if (s1 > 0 && statements[static_cast<std::size_t>(s1)].type == kStmtP) {
+        return stmtMeta[static_cast<std::size_t>(s1)].proofSection.changed;
+      }
+      return false;
+    }
+  }
+  return wildcardMatch(testString, pattern, wildCard, oneCharWildCard);
+}
+
+std::string Database::cvtMToString(std::span<const TokenId> s) const {
+  if (s.empty()) return {};
+  std::size_t total = s.size() - 1;  // spaces
+  for (TokenId tok : s) {
+    if (tok >= 0 && static_cast<std::size_t>(tok) < mathTokens.size()) {
+      total += mathTokens[static_cast<std::size_t>(tok)].tokenName.size();
+    }
+  }
+  std::string out;
+  out.reserve(total);
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (i > 0) out.push_back(' ');
+    const TokenId tok = s[i];
+    if (tok >= 0 && static_cast<std::size_t>(tok) < mathTokens.size()) {
+      out += mathTokens[static_cast<std::size_t>(tok)].tokenName;
+    }
+  }
+  return out;
+}
+
+std::string Database::cvtRToString(std::span<const StmtId> proof, bool explicitTargets,
+                                   StmtId statemNum, ConsoleIO& io) const {
+  const std::size_t plen = proof.size();
+  std::vector<StmtId> targetHyps;
+  if (explicitTargets) {
+    if (statemNum <= 0) io.bug(1388);
+    targetHyps = getTargetHyp(proof, statemNum, io);
+  }
+
+  // Collect steps referenced by local labels.
+  std::unordered_set<StmtId> localLabelSet;
+  for (std::size_t step = 0; step < plen; ++step) {
+    const StmtId stmt = proof[step];
+    if (stmt <= -1000) {
+      localLabelSet.insert(-1000 - stmt);
+    }
+  }
+
+  std::vector<long> localLabelNames(plen, 0);
+  long nextLocNum = 1;
+  std::string out;
+  out.reserve(plen * 8);
+
+  for (std::size_t step = 0; step < plen; ++step) {
+    if (step > 0) out.push_back(' ');
+    const StmtId stmt = proof[step];
+    if (explicitTargets && step < targetHyps.size()) {
+      const StmtId tgt = targetHyps[step];
+      if (tgt <= 0) io.bug(1390);
+      out += stmtMeta[static_cast<std::size_t>(tgt)].labelName;
+      out.push_back('=');
+    }
+    if (stmt < 0) {
+      if (stmt <= -1000) {
+        const StmtId ref = -1000 - stmt;
+        if (ref >= 0 && static_cast<std::size_t>(ref) < plen &&
+            localLabelNames[static_cast<std::size_t>(ref)] > 0) {
+          out += std::to_string(localLabelNames[static_cast<std::size_t>(ref)]);
+        } else {
+          out += "?";
+        }
+      } else {
+        out.push_back(static_cast<char>(-stmt));
+      }
+    } else {
+      if (localLabelSet.count(static_cast<StmtId>(step)) > 0) {
+        const long num = nextLocNum++;
+        localLabelNames[step] = num;
+        out += std::to_string(num);
+        out.push_back(':');
+      }
+      if (stmt >= 1 && stmt <= numStatements) {
+        out += stmtMeta[static_cast<std::size_t>(stmt)].labelName;
+      } else {
+        out.push_back('?');
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<TokenId> Database::extractVars(std::span<const TokenId> m) const {
+  std::vector<TokenId> vars;
+  for (TokenId tok : m) {
+    if (tok >= 0 && static_cast<std::size_t>(tok) < mathTokens.size() &&
+        mathTokens[static_cast<std::size_t>(tok)].tokenType == kTokVar) {
+      if (std::find(vars.begin(), vars.end(), tok) == vars.end()) {
+        vars.push_back(tok);
+      }
+    }
+  }
+  return vars;
+}
+
+std::vector<TokenId> Database::setUnion(std::span<const TokenId> a,
+                                        std::span<const TokenId> b) const {
+  std::vector<TokenId> out(a.begin(), a.end());
+  for (TokenId x : b) {
+    if (std::find(out.begin(), out.end(), x) == out.end()) {
+      out.push_back(x);
+    }
+  }
+  return out;
+}
+
+std::vector<TokenId> Database::setIntersection(std::span<const TokenId> a,
+                                               std::span<const TokenId> b) const {
+  std::vector<TokenId> out;
+  for (TokenId x : a) {
+    if (std::find(b.begin(), b.end(), x) != b.end() &&
+        std::find(out.begin(), out.end(), x) == out.end()) {
+      out.push_back(x);
+    }
+  }
+  return out;
+}
+
+std::vector<TokenId> Database::setMinus(std::span<const TokenId> a,
+                                        std::span<const TokenId> b) const {
+  std::vector<TokenId> out;
+  for (TokenId x : a) {
+    if (std::find(b.begin(), b.end(), x) == b.end() &&
+        std::find(out.begin(), out.end(), x) == out.end()) {
+      out.push_back(x);
+    }
+  }
+  return out;
+}
+
+long Database::getSubproofLen(std::span<const StmtId> proof, long step, ConsoleIO& io) const {
+  if (step < 0) io.bug(1329);
+  if (static_cast<std::size_t>(step) >= proof.size()) io.bug(1329);
+  long remaining = 1;
+  long cur = step;
+  while (remaining > 0) {
+    if (cur < 0) {
+      io.bug(1329);
+      return step + 1;
+    }
+    const StmtId stmt = proof[static_cast<std::size_t>(cur)];
+    if (stmt > 0) {
+      const Statement& s = statements[static_cast<std::size_t>(stmt)];
+      if (s.type == kStmtA || s.type == kStmtP) {
+        remaining += static_cast<long>(s.reqHypLen);
+      }
+    }
+    --remaining;
+    --cur;
+  }
+  return step - cur;
+}
+
+namespace {
+
+void fillIndentation(const Database& db, std::span<const StmtId> proof,
+                     std::size_t start, std::size_t len, long level,
+                     std::vector<long>& out, ConsoleIO& io) {
+  if (len == 0) return;
+  const std::size_t endIdx = start + len - 1;
+  const StmtId stmt = proof[endIdx];
+  out[endIdx] = level;
+  if (stmt < 0) {
+    if (len != 1) io.bug(1330);
+    return;
+  }
+  const Statement& s = db.statements[static_cast<std::size_t>(stmt)];
+  if (s.type == kStmtF || s.type == kStmtE) {
+    if (len != 1) io.bug(1331);
+    return;
+  }
+  if (s.type != kStmtA && s.type != kStmtP) io.bug(1332);
+  long pos = static_cast<long>(endIdx) - 1;
+  for (uint32_t i = 0; i < s.reqHypLen; ++i) {
+    const long splen = db.getSubproofLen(proof, pos, io);
+    const std::size_t subStart = static_cast<std::size_t>(pos - splen + 1);
+    fillIndentation(db, proof, subStart, static_cast<std::size_t>(splen), level + 1, out, io);
+    pos -= splen;
+  }
+  if (pos != static_cast<long>(start) - 1) io.bug(333);
+}
+
+void fillEssential(const Database& db, std::span<const StmtId> proof,
+                   std::size_t start, std::size_t len,
+                   std::vector<char>& out, ConsoleIO& io) {
+  if (len == 0) io.bug(1343);
+  const std::size_t endIdx = start + len - 1;
+  const StmtId stmt = proof[endIdx];
+  out[endIdx] = 1;
+  if (stmt < 0) {
+    if (len != 1) io.bug(1334);
+    if (stmt != kProofUnknown && stmt > -1000) io.bug(1335);
+    return;
+  }
+  const Statement& s = db.statements[static_cast<std::size_t>(stmt)];
+  if (s.type == kStmtF || s.type == kStmtE) {
+    if (len != 1) io.bug(1336);
+    return;
+  }
+  if (s.type != kStmtA && s.type != kStmtP) io.bug(1337);
+  const auto hyps = db.reqHypSpan(stmt);
+  long pos = static_cast<long>(endIdx) - 1;
+  for (std::size_t i = 0; i < hyps.size(); ++i) {
+    const long splen = db.getSubproofLen(proof, pos, io);
+    const StmtId hypStmt = hyps[hyps.size() - i - 1];
+    if (db.statements[static_cast<std::size_t>(hypStmt)].type == kStmtE) {
+      const std::size_t subStart = static_cast<std::size_t>(pos - splen + 1);
+      fillEssential(db, proof, subStart, static_cast<std::size_t>(splen), out, io);
+    }
+    pos -= splen;
+  }
+  if (pos != static_cast<long>(start) - 1) io.bug(1338);
+}
+
+void fillTargetHyp(const Database& db, std::span<const StmtId> proof,
+                   std::size_t start, std::size_t len, StmtId statemNum,
+                   std::vector<StmtId>& out, ConsoleIO& io) {
+  if (len == 0) return;
+  const std::size_t endIdx = start + len - 1;
+  const StmtId stmt = proof[endIdx];
+  if (statemNum != 0) out[endIdx] = statemNum;
+  if (stmt < 0) {
+    if (len != 1) io.bug(1339);
+    if (stmt != kProofUnknown) io.bug(1340);
+    return;
+  }
+  const Statement& s = db.statements[static_cast<std::size_t>(stmt)];
+  if (s.type == kStmtF || s.type == kStmtE) {
+    if (len != 1) io.bug(1341);
+    return;
+  }
+  if (s.type != kStmtA && s.type != kStmtP) io.bug(1342);
+  const auto hyps = db.reqHypSpan(stmt);
+  long pos = static_cast<long>(endIdx) - 1;
+  for (std::size_t i = 0; i < hyps.size(); ++i) {
+    const long splen = db.getSubproofLen(proof, pos, io);
+    const StmtId hypStmt = hyps[hyps.size() - i - 1];
+    if (splen > 1) {
+      const std::size_t subStart = static_cast<std::size_t>(pos - splen + 1);
+      fillTargetHyp(db, proof, subStart, static_cast<std::size_t>(splen), hypStmt, out, io);
+    } else {
+      out[static_cast<std::size_t>(pos)] = hypStmt;
+    }
+    pos -= splen;
+  }
+  if (pos != static_cast<long>(start) - 1) io.bug(343);
+}
+
+}  // namespace
+
+std::vector<long> Database::getIndentation(std::span<const StmtId> proof,
+                                           long startingLevel, ConsoleIO& io) const {
+  std::vector<long> out(proof.size(), 0);
+  if (!proof.empty()) {
+    fillIndentation(*this, proof, 0, proof.size(), startingLevel, out, io);
+  }
+  return out;
+}
+
+std::vector<char> Database::getEssential(std::span<const StmtId> proof, ConsoleIO& io) const {
+  std::vector<char> out(proof.size(), 0);
+  if (!proof.empty()) {
+    fillEssential(*this, proof, 0, proof.size(), out, io);
+  }
+  return out;
+}
+
+std::vector<StmtId> Database::getTargetHyp(std::span<const StmtId> proof,
+                                           StmtId statemNum, ConsoleIO& io) const {
+  std::vector<StmtId> out(proof.size(), 0);
+  if (!proof.empty()) {
+    fillTargetHyp(*this, proof, 0, proof.size(), statemNum, out, io);
+  }
+  return out;
+}
+
+long Database::getSourceIndentation(StmtId statemNum) const {
+  const std::string_view sec = stmtMeta[static_cast<std::size_t>(statemNum)].labelSection.view(sourceBuf);
+  if (sec.empty()) return 0;
+  std::size_t idx = sec.size();
+  while (idx > 0 && sec[idx - 1] != '\n') --idx;
+  long indent = 0;
+  while (idx < sec.size() && sec[idx] == ' ') {
+    ++indent;
+    ++idx;
+  }
+  return indent;
+}
+
+std::string Database::getDescription(StmtId statemNum) const {
+  const std::string_view sec = stmtMeta[static_cast<std::size_t>(statemNum)].labelSection.view(sourceBuf);
+  const long p1 = rinstr(sec, "$(");
+  const long p2 = rinstr(sec, "$)");
+  if (p1 == 0 || p2 == 0 || p2 < p1) return {};
+  return edit(segView(sec, p1 + 2, p2 - 1),
+              EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+}
+
+std::string Database::getDescriptionAndLabel(StmtId stmt) const {
+  const std::string_view sec = stmtMeta[static_cast<std::size_t>(stmt)].labelSection.view(sourceBuf);
+  const long p1 = rinstr(sec, "$(");
+  const long p2 = rinstr(sec, "$)");
+  if (p1 == 0 || p2 == 0 || p2 < p1) return std::string(sec);
+  std::size_t start = static_cast<std::size_t>(p1 - 1);
+  while (start > 0 && (sec[start - 1] == ' ' || sec[start - 1] == '\n')) --start;
+  std::string_view res = sec.substr(start);
+  bool drop = false;
+  if (res.find("\n-.-.") != std::string_view::npos ||
+      res.find("\n=-=-") != std::string_view::npos ||
+      res.find("\n#*#*") != std::string_view::npos ||
+      res.find("\n####") != std::string_view::npos ||
+      res.find("$[") != std::string_view::npos ||
+      res.find("$j") != std::string_view::npos) {
+    drop = true;
+  }
+  if (drop) {
+    const long closePos = rinstr(res, "$)");
+    if (closePos > 0) {
+      res = rightView(res, closePos + 2);
+    }
+  }
+  return std::string(res);
+}
+
+bool Database::getMarkupFlag(StmtId statemNum, char mode) {
+  if (mode == kMarkupReset) {
+    resetMarkupCache();
+    return false;
+  }
+  if (!markupCacheInit_) {
+    markupCacheInit_ = true;
+    if (proofDiscouragedMarkup.empty()) proofDiscouragedMarkup = kProofDiscouragedMarkup;
+    if (usageDiscouragedMarkup.empty()) usageDiscouragedMarkup = kUsageDiscouragedMarkup;
+    const std::size_t sz = static_cast<std::size_t>(numStatements) + 1;
+    commentSearched_.assign(sz, 0);
+    proofDiscouraged_.assign(sz, 0);
+    usageDiscouraged_.assign(sz, 0);
+  }
+  if (statemNum < 1 || statemNum > numStatements) return false;
+  const std::size_t idx = static_cast<std::size_t>(statemNum);
+  if (!commentSearched_[idx]) {
+    const char type = statements[idx].type;
+    if (type == kStmtA || type == kStmtP) {
+      std::string descr = getDescription(statemNum);
+      descr = edit(descr, EditFlags::kDiscardCtrl | EditFlags::kDiscardLeadingBlanks |
+                              EditFlags::kReduceBlanks | EditFlags::kDiscardTrailingBlanks);
+      proofDiscouraged_[idx] = (descr.find(proofDiscouragedMarkup) != std::string::npos) ? 1 : 0;
+      usageDiscouraged_[idx] = (descr.find(usageDiscouragedMarkup) != std::string::npos) ? 1 : 0;
+    }
+    commentSearched_[idx] = 1;
+  }
+  if (mode == kMarkupProofDiscouraged) return proofDiscouraged_[idx] != 0;
+  if (mode == kMarkupUsageDiscouraged) return usageDiscouraged_[idx] != 0;
+  return false;
+}
+
+void Database::getProofDate(StmtId stmtNum, std::string& date1, std::string& date2) const {
+  date1.clear();
+  date2.clear();
+  if (stmtNum < 0 || stmtNum > numStatements) return;
+  const std::string_view nextSec =
+      stmtMeta[static_cast<std::size_t>(stmtNum + 1)].labelSection.view(sourceBuf);
+  std::string compact = edit(nextSec, EditFlags::kDiscardAllBlanks);
+  const long p1 = instr(1, compact, "$([");
+  const long p2 = (p1 > 0) ? instr(p1, compact, "]$)") : 0;
+  if (p1 > 0 && p2 > 0) {
+    date1 = seg(compact, p1 + 3, p2 - 1);
+    const long p3 = instr(p2, compact, "$([");
+    const long p4 = (p3 > 0) ? instr(p3, compact, "]$)") : 0;
+    if (p3 > 0 && p4 > 0) {
+      date2 = seg(compact, p3 + 3, p4 - 1);
+    }
+  }
+}
+
+std::string Database::getContrib(StmtId stmtNum, char mode, ConsoleIO& io) {
+  static constexpr std::string_view kContribMatch = "(Contributed by ";
+  static constexpr std::string_view kReviseMatch = "(Revised by ";
+  static constexpr std::string_view kShortenMatch = "(Proof shortened by ";
+
+  if (mode == kGcReset) {
+    contribCacheInit_ = false;
+    contribList_.clear();
+    contribDateList_.clear();
+    reviserList_.clear();
+    reviseDateList_.clear();
+    shortenerList_.clear();
+    shortenDateList_.clear();
+    mostRecentDateList_.clear();
+    contribErrList_.clear();
+    return {};
+  }
+
+  if (!contribCacheInit_) {
+    contribCacheInit_ = true;
+    const std::size_t sz = static_cast<std::size_t>(numStatements) + 1;
+    contribList_.assign(sz, "");
+    contribDateList_.assign(sz, "");
+    reviserList_.assign(sz, "");
+    reviseDateList_.assign(sz, "");
+    shortenerList_.assign(sz, "");
+    shortenDateList_.assign(sz, "");
+    mostRecentDateList_.assign(sz, "");
+    contribErrList_.assign(sz, 0);
+  }
+
+  if (stmtNum < 1 || stmtNum > numStatements) io.bug(1394);
+  const std::size_t idx = static_cast<std::size_t>(stmtNum);
+
+  if (mode == kGcResetStmt) {
+    contribErrList_[idx] = 0;
+    return {};
+  }
+
+  const bool needCheck = (mode == kGcErrorCheckSilent || mode == kGcErrorCheckPrint);
+  if (contribErrList_[idx] == 0 || needCheck) {
+    std::string descr = getDescription(stmtNum);
+    // Replace LF with space and collapse spaces
+    for (char& c : descr) {
+      if (c == '\n') c = ' ';
+    }
+    descr = edit(descr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
+                            EditFlags::kDiscardTrailingBlanks);
+
+    auto extractField = [&](std::string_view tag, std::string& who, std::string& dt,
+                            long& tagPos, bool last) -> bool {
+      who.clear();
+      dt.clear();
+      tagPos = last ? rinstr(descr, tag) : instr(1, descr, tag);
+      if (tagPos == 0) return false;
+      const long comma = instr(tagPos + static_cast<long>(tag.size()), descr, ",");
+      const long close = instr(tagPos + static_cast<long>(tag.size()), descr, ".)");
+      if (comma == 0 || close == 0 || comma > close) {
+        return true;  // malformed
+      }
+      who = edit(segView(descr, tagPos + static_cast<long>(tag.size()), comma - 1),
+                 EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+      dt = edit(segView(descr, comma + 1, close - 1),
+                EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+      return false;
+    };
+
+    long cStart = 0, rStart = 0, sStart = 0;
+    std::string cWho, cDate, rWho, rDate, sWho, sDate;
+    bool err = false;
+    err |= extractField(kContribMatch, cWho, cDate, cStart, false);
+    err |= extractField(kReviseMatch, rWho, rDate, rStart, true);
+    err |= extractField(kShortenMatch, sWho, sDate, sStart, true);
+
+    std::string mostRecent = cDate;
+    if (compareDates(mostRecent, rDate) == -1) mostRecent = rDate;
+    if (compareDates(mostRecent, sDate) == -1) mostRecent = sDate;
+
+    contribList_[idx] = cWho;
+    contribDateList_[idx] = cDate;
+    reviserList_[idx] = rWho;
+    reviseDateList_[idx] = rDate;
+    shortenerList_[idx] = sWho;
+    shortenDateList_[idx] = sDate;
+    mostRecentDateList_[idx] = mostRecent;
+
+    if (needCheck) {
+      const char stType = statements[idx].type;
+      const std::string& lbl = stmtMeta[idx].labelName;
+      // Skip syntax $a statements (convention matching src/mmdata.c).
+      if (!(stType == kStmtA && !startsWith(lbl, "df-") && !startsWith(lbl, "ax-"))) {
+        if (cStart == 0) {
+          err = true;
+          if (mode == kGcErrorCheckPrint) {
+            io.printLongLine(
+                "?Warning: There is no \"" +
+                    edit(kContribMatch,
+                         EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks) +
+                    "...)\" in the comment above statement " +
+                    std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                "    ", " ");
+          }
+        }
+        if (cStart != 0 && instr(cStart + 1, descr, kContribMatch) != 0) {
+          err = true;
+          if (mode == kGcErrorCheckPrint) {
+            io.printLongLine(
+                "?Warning: There is more than one \"" +
+                    edit(kContribMatch,
+                         EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks) +
+                    "...)\" in the comment above statement " +
+                    std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                "    ", " ");
+          }
+        }
+        auto checkComma = [&](std::string_view who, std::string_view label) {
+          if (who.find(',') != std::string_view::npos) {
+            err = true;
+            if (mode == kGcErrorCheckPrint) {
+              io.printLongLine(
+                  "?Warning: There is a comma in the " + std::string(label) +
+                      " name \"" + std::string(who) + "\" in the comment above statement " +
+                      std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                  "    ", " ");
+            }
+          }
+        };
+        checkComma(cWho, "contributor");
+        checkComma(rWho, "reviser");
+        checkComma(sWho, "proof shortener");
+
+        auto checkDateFmt = [&](std::string_view tag, std::string_view dt) {
+          if (dt.empty()) return;
+          long dd = 0, mmm = 0, yyyy = 0;
+          if (parseDate(dt, dd, mmm, yyyy) || buildDate(dd, mmm, yyyy) != dt) {
+            err = true;
+            if (mode == kGcErrorCheckPrint) {
+              io.printLongLine(
+                  "?Warning: There is a formatting error in the \"" +
+                      edit(tag, EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks) +
+                      "...)\" date \"" + std::string(dt) + "\" in the comment above statement " +
+                      std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                  "    ", " ");
+            }
+          }
+        };
+        checkDateFmt(kContribMatch, cDate);
+        checkDateFmt(kReviseMatch, rDate);
+        checkDateFmt(kShortenMatch, sDate);
+        if (!cDate.empty() &&
+            ((!rDate.empty() && compareDates(cDate, rDate) != -1) ||
+             (!sDate.empty() && compareDates(cDate, sDate) != -1))) {
+          err = true;
+          if (mode == kGcErrorCheckPrint) {
+            io.printLongLine(
+                "?Warning: The \"(Contributed by...)\" date is not earlier than the "
+                "\"(Revised by...)\" or \"(Proof shortened by...)\" date in the comment above statement " +
+                    std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                "    ", " ");
+          }
+        }
+        if (!rDate.empty() && !sDate.empty()) {
+          const int cmp = compareDates(rDate, sDate);
+          if ((rStart < sStart && cmp == 1) || (rStart > sStart && cmp == -1)) {
+            err = true;
+            if (mode == kGcErrorCheckPrint) {
+              io.printLongLine(
+                  "?Warning: The \"(Revised by...)\" and \"(Proof shortened by...)\" dates are in the "
+                  "wrong order in the comment above statement " +
+                      std::to_string(stmtNum) + ", label \"" + lbl + "\".",
+                  "    ", " ");
+            }
+          }
+        }
+      }
+      contribErrList_[idx] = err ? 2 : 1;
+      return err ? "F" : "P";
+    }
+    contribErrList_[idx] = err ? 2 : 1;
+  }
+
+  switch (mode) {
+    case kGcContributor: return contribList_[idx];
+    case kGcContribDate: return contribDateList_[idx];
+    case kGcReviser: return reviserList_[idx];
+    case kGcReviseDate: return reviseDateList_[idx];
+    case kGcShortener: return shortenerList_[idx];
+    case kGcShortenDate: return shortenDateList_[idx];
+    case kGcMostRecentDate: return mostRecentDateList_[idx];
+    case kGcErrorCheckSilent:
+    case kGcErrorCheckPrint:
+      return (contribErrList_[idx] == 2) ? "F" : "P";
+    default: return {};
+  }
+}
+
+long knapsack01(long items, const long* size, const long* worth, long maxSize,
+                std::vector<char>& itemIncluded) {
+  itemIncluded.assign(static_cast<std::size_t>(items), 0);
+  if (items <= 0 || maxSize <= 0) return 0;
+
+  // Compact DP table matching mmdata.c knapsack01()
+  const std::size_t W = static_cast<std::size_t>(maxSize) + 1;
+  const std::size_t N = static_cast<std::size_t>(items) + 1;
+  std::vector<long> dp(N * W, 0);
+  std::vector<uint8_t> keep(N * W, 0);
+
+  for (std::size_t i = 1; i < N; ++i) {
+    const long sz = size[i - 1];
+    const long val = worth[i - 1];
+    const std::size_t row = i * W;
+    const std::size_t prev = (i - 1) * W;
+    for (std::size_t w = 0; w < W; ++w) {
+      long best = dp[prev + w];
+      if (sz >= 0 && static_cast<std::size_t>(sz) <= w) {
+        const long cand = dp[prev + w - static_cast<std::size_t>(sz)] + val;
+        if (cand > best) {
+          best = cand;
+          keep[row + w] = 1;
+        }
+      }
+      dp[row + w] = best;
+    }
+  }
+
+  std::size_t w = static_cast<std::size_t>(maxSize);
+  for (std::size_t i = static_cast<std::size_t>(items); i >= 1; --i) {
+    if (keep[i * W + w]) {
+      itemIncluded[i - 1] = 1;
+      w -= static_cast<std::size_t>(size[i - 1]);
+    }
+  }
+  return dp[static_cast<std::size_t>(items) * W + static_cast<std::size_t>(maxSize)];
+}
+
+}  // namespace mm

@@ -1,0 +1,243 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "compress.hpp"
+#include "database.hpp"
+#include "fatal.hpp"
+#include "io.hpp"
+#include "parser.hpp"
+#include "str_util.hpp"
+#include "unifier.hpp"
+
+using namespace mm;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(expr)                                                           \
+  do {                                                                        \
+    if (!(expr)) {                                                            \
+      std::printf("\n%s:%d: %s: assertion %s failed\n", __FILE__, __LINE__,   \
+                  __func__, #expr);                                           \
+      return false;                                                           \
+    }                                                                         \
+  } while (0)
+
+void runTest(bool (*fn)(), const char* name) {
+  std::printf("running %s... ", name);
+  if (fn()) {
+    std::printf("ok\n");
+  } else {
+    std::printf("FAILED\n");
+    ++g_failures;
+  }
+}
+
+bool test_fatal_unsignedToString() {
+  CHECK(std::strcmp(FatalError::unsignedToStringForTest(0), "0") == 0);
+  CHECK(std::strcmp(FatalError::unsignedToStringForTest(123), "123") == 0);
+  CHECK(std::strtoul(FatalError::unsignedToStringForTest(~0u), nullptr, 10) == ~0u);
+  return true;
+}
+
+bool test_fatal_init() {
+  FatalError::corruptBufferForTest();
+  FatalError::init();
+  CHECK(FatalError::verifyInitForTest());
+  return true;
+}
+
+bool test_fatal_overflow_and_push() {
+  FatalError::init();
+  CHECK(FatalError::isEmpty());
+  CHECK(!FatalError::isOverflow());
+  CHECK(FatalError::push("%s", ""));
+  CHECK(FatalError::isEmpty());
+  CHECK(FatalError::push(nullptr));
+  CHECK(FatalError::push("abc"));
+  CHECK(std::strcmp(FatalError::bufferText(), "abc") == 0);
+  CHECK(!FatalError::isEmpty());
+  CHECK(FatalError::lastChar() == 'c');
+  CHECK(FatalError::push("x%sy%uz%%", "--", 123u));
+  CHECK(std::strcmp(FatalError::bufferText(), "abcx--y123z%") == 0);
+
+  FatalError::limitFreeBufferForTest(2);
+  CHECK(!FatalError::push("abc"));
+  CHECK(std::strcmp(FatalError::bufferText(), "$ab$") == 0);
+  CHECK(FatalError::isOverflow());
+  CHECK(!FatalError::push(nullptr));
+  return true;
+}
+
+bool test_fatal_finish_and_ellipsis() {
+  FatalError::init();
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "") == 0);
+
+  CHECK(FatalError::push("aaa"));
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "aaa\n") == 0);
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "aaa\n") == 0);
+
+  FatalError::init();
+  while (!FatalError::isOverflow()) {
+    FatalError::push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  }
+  CHECK(std::strcmp(FatalError::bufferText() + kFatalMaxMsgSize - 3,
+                    "aaa" MM_FATAL_ELLIPSIS) == 0);
+  return true;
+}
+
+bool test_fatal_composeAt() {
+  FatalError::composeAt("test.c", 1000, "%s failed!", "program");
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "At test.c:1000\nprogram failed!\n") == 0);
+
+  FatalError::composeAt("x.c", 0, "test %u failed!", 5u);
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "In file x.c:\ntest 5 failed!\n") == 0);
+
+  FatalError::composeAt(nullptr, 123, "%s", "need help!\n");
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "In line 123:\nneed help!\n") == 0);
+
+  FatalError::composeAt(nullptr, 0, "plain");
+  FatalError::finishMessage();
+  CHECK(std::strcmp(FatalError::bufferText(), "plain\n") == 0);
+  return true;
+}
+
+bool test_str_util_basic() {
+  CHECK(left("abcdef", 3) == "abc");
+  CHECK(right("abcdef", 3) == "cdef");
+  CHECK(mid("abcdef", 2, 3) == "bcd");
+  CHECK(seg("abcdef", 2, 4) == "bcd");
+  CHECK(instr(1, "ababa", "ba") == 2);
+  CHECK(rinstr("ababa", "ba") == 4);
+  CHECK(edit("  a   b\tc  ", EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks | EditFlags::kReduceBlanks) == "a b c");
+  CHECK(edit("abc[x]", EditFlags::kUpperCase | EditFlags::kBracketsToParens) == "ABC(X)");
+  CHECK(edit("\t\t\t\t", EditFlags::kUntab) == std::string(32, ' '));
+  // Parity-cleared tab ('\211' & 0x7f == '\t') must untab cleanly without overflow.
+  std::string parityTabs(100, '\211');
+  CHECK(edit(parityTabs, EditFlags::kClearParity | EditFlags::kUntab).size() == 800);
+  // Multi-line untab resets column after '\n'.
+  CHECK(edit("ab\tc\n\td", EditFlags::kUntab) == "ab      c\n        d");
+  // Tabbing short lines leaves them clean.
+  CHECK(edit("a       b", EditFlags::kTab) == "a\tb");
+  CHECK(formatNum(7.0) == "7");
+  CHECK(formatNum(5.02) == "5.02");
+  CHECK(val("6.77") > 6.769 && val("6.77") < 6.771);
+  CHECK(entry(2, "a,b,c") == "b");
+  CHECK(numEntries("a,b,c") == 3);
+  CHECK(numEntries("") == 0);
+  CHECK(lookupEntry("b", "a,b,c") == 2);
+  CHECK(entryPosition(2, "a,b,c") == 3);
+  return true;
+}
+
+bool test_str_util_wildcard_and_dates() {
+  CHECK(wildcardMatch("ax-mp", "ax-*"));
+  CHECK(wildcardMatch("ax-mp", "ax-??"));
+  CHECK(!wildcardMatch("ax-mp", "ax-?"));
+  CHECK(wildcardMatch("abc", "*b*"));
+  CHECK(!wildcardMatch("ac", "*b*"));
+  CHECK(wildcardMatch("foo", "*"));
+  CHECK(wildcardMatch("", "*"));
+
+  long d = 0, m = 0, y = 0;
+  CHECK(!parseDate("7-Aug-2021", d, m, y));
+  CHECK(d == 7 && m == 8 && y == 2021);
+  CHECK(buildDate(d, m, y) == "7-Aug-2021");
+  CHECK(compareDates("", "1-Jan-2000") == -1);
+  CHECK(compareDates("1-Jan-2000", "2-Jan-2000") == -1);
+  CHECK(compareDates("1-Feb-2000", "1-Jan-2000") == 1);
+  CHECK(compareDates("5-May-2020", "5-May-2020") == 0);
+  return true;
+}
+
+bool test_compress_roundtrip() {
+  Database db;
+  ConsoleIO io;
+  Parser parser(db, io);
+  db.sourceBuf =
+      "$c |- ( -> ) wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "wi $a wff ( p -> q ) $. "
+      "th $p wff ( ( p -> q ) -> ( p -> q ) ) $= wp wq wi wp wq wi wi $. \n";
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  bool minSubstZero = false;
+  parser.parseStatements(minSubstZero);
+  const StmtId th = db.lookupLabel("th");
+  CHECK(th > 0);
+  CHECK(parser.parseProof(th) == 0);
+  const ProofString orig = db.wrkProof.proofString;
+  const ProofString squished = squishProof(db, orig, io);
+  CHECK(!squished.empty());
+  const ProofString unsquished = unsquishProof(db, squished, io);
+  CHECK(unsquished == orig);
+  const std::string comp = compressProof(db, squished, th, false, io);
+  CHECK(!comp.empty() && comp[0] == '(');
+  return true;
+}
+
+bool test_unifier_basic() {
+  Database db;
+  ConsoleIO io;
+  Parser parser(db, io);
+  db.sourceBuf =
+      "$c |- ( -> ) wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "wi $a wff ( p -> q ) $. "
+      "id $p wff ( p -> p ) $= wp wp wi $. \n";
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  bool minSubstZero = false;
+  parser.parseStatements(minSubstZero);
+  Unifier unifier(db, io);
+  unifier.minSubstLen = 1;
+  db.declareDummyVars(2);
+  const TokenId wff = db.mathTokenFirst["wff"];
+  const TokenId lp = db.mathTokenFirst["("];
+  const TokenId arrow = db.mathTokenFirst["->"];
+  const TokenId rp = db.mathTokenFirst[")"];
+  const TokenId q = db.mathTokenFirst["q"];
+  const TokenId d1 = db.numMathTokens + 1;
+  const TokenId d2 = db.numMathTokens + 2;
+  const MathString schemeA = {wff, lp, d1, arrow, d2, rp};
+  const MathString schemeB = {wff, lp, q, arrow, q, rp};
+  UnifyState st;
+  const char rc = unifier.uniqueUnif(schemeA, schemeB, st);
+  CHECK(rc == 1);
+  CHECK(st.unifiedScheme == schemeB);
+  return true;
+}
+
+}  // namespace
+
+int main() {
+  runTest(test_fatal_unsignedToString, "fatal::unsignedToString");
+  runTest(test_fatal_init, "fatal::init");
+  runTest(test_fatal_overflow_and_push, "fatal::overflow_and_push");
+  runTest(test_fatal_finish_and_ellipsis, "fatal::finish_and_ellipsis");
+  runTest(test_fatal_composeAt, "fatal::composeAt");
+  runTest(test_str_util_basic, "str_util::basic");
+  runTest(test_str_util_wildcard_and_dates, "str_util::wildcard_and_dates");
+  runTest(test_compress_roundtrip, "compress::roundtrip");
+  runTest(test_unifier_basic, "unifier::basic");
+
+  if (g_failures > 0) {
+    std::printf("\n%d test(s) failed.\n", g_failures);
+    return EXIT_FAILURE;
+  }
+  std::printf("\nAll C++ unit tests passed.\n");
+  return EXIT_SUCCESS;
+}
