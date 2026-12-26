@@ -1,0 +1,1254 @@
+package mm
+
+import (
+	"slices"
+	"strings"
+)
+
+// Core ID types mirroring cpp/src/database.hpp.
+type TokenId = int32
+type StmtId = int32
+type MathString = []TokenId
+type ProofString = []StmtId
+
+// Token types matching enum mTokenType in src/mmdata.h.
+const (
+	TokVar byte = 0
+	TokCon byte = 1
+)
+
+// Statement type characters matching src/mmdata.h.
+const (
+	StmtLb      byte = '{' // ${
+	StmtRb      byte = '}' // $}
+	StmtV       byte = 'v' // $v
+	StmtC       byte = 'c' // $c
+	StmtA       byte = 'a' // $a
+	StmtD       byte = 'd' // $d
+	StmtE       byte = 'e' // $e
+	StmtF       byte = 'f' // $f
+	StmtP       byte = 'p' // $p
+	StmtEq      byte = '=' // $=
+	StmtSc      byte = '.' // $.
+	StmtIllegal byte = '?' // anything else
+)
+
+// Markup constants matching src/mmdata.h.
+const (
+	ProofDiscouragedMarkup = "(Proof modification is discouraged.)"
+	UsageDiscouragedMarkup = "(New usage is discouraged.)"
+	DefaultContributor     = "?who?"
+
+	MarkupReset            byte = 0
+	MarkupProofDiscouraged byte = 1
+	MarkupUsageDiscouraged byte = 2
+)
+
+// Modes for GetContrib().
+const (
+	GcReset            byte = 0
+	GcContributor      byte = 1
+	GcContribDate      byte = 2
+	GcReviser          byte = 3
+	GcReviseDate       byte = 4
+	GcShortener        byte = 5
+	GcShortenDate      byte = 6
+	GcMostRecentDate   byte = 7
+	GcErrorCheckSilent byte = 8
+	GcErrorCheckPrint  byte = 9
+	GcResetStmt        byte = 10
+)
+
+// Section heading decorations matching src/mmwtex.h.
+const (
+	HugeDecoration  = "####"
+	BigDecoration   = "#*#*"
+	SmallDecoration = "=-=-"
+	TinyDecoration  = "-.-."
+)
+
+// ProofUnknown is the sentinel for unknown step '?' in a ProofString.
+const ProofUnknown StmtId = -StmtId('?')
+
+// SectionSlice is a zero-copy slice into Database.SourceBuf unless mutated.
+type SectionSlice struct {
+	Offset  int
+	Length  int
+	Changed bool
+	Owned   string
+}
+
+func (s *SectionSlice) View(sourceBuf string) string {
+	if s.Changed {
+		return s.Owned
+	}
+	if s.Length == 0 || s.Offset > len(sourceBuf) {
+		return ""
+	}
+	avail := len(sourceBuf) - s.Offset
+	take := s.Length
+	if take > avail {
+		take = avail
+	}
+	return sourceBuf[s.Offset : s.Offset+take]
+}
+
+func (s *SectionSlice) SetOwned(str string) {
+	s.Owned = str
+	s.Length = len(str)
+	s.Changed = true
+}
+
+func (s *SectionSlice) Clear() {
+	s.Offset = 0
+	s.Length = 0
+	s.Changed = false
+	s.Owned = ""
+}
+
+// Statement holds hot pointer-free statement fields (GC noscan).
+type Statement struct {
+	MathOffset       uint32
+	MathLen          uint32
+	ReqHypOffset     uint32
+	ReqHypLen        uint32
+	ReqVarOffset     uint32
+	ReqVarLen        uint32
+	ReqDisjOffset    uint32
+	ReqDisjLen       uint32
+	NumReqFHyps      uint32
+	BeginScopeStmt   StmtId
+	EndScopeStmt     StmtId
+	Scope            int32
+	Type             byte
+	UniqueLabel      bool
+	HasVarWithoutHyp bool
+	CanFastVerify    bool
+}
+
+// StatementMeta holds cold statement metadata.
+type StatementMeta struct {
+	LineNum         int64
+	FileName        string
+	LabelName       string
+	StatementOffset int
+	LabelSection    SectionSlice
+	MathSection     SectionSlice
+	ProofSection    SectionSlice
+	OptHypList      []StmtId
+	OptVarList      []TokenId
+	OptDisjVarsA    []TokenId
+	OptDisjVarsB    []TokenId
+	OptDisjVarsStmt []StmtId
+	ReqDisjVarsStmt []StmtId
+	PinkNumber      int32
+	HeaderStartStmt StmtId
+}
+
+// MathToken holds symbol declaration metadata.
+type MathToken struct {
+	TokenName    string
+	TokenType    byte
+	Active       bool
+	Scope        int32
+	Tmp          int32
+	Statement    StmtId
+	EndStatement StmtId
+}
+
+// IncludeCall records $[ ... $] file inclusions.
+type IncludeCall struct {
+	SourceFn             string
+	IncludedFn           string
+	CurrentOffset        int64
+	CurrentLine          int64
+	PushOrPop            bool // false = included file, true = continuation of parent
+	CurrentIncludeSource string
+	CurrentIncludeLength int64
+}
+
+// TokenSpan records a source span for proof diagnostics.
+type TokenSpan struct {
+	Offset           int
+	Length           int
+	IsChangedSection bool
+	Literal          string
+}
+
+// WorkingProof is reused across all proofs without repeated allocations.
+type WorkingProof struct {
+	NumTokens            int
+	NumSteps             int
+	RpnStackPtr          int
+	ErrorCount           int
+	ErrorSeverity        byte // 0=OK, 1=unknown('?'), 2=error, 3=severe, 4=not $p
+	TokenSpans           []TokenSpan
+	StepSpans            []TokenSpan
+	LocalLabelFlag       []bool
+	ProofString          ProofString
+	RpnStack             []int
+	HypAndLocMap         map[string]StmtId
+	LocalLabels          []string
+	CompressedPfLabelMap []StmtId
+	StepMathStrings      []MathString
+	MathStringAlias      []StmtId
+}
+
+func (w *WorkingProof) ClearForProof() {
+	w.NumTokens = 0
+	w.NumSteps = 0
+	w.RpnStackPtr = 0
+	w.ErrorCount = 0
+	w.ErrorSeverity = 0
+	w.TokenSpans = w.TokenSpans[:0]
+	w.StepSpans = w.StepSpans[:0]
+	w.LocalLabelFlag = w.LocalLabelFlag[:0]
+	w.ProofString = w.ProofString[:0]
+	w.RpnStack = w.RpnStack[:0]
+	clear(w.HypAndLocMap)
+	w.LocalLabels = w.LocalLabels[:0]
+	w.CompressedPfLabelMap = w.CompressedPfLabelMap[:0]
+}
+
+func (w *WorkingProof) CleanMathStrings() {
+	w.StepMathStrings = w.StepMathStrings[:0]
+	w.MathStringAlias = w.MathStringAlias[:0]
+}
+
+func (w *WorkingProof) ReleaseAll() {
+	w.NumTokens = 0
+	w.NumSteps = 0
+	w.RpnStackPtr = 0
+	w.ErrorCount = 0
+	w.ErrorSeverity = 0
+	w.TokenSpans = nil
+	w.StepSpans = nil
+	w.LocalLabelFlag = nil
+	w.ProofString = nil
+	w.RpnStack = nil
+	w.HypAndLocMap = make(map[string]StmtId)
+	w.LocalLabels = nil
+	w.CompressedPfLabelMap = nil
+	w.StepMathStrings = nil
+	w.MathStringAlias = nil
+}
+
+// Database owns all Metamath database state (mirroring cpp/src/database.hpp).
+type Database struct {
+	SourceBuf     string
+	Statements    []Statement     // 1-indexed; [0] = "(N/A)", [NumStatements+1] = EOF dummy
+	StmtMeta      []StatementMeta // parallel 1-indexed cold metadata
+	NumStatements StmtId
+
+	// Contiguous flat pointer-free pools backing Statement spans.
+	MathPool     []TokenId
+	ReqHypPool   []StmtId
+	ReqVarPool   []TokenId
+	ReqDisjAPool []TokenId
+	ReqDisjBPool []TokenId
+
+	// Math tokens (0-indexed).
+	MathTokens    []MathToken
+	NumMathTokens TokenId // Declared symbols ($c and $v); "$|$" boundary sits at [NumMathTokens]
+	DummyVarBase  TokenId // Index of "$|$" directly below PA dummy variables
+	DummyVars     TokenId // Count of PA dummy variables declared
+
+	// O(1) lookup maps.
+	AssertionLabelMap map[string]StmtId
+	AllLabelMap       map[string]StmtId
+	MathTokenFirst    map[string]TokenId
+	MathTokenMulti    map[TokenId][]TokenId
+	MaxSymbolLen      int
+	SymbolLenExists   []byte
+
+	IncludeCalls []IncludeCall
+	WrkProof     WorkingProof
+
+	ProveStatement         StmtId
+	ContributorName        string
+	ProofDiscouragedMarkup string
+	UsageDiscouragedMarkup string
+	GlobalDiscouragement   bool
+	CurrentScope           int32
+	SourceHasBeenRead      bool
+	SourceChanged          bool
+	HasEmptySubst          bool
+
+	// Markup cache.
+	markupCacheInit  bool
+	commentSearched  []byte
+	proofDiscouraged []byte
+	usageDiscouraged []byte
+
+	// Contrib cache.
+	contribCacheInit   bool
+	contribList        []string
+	contribDateList    []string
+	reviserList        []string
+	reviseDateList     []string
+	shortenerList      []string
+	shortenDateList    []string
+	mostRecentDateList []string
+	contribErrList     []byte
+}
+
+// NewDatabase allocates and initializes an empty Database.
+func NewDatabase() *Database {
+	db := &Database{
+		GlobalDiscouragement: true,
+	}
+	db.Clear()
+	return db
+}
+
+// Clear resets all database contents.
+func (db *Database) Clear() {
+	db.SourceBuf = ""
+
+	db.Statements = make([]Statement, 1)
+	db.StmtMeta = make([]StatementMeta, 1)
+	db.StmtMeta[0].LabelName = "(N/A)"
+	db.NumStatements = 0
+
+	db.MathPool = nil
+	db.ReqHypPool = nil
+	db.ReqVarPool = nil
+	db.ReqDisjAPool = nil
+	db.ReqDisjBPool = nil
+
+	db.MathTokens = nil
+	db.NumMathTokens = 0
+	db.DummyVarBase = 0
+	db.DummyVars = 0
+
+	db.AssertionLabelMap = make(map[string]StmtId)
+	db.AllLabelMap = make(map[string]StmtId)
+	db.MathTokenFirst = make(map[string]TokenId)
+	db.MathTokenMulti = make(map[TokenId][]TokenId)
+	db.MaxSymbolLen = 0
+	db.SymbolLenExists = nil
+
+	db.IncludeCalls = nil
+	db.WrkProof.ReleaseAll()
+
+	db.ProveStatement = 0
+	db.CurrentScope = 0
+	db.SourceHasBeenRead = false
+	db.SourceChanged = false
+	db.HasEmptySubst = false
+
+	db.ResetMarkupCache()
+	db.contribCacheInit = false
+	db.contribList = nil
+	db.contribDateList = nil
+	db.reviserList = nil
+	db.reviseDateList = nil
+	db.shortenerList = nil
+	db.shortenDateList = nil
+	db.mostRecentDateList = nil
+	db.contribErrList = nil
+}
+
+// ResetMarkupCache invalidates cached discouragement flags.
+func (db *Database) ResetMarkupCache() {
+	db.markupCacheInit = false
+	db.commentSearched = nil
+	db.proofDiscouraged = nil
+	db.usageDiscouraged = nil
+}
+
+// Fast slice accessors into contiguous pools.
+func (db *Database) MathSpan(stmt StmtId) []TokenId {
+	s := &db.Statements[stmt]
+	return db.MathPool[s.MathOffset : s.MathOffset+s.MathLen]
+}
+
+func (db *Database) ReqHypSpan(stmt StmtId) []StmtId {
+	s := &db.Statements[stmt]
+	return db.ReqHypPool[s.ReqHypOffset : s.ReqHypOffset+s.ReqHypLen]
+}
+
+func (db *Database) ReqVarSpan(stmt StmtId) []TokenId {
+	s := &db.Statements[stmt]
+	return db.ReqVarPool[s.ReqVarOffset : s.ReqVarOffset+s.ReqVarLen]
+}
+
+func (db *Database) ReqDisjASpan(stmt StmtId) []TokenId {
+	s := &db.Statements[stmt]
+	return db.ReqDisjAPool[s.ReqDisjOffset : s.ReqDisjOffset+s.ReqDisjLen]
+}
+
+func (db *Database) ReqDisjBSpan(stmt StmtId) []TokenId {
+	s := &db.Statements[stmt]
+	return db.ReqDisjBPool[s.ReqDisjOffset : s.ReqDisjOffset+s.ReqDisjLen]
+}
+
+func (db *Database) SetMathString(stmt StmtId, tokens []TokenId) {
+	s := &db.Statements[stmt]
+	s.MathOffset = uint32(len(db.MathPool))
+	s.MathLen = uint32(len(tokens))
+	db.MathPool = append(db.MathPool, tokens...)
+}
+
+func (db *Database) SetReqHypList(stmt StmtId, hyps []StmtId) {
+	s := &db.Statements[stmt]
+	s.ReqHypOffset = uint32(len(db.ReqHypPool))
+	s.ReqHypLen = uint32(len(hyps))
+	db.ReqHypPool = append(db.ReqHypPool, hyps...)
+}
+
+func (db *Database) SetReqVarList(stmt StmtId, vars []TokenId) {
+	s := &db.Statements[stmt]
+	s.ReqVarOffset = uint32(len(db.ReqVarPool))
+	s.ReqVarLen = uint32(len(vars))
+	db.ReqVarPool = append(db.ReqVarPool, vars...)
+}
+
+func (db *Database) SetReqDisjVars(stmt StmtId, disjA, disjB []TokenId, disjStmt []StmtId) {
+	s := &db.Statements[stmt]
+	s.ReqDisjOffset = uint32(len(db.ReqDisjAPool))
+	s.ReqDisjLen = uint32(len(disjA))
+	db.ReqDisjAPool = append(db.ReqDisjAPool, disjA...)
+	db.ReqDisjBPool = append(db.ReqDisjBPool, disjB...)
+	db.StmtMeta[stmt].ReqDisjVarsStmt = slices.Clone(disjStmt)
+}
+
+func (db *Database) HighestMathToken() TokenId {
+	return db.DummyVarBase + db.DummyVars
+}
+
+func (db *Database) DeclareDummyVars(numNewVars TokenId) {
+	if numNewVars <= 0 {
+		return
+	}
+	needed := int(db.DummyVarBase + db.DummyVars + numNewVars + 1)
+	if len(db.MathTokens) < needed {
+		grown := make([]MathToken, needed)
+		copy(grown, db.MathTokens)
+		db.MathTokens = grown
+	}
+	for i := TokenId(0); i < numNewVars; i++ {
+		db.DummyVars++
+		idx := db.DummyVarBase + db.DummyVars
+		db.MathTokens[idx] = MathToken{
+			TokenName:    "$" + FormatInt(int64(db.DummyVars)),
+			TokenType:    TokVar,
+			Active:       false,
+			Scope:        0,
+			Tmp:          0,
+			Statement:    0,
+			EndStatement: db.NumStatements,
+		}
+	}
+}
+
+// LookupLabel returns the StmtId for a $a or $p statement, or -1.
+func (db *Database) LookupLabel(label string) StmtId {
+	if id, ok := db.AssertionLabelMap[label]; ok {
+		return id
+	}
+	return -1
+}
+
+// LookupAnyLabel returns the StmtId for any $a/$p/$e/$f statement, or -1.
+func (db *Database) LookupAnyLabel(label string) StmtId {
+	if id, ok := db.AllLabelMap[label]; ok {
+		return id
+	}
+	return -1
+}
+
+// HasAnyLabel reports whether label exists in AllLabelMap.
+func (db *Database) HasAnyLabel(label string) bool {
+	_, ok := db.AllLabelMap[label]
+	return ok
+}
+
+// MatchesLabelList checks testString against a comma-separated pattern list.
+func (db *Database) MatchesLabelList(testString, pattern string, wildCard, oneCharWildCard byte) bool {
+	if strings.IndexByte(pattern, ',') < 0 {
+		return db.MatchesLabel(testString, pattern, wildCard, oneCharWildCard)
+	}
+	entries := NumEntries(pattern)
+	for i := 1; i <= entries; i++ {
+		if db.MatchesLabel(testString, Entry(i, pattern), wildCard, oneCharWildCard) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesLabel checks testString against a single Metamath label pattern.
+func (db *Database) MatchesLabel(testString, pattern string, wildCard, oneCharWildCard byte) bool {
+	if wildCard == '*' {
+		if tilde := strings.IndexByte(pattern, '~'); tilde >= 0 {
+			var s1, s3 StmtId
+			if tilde == 0 {
+				s1 = 1
+			} else {
+				s1 = db.LookupLabel(pattern[:tilde])
+			}
+			s2 := db.LookupLabel(testString)
+			if tilde+1 == len(pattern) {
+				s3 = db.NumStatements
+			} else {
+				s3 = db.LookupLabel(pattern[tilde+1:])
+			}
+			return s1 >= 1 && s2 >= 1 && s3 >= 1 && s1 <= s2 && s2 <= s3
+		}
+		if len(pattern) > 0 && pattern[0] == '#' {
+			s1 := StmtId(Val(pattern[1:]))
+			if s1 < 1 || s1 > db.NumStatements {
+				return false
+			}
+			return db.StmtMeta[s1].LabelName == testString
+		}
+		if len(pattern) > 0 && pattern[0] == '@' {
+			s1 := db.LookupLabel(testString)
+			if s1 < 1 {
+				return false
+			}
+			pink := int32(Val(pattern[1:]))
+			return db.StmtMeta[s1].PinkNumber == pink
+		}
+		if pattern == "=" {
+			return db.ProveStatement == db.LookupLabel(testString)
+		}
+		if pattern == "%" {
+			s1 := db.LookupLabel(testString)
+			if s1 > 0 && db.Statements[s1].Type == StmtP {
+				return db.StmtMeta[s1].ProofSection.Changed
+			}
+			return false
+		}
+	}
+	return WildcardMatch(testString, pattern, wildCard, oneCharWildCard)
+}
+
+// CvtMToString renders a MathString as space-separated token names.
+func (db *Database) CvtMToString(s []TokenId) string {
+	if len(s) == 0 {
+		return ""
+	}
+	total := len(s) - 1
+	for _, tok := range s {
+		if tok >= 0 && int(tok) < len(db.MathTokens) {
+			total += len(db.MathTokens[tok].TokenName)
+		}
+	}
+	var sb strings.Builder
+	sb.Grow(total)
+	for i, tok := range s {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		if tok >= 0 && int(tok) < len(db.MathTokens) {
+			sb.WriteString(db.MathTokens[tok].TokenName)
+		}
+	}
+	return sb.String()
+}
+
+// CvtRToString renders an RPN proof string with optional explicit target labels.
+func (db *Database) CvtRToString(proof []StmtId, explicitTargets bool, statemNum StmtId, ioCtx *ConsoleIO) string {
+	plen := len(proof)
+	var targetHyps []StmtId
+	if explicitTargets {
+		if statemNum <= 0 {
+			ioCtx.Bug(1388)
+		}
+		targetHyps = db.GetTargetHyp(proof, statemNum, ioCtx)
+	}
+
+	var localLabelSet map[StmtId]struct{}
+	for _, stmt := range proof {
+		if stmt <= -1000 {
+			if localLabelSet == nil {
+				localLabelSet = make(map[StmtId]struct{})
+			}
+			localLabelSet[-1000-stmt] = struct{}{}
+		}
+	}
+
+	localLabelNames := make([]int, plen)
+	nextLocNum := 1
+	var sb strings.Builder
+	sb.Grow(plen * 8)
+
+	for step, stmt := range proof {
+		if step > 0 {
+			sb.WriteByte(' ')
+		}
+		if explicitTargets && step < len(targetHyps) {
+			tgt := targetHyps[step]
+			if tgt <= 0 {
+				ioCtx.Bug(1390)
+			}
+			sb.WriteString(db.StmtMeta[tgt].LabelName)
+			sb.WriteByte('=')
+		}
+		if stmt < 0 {
+			if stmt <= -1000 {
+				ref := -1000 - stmt
+				if ref >= 0 && int(ref) < plen && localLabelNames[ref] > 0 {
+					sb.WriteString(FormatInt(int64(localLabelNames[ref])))
+				} else {
+					sb.WriteByte('?')
+				}
+			} else {
+				sb.WriteByte(byte(-stmt))
+			}
+		} else {
+			if localLabelSet != nil {
+				if _, ok := localLabelSet[StmtId(step)]; ok {
+					num := nextLocNum
+					nextLocNum++
+					localLabelNames[step] = num
+					sb.WriteString(FormatInt(int64(num)))
+					sb.WriteByte(':')
+				}
+			}
+			if stmt >= 1 && stmt <= db.NumStatements {
+				sb.WriteString(db.StmtMeta[stmt].LabelName)
+			} else {
+				sb.WriteByte('?')
+			}
+		}
+	}
+	return sb.String()
+}
+
+// ExtractVars returns unique variable tokens in m in appearance order.
+func (db *Database) ExtractVars(m []TokenId) []TokenId {
+	var vars []TokenId
+	for _, tok := range m {
+		if tok >= 0 && int(tok) < len(db.MathTokens) && db.MathTokens[tok].TokenType == TokVar {
+			if !slices.Contains(vars, tok) {
+				vars = append(vars, tok)
+			}
+		}
+	}
+	return vars
+}
+
+// SetUnion returns the ordered union of token slices a and b.
+func (db *Database) SetUnion(a, b []TokenId) []TokenId {
+	out := slices.Clone(a)
+	for _, x := range b {
+		if !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// SetIntersection returns the ordered intersection of token slices a and b.
+func (db *Database) SetIntersection(a, b []TokenId) []TokenId {
+	var out []TokenId
+	for _, x := range a {
+		if slices.Contains(b, x) && !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// SetMinus returns the ordered set difference a \ b.
+func (db *Database) SetMinus(a, b []TokenId) []TokenId {
+	var out []TokenId
+	for _, x := range a {
+		if !slices.Contains(b, x) && !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// GetSubproofLen returns the length of the RPN subproof ending at step.
+func (db *Database) GetSubproofLen(proof []StmtId, step int, ioCtx *ConsoleIO) int {
+	if step < 0 || step >= len(proof) {
+		ioCtx.Bug(1329)
+	}
+	remaining := 1
+	cur := step
+	for remaining > 0 {
+		if cur < 0 {
+			ioCtx.Bug(1329)
+			return step + 1
+		}
+		stmt := proof[cur]
+		if stmt > 0 {
+			s := &db.Statements[stmt]
+			if s.Type == StmtA || s.Type == StmtP {
+				remaining += int(s.ReqHypLen)
+			}
+		}
+		remaining--
+		cur--
+	}
+	return step - cur
+}
+
+func (db *Database) fillIndentation(proof []StmtId, start, length, level int, out []int, ioCtx *ConsoleIO) {
+	if length == 0 {
+		return
+	}
+	endIdx := start + length - 1
+	stmt := proof[endIdx]
+	out[endIdx] = level
+	if stmt < 0 {
+		if length != 1 {
+			ioCtx.Bug(1330)
+		}
+		return
+	}
+	s := &db.Statements[stmt]
+	if s.Type == StmtF || s.Type == StmtE {
+		if length != 1 {
+			ioCtx.Bug(1331)
+		}
+		return
+	}
+	if s.Type != StmtA && s.Type != StmtP {
+		ioCtx.Bug(1332)
+	}
+	pos := endIdx - 1
+	for i := uint32(0); i < s.ReqHypLen; i++ {
+		splen := db.GetSubproofLen(proof, pos, ioCtx)
+		db.fillIndentation(proof, pos-splen+1, splen, level+1, out, ioCtx)
+		pos -= splen
+	}
+	if pos != start-1 {
+		ioCtx.Bug(333)
+	}
+}
+
+func (db *Database) fillEssential(proof []StmtId, start, length int, out []byte, ioCtx *ConsoleIO) {
+	if length == 0 {
+		ioCtx.Bug(1343)
+	}
+	endIdx := start + length - 1
+	stmt := proof[endIdx]
+	out[endIdx] = 1
+	if stmt < 0 {
+		if length != 1 {
+			ioCtx.Bug(1334)
+		}
+		if stmt != ProofUnknown && stmt > -1000 {
+			ioCtx.Bug(1335)
+		}
+		return
+	}
+	s := &db.Statements[stmt]
+	if s.Type == StmtF || s.Type == StmtE {
+		if length != 1 {
+			ioCtx.Bug(1336)
+		}
+		return
+	}
+	if s.Type != StmtA && s.Type != StmtP {
+		ioCtx.Bug(1337)
+	}
+	hyps := db.ReqHypSpan(stmt)
+	pos := endIdx - 1
+	for i := 0; i < len(hyps); i++ {
+		splen := db.GetSubproofLen(proof, pos, ioCtx)
+		hypStmt := hyps[len(hyps)-i-1]
+		if db.Statements[hypStmt].Type == StmtE {
+			db.fillEssential(proof, pos-splen+1, splen, out, ioCtx)
+		}
+		pos -= splen
+	}
+	if pos != start-1 {
+		ioCtx.Bug(1338)
+	}
+}
+
+func (db *Database) fillTargetHyp(proof []StmtId, start, length int, statemNum StmtId, out []StmtId, ioCtx *ConsoleIO) {
+	if length == 0 {
+		return
+	}
+	endIdx := start + length - 1
+	stmt := proof[endIdx]
+	if statemNum != 0 {
+		out[endIdx] = statemNum
+	}
+	if stmt < 0 {
+		if length != 1 {
+			ioCtx.Bug(1339)
+		}
+		if stmt != ProofUnknown {
+			ioCtx.Bug(1340)
+		}
+		return
+	}
+	s := &db.Statements[stmt]
+	if s.Type == StmtF || s.Type == StmtE {
+		if length != 1 {
+			ioCtx.Bug(1341)
+		}
+		return
+	}
+	if s.Type != StmtA && s.Type != StmtP {
+		ioCtx.Bug(1342)
+	}
+	hyps := db.ReqHypSpan(stmt)
+	pos := endIdx - 1
+	for i := 0; i < len(hyps); i++ {
+		splen := db.GetSubproofLen(proof, pos, ioCtx)
+		hypStmt := hyps[len(hyps)-i-1]
+		if splen > 1 {
+			db.fillTargetHyp(proof, pos-splen+1, splen, hypStmt, out, ioCtx)
+		} else {
+			out[pos] = hypStmt
+		}
+		pos -= splen
+	}
+	if pos != start-1 {
+		ioCtx.Bug(343)
+	}
+}
+
+// GetIndentation returns per-step nesting depths for proof.
+func (db *Database) GetIndentation(proof []StmtId, startingLevel int, ioCtx *ConsoleIO) []int {
+	out := make([]int, len(proof))
+	if len(proof) > 0 {
+		db.fillIndentation(proof, 0, len(proof), startingLevel, out, ioCtx)
+	}
+	return out
+}
+
+// GetEssential marks steps belonging to essential subproofs with 1.
+func (db *Database) GetEssential(proof []StmtId, ioCtx *ConsoleIO) []byte {
+	out := make([]byte, len(proof))
+	if len(proof) > 0 {
+		db.fillEssential(proof, 0, len(proof), out, ioCtx)
+	}
+	return out
+}
+
+// GetTargetHyp returns the target hypothesis/statement ID for each step in proof.
+func (db *Database) GetTargetHyp(proof []StmtId, statemNum StmtId, ioCtx *ConsoleIO) []StmtId {
+	out := make([]StmtId, len(proof))
+	if len(proof) > 0 {
+		db.fillTargetHyp(proof, 0, len(proof), statemNum, out, ioCtx)
+	}
+	return out
+}
+
+// GetSourceIndentation returns leading space count on the line declaring statemNum.
+func (db *Database) GetSourceIndentation(statemNum StmtId) int {
+	sec := db.StmtMeta[statemNum].LabelSection.View(db.SourceBuf)
+	if len(sec) == 0 {
+		return 0
+	}
+	idx := len(sec)
+	for idx > 0 && sec[idx-1] != '\n' {
+		idx--
+	}
+	indent := 0
+	for idx < len(sec) && sec[idx] == ' ' {
+		indent++
+		idx++
+	}
+	return indent
+}
+
+// GetDescription returns the trimmed comment immediately preceding statemNum.
+func (db *Database) GetDescription(statemNum StmtId) string {
+	sec := db.StmtMeta[statemNum].LabelSection.View(db.SourceBuf)
+	p1 := Rinstr(sec, "$(")
+	p2 := Rinstr(sec, "$)")
+	if p1 == 0 || p2 == 0 || p2 < p1 {
+		return ""
+	}
+	return Edit(Seg(sec, p1+2, p2-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
+}
+
+// GetDescriptionAndLabel returns the description comment plus label section for stmt.
+func (db *Database) GetDescriptionAndLabel(stmt StmtId) string {
+	sec := db.StmtMeta[stmt].LabelSection.View(db.SourceBuf)
+	p1 := Rinstr(sec, "$(")
+	p2 := Rinstr(sec, "$)")
+	if p1 == 0 || p2 == 0 || p2 < p1 {
+		return sec
+	}
+	start := p1 - 1
+	for start > 0 && (sec[start-1] == ' ' || sec[start-1] == '\n') {
+		start--
+	}
+	res := sec[start:]
+	if strings.Contains(res, "\n-.-.") ||
+		strings.Contains(res, "\n=-=-") ||
+		strings.Contains(res, "\n#*#*") ||
+		strings.Contains(res, "\n####") ||
+		strings.Contains(res, "$[") ||
+		strings.Contains(res, "$j") {
+		if closePos := Rinstr(res, "$)"); closePos > 0 {
+			res = Right(res, closePos+2)
+		}
+	}
+	return res
+}
+
+// GetMarkupFlag returns cached proof/usage discouragement flags for statemNum.
+func (db *Database) GetMarkupFlag(statemNum StmtId, mode byte) bool {
+	if mode == MarkupReset {
+		db.ResetMarkupCache()
+		return false
+	}
+	if !db.markupCacheInit {
+		db.markupCacheInit = true
+		if db.ProofDiscouragedMarkup == "" {
+			db.ProofDiscouragedMarkup = ProofDiscouragedMarkup
+		}
+		if db.UsageDiscouragedMarkup == "" {
+			db.UsageDiscouragedMarkup = UsageDiscouragedMarkup
+		}
+		sz := int(db.NumStatements) + 1
+		db.commentSearched = make([]byte, sz)
+		db.proofDiscouraged = make([]byte, sz)
+		db.usageDiscouraged = make([]byte, sz)
+	}
+	if statemNum < 1 || statemNum > db.NumStatements {
+		return false
+	}
+	if db.commentSearched[statemNum] == 0 {
+		t := db.Statements[statemNum].Type
+		if t == StmtA || t == StmtP {
+			descr := db.GetDescription(statemNum)
+			descr = Edit(descr, EditDiscardCtrl|EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+			if strings.Contains(descr, db.ProofDiscouragedMarkup) {
+				db.proofDiscouraged[statemNum] = 1
+			}
+			if strings.Contains(descr, db.UsageDiscouragedMarkup) {
+				db.usageDiscouraged[statemNum] = 1
+			}
+		}
+		db.commentSearched[statemNum] = 1
+	}
+	if mode == MarkupProofDiscouraged {
+		return db.proofDiscouraged[statemNum] != 0
+	}
+	if mode == MarkupUsageDiscouraged {
+		return db.usageDiscouraged[statemNum] != 0
+	}
+	return false
+}
+
+// GetProofDate extracts trailing $( [date1] $) $( [date2] $) tags after stmtNum.
+func (db *Database) GetProofDate(stmtNum StmtId) (date1, date2 string) {
+	if stmtNum < 0 || stmtNum > db.NumStatements {
+		return "", ""
+	}
+	nextSec := db.StmtMeta[stmtNum+1].LabelSection.View(db.SourceBuf)
+	compact := Edit(nextSec, EditDiscardAllBlanks)
+	p1 := Instr(1, compact, "$([")
+	p2 := 0
+	if p1 > 0 {
+		p2 = Instr(p1, compact, "]$)")
+	}
+	if p1 > 0 && p2 > 0 {
+		date1 = Seg(compact, p1+3, p2-1)
+		p3 := Instr(p2, compact, "$([")
+		p4 := 0
+		if p3 > 0 {
+			p4 = Instr(p3, compact, "]$)")
+		}
+		if p3 > 0 && p4 > 0 {
+			date2 = Seg(compact, p3+3, p4-1)
+		}
+	}
+	return date1, date2
+}
+
+// GetContrib extracts and validates Contributed/Revised/Proof shortened metadata.
+func (db *Database) GetContrib(stmtNum StmtId, mode byte, ioCtx *ConsoleIO) string {
+	const (
+		contribMatch = "(Contributed by "
+		reviseMatch  = "(Revised by "
+		shortenMatch = "(Proof shortened by "
+	)
+	if mode == GcReset {
+		db.contribCacheInit = false
+		db.contribList = nil
+		db.contribDateList = nil
+		db.reviserList = nil
+		db.reviseDateList = nil
+		db.shortenerList = nil
+		db.shortenDateList = nil
+		db.mostRecentDateList = nil
+		db.contribErrList = nil
+		return ""
+	}
+	if !db.contribCacheInit {
+		db.contribCacheInit = true
+		sz := int(db.NumStatements) + 1
+		db.contribList = make([]string, sz)
+		db.contribDateList = make([]string, sz)
+		db.reviserList = make([]string, sz)
+		db.reviseDateList = make([]string, sz)
+		db.shortenerList = make([]string, sz)
+		db.shortenDateList = make([]string, sz)
+		db.mostRecentDateList = make([]string, sz)
+		db.contribErrList = make([]byte, sz)
+	}
+	if stmtNum < 1 || stmtNum > db.NumStatements {
+		ioCtx.Bug(1394)
+	}
+	if mode == GcResetStmt {
+		db.contribErrList[stmtNum] = 0
+		return ""
+	}
+	needCheck := mode == GcErrorCheckSilent || mode == GcErrorCheckPrint
+	if db.contribErrList[stmtNum] == 0 || needCheck {
+		descr := db.GetDescription(stmtNum)
+		if strings.IndexByte(descr, '\n') >= 0 {
+			b := []byte(descr)
+			for i := range b {
+				if b[i] == '\n' {
+					b[i] = ' '
+				}
+			}
+			descr = string(b)
+		}
+		descr = Edit(descr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+
+		extractField := func(tag string, last bool) (who, dt string, tagPos int, bad bool) {
+			if last {
+				tagPos = Rinstr(descr, tag)
+			} else {
+				tagPos = Instr(1, descr, tag)
+			}
+			if tagPos == 0 {
+				return "", "", 0, false
+			}
+			comma := Instr(tagPos+len(tag), descr, ",")
+			closeP := Instr(tagPos+len(tag), descr, ".)")
+			if comma == 0 || closeP == 0 || comma > closeP {
+				return "", "", tagPos, true
+			}
+			who = Edit(Seg(descr, tagPos+len(tag), comma-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
+			dt = Edit(Seg(descr, comma+1, closeP-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
+			return who, dt, tagPos, false
+		}
+
+		cWho, cDate, cStart, cErr := extractField(contribMatch, false)
+		rWho, rDate, rStart, rErr := extractField(reviseMatch, true)
+		sWho, sDate, sStart, sErr := extractField(shortenMatch, true)
+		errFlag := cErr || rErr || sErr
+
+		mostRecent := cDate
+		if CompareDates(mostRecent, rDate) == -1 {
+			mostRecent = rDate
+		}
+		if CompareDates(mostRecent, sDate) == -1 {
+			mostRecent = sDate
+		}
+
+		db.contribList[stmtNum] = cWho
+		db.contribDateList[stmtNum] = cDate
+		db.reviserList[stmtNum] = rWho
+		db.reviseDateList[stmtNum] = rDate
+		db.shortenerList[stmtNum] = sWho
+		db.shortenDateList[stmtNum] = sDate
+		db.mostRecentDateList[stmtNum] = mostRecent
+
+		if needCheck {
+			stType := db.Statements[stmtNum].Type
+			lbl := db.StmtMeta[stmtNum].LabelName
+			if !(stType == StmtA && !strings.HasPrefix(lbl, "df-") && !strings.HasPrefix(lbl, "ax-")) {
+				stmtNumStr := FormatInt(int64(stmtNum))
+				if cStart == 0 {
+					errFlag = true
+					if mode == GcErrorCheckPrint {
+						ioCtx.PrintLongLine("?Warning: There is no \""+
+							Edit(contribMatch, EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)+
+							"...)\" in the comment above statement "+stmtNumStr+", label \""+lbl+"\".",
+							"    ", " ")
+					}
+				}
+				if cStart != 0 && Instr(cStart+1, descr, contribMatch) != 0 {
+					errFlag = true
+					if mode == GcErrorCheckPrint {
+						ioCtx.PrintLongLine("?Warning: There is more than one \""+
+							Edit(contribMatch, EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)+
+							"...)\" in the comment above statement "+stmtNumStr+", label \""+lbl+"\".",
+							"    ", " ")
+					}
+				}
+				checkComma := func(who, label string) {
+					if strings.IndexByte(who, ',') >= 0 {
+						errFlag = true
+						if mode == GcErrorCheckPrint {
+							ioCtx.PrintLongLine("?Warning: There is a comma in the "+label+
+								" name \""+who+"\" in the comment above statement "+
+								stmtNumStr+", label \""+lbl+"\".",
+								"    ", " ")
+						}
+					}
+				}
+				checkComma(cWho, "contributor")
+				checkComma(rWho, "reviser")
+				checkComma(sWho, "proof shortener")
+
+				checkDateFmt := func(tag, dt string) {
+					if dt == "" {
+						return
+					}
+					dd, mmm, yyyy, inv := ParseDate(dt)
+					if inv || BuildDate(dd, mmm, yyyy) != dt {
+						errFlag = true
+						if mode == GcErrorCheckPrint {
+							ioCtx.PrintLongLine("?Warning: There is a formatting error in the \""+
+								Edit(tag, EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)+
+								"...)\" date \""+dt+"\" in the comment above statement "+
+								stmtNumStr+", label \""+lbl+"\".",
+								"    ", " ")
+						}
+					}
+				}
+				checkDateFmt(contribMatch, cDate)
+				checkDateFmt(reviseMatch, rDate)
+				checkDateFmt(shortenMatch, sDate)
+				if cDate != "" && ((rDate != "" && CompareDates(cDate, rDate) != -1) ||
+					(sDate != "" && CompareDates(cDate, sDate) != -1)) {
+					errFlag = true
+					if mode == GcErrorCheckPrint {
+						ioCtx.PrintLongLine("?Warning: The \"(Contributed by...)\" date is not earlier than the "+
+							"\"(Revised by...)\" or \"(Proof shortened by...)\" date in the comment above statement "+
+							stmtNumStr+", label \""+lbl+"\".",
+							"    ", " ")
+					}
+				}
+				if rDate != "" && sDate != "" {
+					cmp := CompareDates(rDate, sDate)
+					if (rStart < sStart && cmp == 1) || (rStart > sStart && cmp == -1) {
+						errFlag = true
+						if mode == GcErrorCheckPrint {
+							ioCtx.PrintLongLine("?Warning: The \"(Revised by...)\" and \"(Proof shortened by...)\" dates are in the "+
+								"wrong order in the comment above statement "+stmtNumStr+", label \""+lbl+"\".",
+								"    ", " ")
+						}
+					}
+				}
+			}
+			if errFlag {
+				db.contribErrList[stmtNum] = 2
+				return "F"
+			}
+			db.contribErrList[stmtNum] = 1
+			return "P"
+		}
+		if errFlag {
+			db.contribErrList[stmtNum] = 2
+		} else {
+			db.contribErrList[stmtNum] = 1
+		}
+	}
+
+	switch mode {
+	case GcContributor:
+		return db.contribList[stmtNum]
+	case GcContribDate:
+		return db.contribDateList[stmtNum]
+	case GcReviser:
+		return db.reviserList[stmtNum]
+	case GcReviseDate:
+		return db.reviseDateList[stmtNum]
+	case GcShortener:
+		return db.shortenerList[stmtNum]
+	case GcShortenDate:
+		return db.shortenDateList[stmtNum]
+	case GcMostRecentDate:
+		return db.mostRecentDateList[stmtNum]
+	case GcErrorCheckSilent, GcErrorCheckPrint:
+		if db.contribErrList[stmtNum] == 2 {
+			return "F"
+		}
+		return "P"
+	default:
+		return ""
+	}
+}
+
+// knapsack01Into solves the 0/1 knapsack problem reusing caller-supplied dp/keep/included buffers.
+func knapsack01Into(items int, size, worth []int, maxSize int, dp []int, keep []byte, included []bool) (int, []int, []byte, []bool) {
+	if cap(included) < items {
+		included = make([]bool, items)
+	} else {
+		included = included[:items]
+		clear(included)
+	}
+	if items <= 0 || maxSize <= 0 {
+		return 0, dp, keep, included
+	}
+	wLen := maxSize + 1
+	nLen := items + 1
+	total := nLen * wLen
+	if cap(dp) < total {
+		dp = make([]int, total)
+	} else {
+		dp = dp[:total]
+		clear(dp[:wLen])
+	}
+	if cap(keep) < total {
+		keep = make([]byte, total)
+	} else {
+		keep = keep[:total]
+		clear(keep)
+	}
+
+	for i := 1; i < nLen; i++ {
+		sz := size[i-1]
+		val := worth[i-1]
+		row := i * wLen
+		prev := (i - 1) * wLen
+		if sz < 0 {
+			copy(dp[row:row+wLen], dp[prev:prev+wLen])
+			continue
+		}
+		if sz > maxSize {
+			copy(dp[row:row+wLen], dp[prev:prev+wLen])
+			continue
+		}
+		copy(dp[row:row+sz], dp[prev:prev+sz])
+		for w := sz; w < wLen; w++ {
+			best := dp[prev+w]
+			cand := dp[prev+w-sz] + val
+			if cand > best {
+				best = cand
+				keep[row+w] = 1
+			}
+			dp[row+w] = best
+		}
+	}
+
+	w := maxSize
+	for i := items; i >= 1; i-- {
+		if keep[i*wLen+w] != 0 {
+			included[i-1] = true
+			w -= size[i-1]
+		}
+	}
+	return dp[items*wLen+maxSize], dp, keep, included
+}
+
+// Knapsack01 solves the 0/1 knapsack problem matching mmdata.c / database.cpp.
+func Knapsack01(items int, size, worth []int, maxSize int) (bestValue int, included []bool) {
+	bestValue, _, _, included = knapsack01Into(items, size, worth, maxSize, nil, nil, nil)
+	return bestValue, included
+}
+
+// ElementIn returns the 1-based position of element in g starting at 1-based start, or 0.
+func ElementIn[T comparable](start int, g []T, element T) int {
+	if start < 1 {
+		start = 1
+	}
+	for i := start - 1; i < len(g); i++ {
+		if g[i] == element {
+			return i + 1
+		}
+	}
+	return 0
+}

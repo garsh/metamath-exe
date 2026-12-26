@@ -1,0 +1,236 @@
+package mm
+
+import (
+	"math"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestFatalUnsignedToString(t *testing.T) {
+	if got := fatalUnsignedToString(0); got != "0" {
+		t.Fatalf("got %q, want 0", got)
+	}
+	if got := fatalUnsignedToString(123); got != "123" {
+		t.Fatalf("got %q, want 123", got)
+	}
+	if got := fatalUnsignedToString(math.MaxUint32); got != "4294967295" {
+		t.Fatalf("got %q, want 4294967295", got)
+	}
+}
+
+func TestFatalInit(t *testing.T) {
+	fatalCorruptBufferForTest()
+	FatalInit()
+	if !fatalVerifyInitForTest() {
+		t.Fatal("fatalVerifyInitForTest failed")
+	}
+}
+
+func TestFatalOverflowAndPush(t *testing.T) {
+	FatalInit()
+	if !FatalIsEmpty() || FatalIsOverflow() {
+		t.Fatal("expected empty non-overflow buffer")
+	}
+	if !FatalPush("%s", "") || !FatalIsEmpty() {
+		t.Fatal("push empty string failed")
+	}
+	if !FatalPush("abc") || FatalBufferText() != "abc" || FatalIsEmpty() || FatalLastChar() != 'c' {
+		t.Fatalf("unexpected buffer state: %q", FatalBufferText())
+	}
+	if !FatalPush("x%sy%uz%%", "--", uint32(123)) || FatalBufferText() != "abcx--y123z%" {
+		t.Fatalf("unexpected buffer text: %q", FatalBufferText())
+	}
+	fatalLimitFreeBufferForTest(2)
+	if FatalPush("abc") || FatalBufferText() != "$ab$" || !FatalIsOverflow() {
+		t.Fatalf("overflow behavior failed: %q", FatalBufferText())
+	}
+}
+
+func TestFatalFinishAndEllipsis(t *testing.T) {
+	FatalInit()
+	FatalFinishMessage()
+	if FatalBufferText() != "" {
+		t.Fatalf("expected empty, got %q", FatalBufferText())
+	}
+	if !FatalPush("aaa") {
+		t.Fatal("push failed")
+	}
+	FatalFinishMessage()
+	if FatalBufferText() != "aaa\n" {
+		t.Fatalf("got %q", FatalBufferText())
+	}
+	FatalFinishMessage()
+	if FatalBufferText() != "aaa\n" {
+		t.Fatalf("got %q", FatalBufferText())
+	}
+	FatalInit()
+	for !FatalIsOverflow() {
+		FatalPush("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	}
+	if !strings.HasSuffix(FatalBufferText(), "aaa"+FatalEllipsis) {
+		t.Fatalf("expected ellipsis suffix, got %q", FatalBufferText()[len(FatalBufferText())-10:])
+	}
+}
+
+func TestFatalComposeAt(t *testing.T) {
+	FatalComposeAt("test.c", 1000, "%s failed!", "program")
+	FatalFinishMessage()
+	if got := FatalBufferText(); got != "At test.c:1000\nprogram failed!\n" {
+		t.Fatalf("got %q", got)
+	}
+	FatalComposeAt("x.c", 0, "test %u failed!", uint32(5))
+	FatalFinishMessage()
+	if got := FatalBufferText(); got != "In file x.c:\ntest 5 failed!\n" {
+		t.Fatalf("got %q", got)
+	}
+	FatalComposeAt("", 123, "%s", "need help!\n")
+	FatalFinishMessage()
+	if got := FatalBufferText(); got != "In line 123:\nneed help!\n" {
+		t.Fatalf("got %q", got)
+	}
+	FatalComposeAt("", 0, "plain")
+	FatalFinishMessage()
+	if got := FatalBufferText(); got != "plain\n" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestStrUtilBasic(t *testing.T) {
+	if Left("abcdef", 3) != "abc" || Right("abcdef", 3) != "cdef" ||
+		Mid("abcdef", 2, 3) != "bcd" || Seg("abcdef", 2, 4) != "bcd" {
+		t.Fatal("slice helpers failed")
+	}
+	if Instr(1, "ababa", "ba") != 2 || Rinstr("ababa", "ba") != 4 {
+		t.Fatal("instr/rinstr failed")
+	}
+	if Edit("  a   b\tc  ", EditDiscardLeadingBlanks|EditDiscardTrailingBlanks|EditReduceBlanks) != "a b c" {
+		t.Fatal("edit reduce failed")
+	}
+	if Edit("abc[x]", EditUpperCase|EditBracketsToParens) != "ABC(X)" {
+		t.Fatal("edit upper/brackets failed")
+	}
+	if Edit("\t\t\t\t", EditUntab) != strings.Repeat(" ", 32) {
+		t.Fatal("edit untab failed")
+	}
+	parityTabs := strings.Repeat("\211", 100)
+	if got := len(Edit(parityTabs, EditClearParity|EditUntab)); got != 800 {
+		t.Fatalf("parity untab len=%d, want 800", got)
+	}
+	if got := Edit("ab\tc\n\td", EditUntab); got != "ab      c\n        d" {
+		t.Fatalf("multiline untab got %q", got)
+	}
+	if got := Edit("a       b", EditTab); got != "a\tb" {
+		t.Fatalf("tab got %q", got)
+	}
+	if FormatNum(7.0) != "7" || FormatNum(5.02) != "5.02" {
+		t.Fatal("FormatNum failed")
+	}
+	if v := Val("6.77"); v <= 6.769 || v >= 6.771 {
+		t.Fatalf("Val(6.77)=%v", v)
+	}
+	if Entry(2, "a,b,c") != "b" || NumEntries("a,b,c") != 3 || NumEntries("") != 0 ||
+		LookupEntry("b", "a,b,c") != 2 || EntryPosition(2, "a,b,c") != 3 {
+		t.Fatal("list helpers failed")
+	}
+}
+
+func TestStrUtilWildcardAndDates(t *testing.T) {
+	if !WildcardMatch("ax-mp", "ax-*", '*', '?') ||
+		!WildcardMatch("ax-mp", "ax-??", '*', '?') ||
+		WildcardMatch("ax-mp", "ax-?", '*', '?') ||
+		!WildcardMatch("abc", "*b*", '*', '?') ||
+		WildcardMatch("ac", "*b*", '*', '?') ||
+		!WildcardMatch("foo", "*", '*', '?') ||
+		!WildcardMatch("", "*", '*', '?') {
+		t.Fatal("WildcardMatch failed")
+	}
+	d, m, y, inv := ParseDate("7-Aug-2021")
+	if inv || d != 7 || m != 8 || y != 2021 {
+		t.Fatalf("ParseDate failed: %d %d %d %v", d, m, y, inv)
+	}
+	if got := BuildDate(d, m, y); got != "7-Aug-2021" {
+		t.Fatalf("BuildDate=%q", got)
+	}
+	if CompareDates("", "1-Jan-2000") != -1 ||
+		CompareDates("1-Jan-2000", "2-Jan-2000") != -1 ||
+		CompareDates("1-Feb-2000", "1-Jan-2000") != 1 ||
+		CompareDates("5-May-2020", "5-May-2020") != 0 {
+		t.Fatal("CompareDates failed")
+	}
+}
+
+func TestCompressRoundtrip(t *testing.T) {
+	db := NewDatabase()
+	ioCtx := NewConsoleIO()
+	parser := NewParser(db, ioCtx)
+	db.SourceBuf = "$c |- ( -> ) wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"th $p wff ( ( p -> q ) -> ( p -> q ) ) $= wp wq wi wp wq wi wi $. \n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	minSubstZero := false
+	parser.ParseStatements(&minSubstZero)
+	th := db.LookupLabel("th")
+	if th <= 0 {
+		t.Fatal("th not found")
+	}
+	if parser.ParseProof(th) != 0 {
+		t.Fatal("ParseProof failed")
+	}
+	orig := slices.Clone(db.WrkProof.ProofString)
+	squished := SquishProof(db, orig, ioCtx)
+	if len(squished) == 0 {
+		t.Fatal("squished empty")
+	}
+	unsquished := UnsquishProof(db, squished, ioCtx)
+	if !slices.Equal(unsquished, orig) {
+		t.Fatalf("roundtrip mismatch: %v != %v", unsquished, orig)
+	}
+	comp := CompressProof(db, squished, th, false, ioCtx)
+	if len(comp) == 0 || comp[0] != '(' {
+		t.Fatalf("bad compressed proof: %q", comp)
+	}
+}
+
+func TestUnifierBasic(t *testing.T) {
+	db := NewDatabase()
+	ioCtx := NewConsoleIO()
+	parser := NewParser(db, ioCtx)
+	db.SourceBuf = "$c |- ( -> ) wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"id $p wff ( p -> p ) $= wp wp wi $. \n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	minSubstZero := false
+	parser.ParseStatements(&minSubstZero)
+	unifier := NewUnifier(db, ioCtx)
+	unifier.MinSubstLen = 1
+	db.DeclareDummyVars(2)
+	wff := db.MathTokenFirst["wff"]
+	lp := db.MathTokenFirst["("]
+	arrow := db.MathTokenFirst["->"]
+	rp := db.MathTokenFirst[")"]
+	q := db.MathTokenFirst["q"]
+	d1 := db.NumMathTokens + 1
+	d2 := db.NumMathTokens + 2
+	schemeA := MathString{wff, lp, d1, arrow, d2, rp}
+	schemeB := MathString{wff, lp, q, arrow, q, rp}
+	var st UnifyState
+	if rc := unifier.UniqueUnif(schemeA, schemeB, &st); rc != 1 {
+		t.Fatalf("UniqueUnif rc=%d, want 1", rc)
+	}
+	if !slices.Equal(st.UnifiedScheme, schemeB) {
+		t.Fatalf("unified=%v, want %v", st.UnifiedScheme, schemeB)
+	}
+}

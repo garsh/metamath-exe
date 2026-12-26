@@ -1,0 +1,776 @@
+package mm
+
+import (
+	"slices"
+	"sort"
+)
+
+// HentyEntry mirrors mm::HentyEntry in cpp/src/unifier.hpp.
+type HentyEntry struct {
+	Vars      []TokenId
+	VarStart  []int
+	VarLen    []int
+	SubstList MathString
+}
+
+func (h HentyEntry) clone() HentyEntry {
+	return HentyEntry{
+		Vars:      slices.Clone(h.Vars),
+		VarStart:  slices.Clone(h.VarStart),
+		VarLen:    slices.Clone(h.VarLen),
+		SubstList: slices.Clone(h.SubstList),
+	}
+}
+
+// UnifyState holds strongly typed unification backtracking state.
+type UnifyState struct {
+	UnkVars             []TokenId
+	SchemeAUnkVarsLen   int
+	StackTop            int
+	StackUnkVar         []TokenId
+	StackUnkVarStart    []int
+	StackUnkVarLen      []int
+	StackSaveUnkVarStart [][]int
+	StackSaveUnkVarLen   [][]int
+	StackSaveSchemeA    []MathString
+	StackSaveSchemeB    []MathString
+	UnifiedScheme       MathString
+	OneDirSavedStart    []int
+	OneDirSavedLen      []int
+	HentyEntries        []HentyEntry
+	Active              bool
+}
+
+func (s *UnifyState) Clear() {
+	s.UnkVars = s.UnkVars[:0]
+	s.SchemeAUnkVarsLen = 0
+	s.StackTop = -1
+	s.StackUnkVar = s.StackUnkVar[:0]
+	s.StackUnkVarStart = s.StackUnkVarStart[:0]
+	s.StackUnkVarLen = s.StackUnkVarLen[:0]
+	s.StackSaveUnkVarStart = s.StackSaveUnkVarStart[:0]
+	s.StackSaveUnkVarLen = s.StackSaveUnkVarLen[:0]
+	s.StackSaveSchemeA = s.StackSaveSchemeA[:0]
+	s.StackSaveSchemeB = s.StackSaveSchemeB[:0]
+	s.UnifiedScheme = s.UnifiedScheme[:0]
+	s.OneDirSavedStart = s.OneDirSavedStart[:0]
+	s.OneDirSavedLen = s.OneDirSavedLen[:0]
+	s.HentyEntries = s.HentyEntries[:0]
+	s.Active = false
+}
+
+func (s *UnifyState) clone() UnifyState {
+	out := UnifyState{
+		UnkVars:           slices.Clone(s.UnkVars),
+		SchemeAUnkVarsLen: s.SchemeAUnkVarsLen,
+		StackTop:          s.StackTop,
+		StackUnkVar:       slices.Clone(s.StackUnkVar),
+		StackUnkVarStart:  slices.Clone(s.StackUnkVarStart),
+		StackUnkVarLen:    slices.Clone(s.StackUnkVarLen),
+		UnifiedScheme:     slices.Clone(s.UnifiedScheme),
+		OneDirSavedStart:  slices.Clone(s.OneDirSavedStart),
+		OneDirSavedLen:    slices.Clone(s.OneDirSavedLen),
+		Active:            s.Active,
+	}
+	if len(s.StackSaveUnkVarStart) > 0 {
+		out.StackSaveUnkVarStart = make([][]int, len(s.StackSaveUnkVarStart))
+		for i, v := range s.StackSaveUnkVarStart {
+			out.StackSaveUnkVarStart[i] = slices.Clone(v)
+		}
+	}
+	if len(s.StackSaveUnkVarLen) > 0 {
+		out.StackSaveUnkVarLen = make([][]int, len(s.StackSaveUnkVarLen))
+		for i, v := range s.StackSaveUnkVarLen {
+			out.StackSaveUnkVarLen[i] = slices.Clone(v)
+		}
+	}
+	if len(s.StackSaveSchemeA) > 0 {
+		out.StackSaveSchemeA = make([]MathString, len(s.StackSaveSchemeA))
+		for i, v := range s.StackSaveSchemeA {
+			out.StackSaveSchemeA[i] = slices.Clone(v)
+		}
+	}
+	if len(s.StackSaveSchemeB) > 0 {
+		out.StackSaveSchemeB = make([]MathString, len(s.StackSaveSchemeB))
+		for i, v := range s.StackSaveSchemeB {
+			out.StackSaveSchemeB[i] = slices.Clone(v)
+		}
+	}
+	if len(s.HentyEntries) > 0 {
+		out.HentyEntries = make([]HentyEntry, len(s.HentyEntries))
+		for i, e := range s.HentyEntries {
+			out.HentyEntries[i] = e.clone()
+		}
+	}
+	return out
+}
+
+// Unifier implements Proof Assistant unification (mirroring cpp/src/unifier.cpp).
+type Unifier struct {
+	db *Database
+	io *ConsoleIO
+
+	MinSubstLen       int
+	UserMaxUnifTrials int
+	UnifTrialCount    int
+	UnifTimeouts      int
+	HentyFilter       bool
+
+	constCacheInit   bool
+	firstConst       []byte
+	lastConst        []byte
+	oneConst         []byte
+	bracketMatchInit bool
+	bracketMatchOn   bool
+
+	// Reusable scratch slices to avoid per-call GC allocations.
+	stackPos []int32
+	tokSlot  []int
+	schABuf  MathString
+	schBBuf  MathString
+	substBuf MathString
+	tmpBuf   MathString
+}
+
+func NewUnifier(db *Database, ioCtx *ConsoleIO) *Unifier {
+	return &Unifier{
+		db:                db,
+		io:                ioCtx,
+		MinSubstLen:       1,
+		UserMaxUnifTrials: 100000,
+		HentyFilter:       true,
+		bracketMatchOn:    true,
+	}
+}
+
+func (u *Unifier) ResetDatabaseCache() {
+	u.constCacheInit = false
+	u.firstConst = nil
+	u.lastConst = nil
+	u.oneConst = nil
+	u.bracketMatchInit = false
+	u.bracketMatchOn = true
+}
+
+func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
+	var pCount, bCount, kCount, tCount, uCount int
+	var pBad, bBad, kBad, tBad, uBad bool
+	mathToks := u.db.MathTokens
+	for _, tok := range m {
+		if tok < 0 || int(tok) >= len(mathToks) {
+			continue
+		}
+		s := mathToks[tok].TokenName
+		if len(s) == 1 {
+			switch s[0] {
+			case '(':
+				pCount++
+			case ')':
+				pCount--
+				if pCount < 0 {
+					pBad = true
+				}
+			case '{':
+				bCount++
+			case '}':
+				bCount--
+				if bCount < 0 {
+					bBad = true
+				}
+			case '[':
+				kCount++
+			case ']':
+				kCount--
+				if kCount < 0 {
+					kBad = true
+				}
+			}
+		} else if len(s) == 2 {
+			if s[0] == '<' && s[1] == '.' {
+				tCount++
+			} else if s[0] == '>' && s[1] == '.' {
+				tCount--
+				if tCount < 0 {
+					tBad = true
+				}
+			} else if s[0] == '[' && s[1] == '_' {
+				uCount++
+			} else if s[0] == ']' && s[1] == '_' {
+				uCount--
+				if uCount < 0 {
+					uBad = true
+				}
+			}
+		}
+	}
+	return pBad || pCount != 0 || bBad || bCount != 0 || kBad || kCount != 0 ||
+		tBad || tCount != 0 || uBad || uCount != 0
+}
+
+func (u *Unifier) ensureConstAndBracketCaches() {
+	if !u.constCacheInit {
+		u.constCacheInit = true
+		n := int(u.db.NumMathTokens)
+		u.firstConst = make([]byte, n)
+		u.lastConst = make([]byte, n)
+		u.oneConst = make([]byte, n)
+		for stmt := StmtId(1); stmt <= u.db.NumStatements; stmt++ {
+			if u.db.Statements[stmt].Type != StmtA {
+				continue
+			}
+			ms := u.db.MathSpan(stmt)
+			if len(ms) < 2 {
+				continue
+			}
+			if int(ms[1]) < n && u.db.MathTokens[ms[1]].TokenType == TokCon {
+				u.firstConst[ms[1]] = 1
+				if len(ms) == 2 {
+					u.oneConst[ms[1]] = 1
+				}
+			}
+			last := ms[len(ms)-1]
+			if int(last) < n && u.db.MathTokens[last].TokenType == TokCon {
+				u.lastConst[last] = 1
+			}
+		}
+	}
+	if !u.bracketMatchInit {
+		u.bracketMatchInit = true
+		u.bracketMatchOn = true
+		for stmt := StmtId(1); stmt <= u.db.NumStatements; stmt++ {
+			if u.db.Statements[stmt].Type != StmtA {
+				continue
+			}
+			if u.hasBracketMismatch(u.db.MathSpan(stmt)) {
+				u.io.PrintLongLine(
+					"The bracket matching unification heuristic was turned off for this database "+
+						"because of a bracket mismatch in statement \""+
+						u.db.StmtMeta[stmt].LabelName+"\".",
+					"    ", " ")
+				u.bracketMatchOn = false
+				break
+			}
+		}
+	}
+}
+
+func (u *Unifier) MakeSubstUnif(trialScheme []TokenId, state *UnifyState) (result MathString, newVarFlag bool) {
+	stackTop := state.StackTop
+	unkThreshold := u.db.NumMathTokens
+	nToks := len(u.db.MathTokens)
+	if len(u.tokSlot) < nToks {
+		u.tokSlot = make([]int, nToks)
+		for i := range u.tokSlot {
+			u.tokSlot[i] = -1
+		}
+	}
+	tokSlot := u.tokSlot
+	for i := 0; i <= stackTop; i++ {
+		tokSlot[state.StackUnkVar[i]] = i
+	}
+	result = make(MathString, 0, len(trialScheme)+8)
+	for _, tok := range trialScheme {
+		if tok < 0 || int(tok) >= nToks {
+			continue
+		}
+		if u.db.MathTokens[tok].TokenType == TokCon || tok <= unkThreshold {
+			result = append(result, tok)
+		} else {
+			slot := tokSlot[tok]
+			if slot != -1 {
+				start := state.StackUnkVarStart[slot]
+				length := state.StackUnkVarLen[slot]
+				result = append(result, state.UnifiedScheme[start:start+length]...)
+			} else {
+				newVarFlag = true
+				result = append(result, tok)
+			}
+		}
+	}
+	for i := 0; i <= stackTop; i++ {
+		tokSlot[state.StackUnkVar[i]] = -1
+	}
+	return result, newVarFlag
+}
+
+func (u *Unifier) Unify(schemeA, schemeB []TokenId, state *UnifyState, reEntry bool) byte {
+	if len(schemeA) == 0 || len(schemeB) == 0 {
+		u.io.Bug(1901)
+		return 0
+	}
+	sep := u.db.NumMathTokens
+	mathToks := u.db.MathTokens
+
+	if mathToks[schemeA[0]].TokenType == TokCon && mathToks[schemeB[0]].TokenType == TokCon &&
+		schemeA[0] != schemeB[0] {
+		return 0
+	}
+	if mathToks[schemeA[len(schemeA)-1]].TokenType == TokCon && mathToks[schemeB[len(schemeB)-1]].TokenType == TokCon &&
+		schemeA[len(schemeA)-1] != schemeB[len(schemeB)-1] {
+		return 0
+	}
+
+	u.ensureConstAndBracketCaches()
+
+	var schA, schB, substitution MathString
+	p := 0
+	timeoutAbort := false
+	nToks := len(mathToks)
+	if len(u.stackPos) < nToks {
+		u.stackPos = make([]int32, nToks)
+		for i := range u.stackPos {
+			u.stackPos[i] = -1
+		}
+	}
+	stackPos := u.stackPos
+	defer func() {
+		for i := 0; i <= state.StackTop; i++ {
+			stackPos[state.StackUnkVar[i]] = -1
+		}
+	}()
+
+	if !reEntry {
+		state.Clear()
+		addUnk := func(t TokenId) {
+			if t > sep && !slices.Contains(state.UnkVars, t) {
+				state.UnkVars = append(state.UnkVars, t)
+			}
+		}
+		for _, t := range schemeA {
+			addUnk(t)
+		}
+		state.SchemeAUnkVarsLen = len(state.UnkVars)
+		for _, t := range schemeB {
+			addUnk(t)
+		}
+
+		nUnk := len(state.UnkVars)
+		state.StackTop = -1
+		if cap(state.StackUnkVar) < nUnk {
+			state.StackUnkVar = make([]TokenId, nUnk)
+		} else {
+			state.StackUnkVar = state.StackUnkVar[:nUnk]
+			clear(state.StackUnkVar)
+		}
+		if cap(state.StackUnkVarStart) < nUnk {
+			state.StackUnkVarStart = make([]int, nUnk)
+		} else {
+			state.StackUnkVarStart = state.StackUnkVarStart[:nUnk]
+			clear(state.StackUnkVarStart)
+		}
+		if cap(state.StackUnkVarLen) < nUnk {
+			state.StackUnkVarLen = make([]int, nUnk)
+		} else {
+			state.StackUnkVarLen = state.StackUnkVarLen[:nUnk]
+			clear(state.StackUnkVarLen)
+		}
+		if cap(state.StackSaveUnkVarStart) < nUnk {
+			state.StackSaveUnkVarStart = make([][]int, nUnk)
+		} else {
+			state.StackSaveUnkVarStart = state.StackSaveUnkVarStart[:nUnk]
+		}
+		if cap(state.StackSaveUnkVarLen) < nUnk {
+			state.StackSaveUnkVarLen = make([][]int, nUnk)
+		} else {
+			state.StackSaveUnkVarLen = state.StackSaveUnkVarLen[:nUnk]
+		}
+		for i := 0; i < nUnk; i++ {
+			if cap(state.StackSaveUnkVarStart[i]) < nUnk {
+				state.StackSaveUnkVarStart[i] = make([]int, nUnk)
+			} else {
+				state.StackSaveUnkVarStart[i] = state.StackSaveUnkVarStart[i][:nUnk]
+				clear(state.StackSaveUnkVarStart[i])
+			}
+			if cap(state.StackSaveUnkVarLen[i]) < nUnk {
+				state.StackSaveUnkVarLen[i] = make([]int, nUnk)
+			} else {
+				state.StackSaveUnkVarLen[i] = state.StackSaveUnkVarLen[i][:nUnk]
+				clear(state.StackSaveUnkVarLen[i])
+			}
+		}
+		if cap(state.StackSaveSchemeA) < nUnk {
+			state.StackSaveSchemeA = make([]MathString, nUnk)
+		} else {
+			state.StackSaveSchemeA = state.StackSaveSchemeA[:nUnk]
+		}
+		if cap(state.StackSaveSchemeB) < nUnk {
+			state.StackSaveSchemeB = make([]MathString, nUnk)
+		} else {
+			state.StackSaveSchemeB = state.StackSaveSchemeB[:nUnk]
+		}
+
+		schA = append(u.schABuf[:0], schemeA...)
+		schA = append(schA, sep)
+		schB = append(u.schBBuf[:0], schemeB...)
+		schB = append(schB, sep)
+		substitution = u.substBuf[:0]
+	} else {
+		for i := 0; i <= state.StackTop; i++ {
+			stackPos[state.StackUnkVar[i]] = int32(i)
+		}
+		schA = u.schABuf[:0]
+		schB = u.schBBuf[:0]
+		substitution = u.substBuf[:0]
+		goto backtrack
+	}
+
+reEntry1:
+	reEntry = false
+
+scan:
+	for p+1 < len(schA) && p+1 < len(schB) && schA[p] == schB[p] {
+		p++
+	}
+	if p >= len(schA) || p >= len(schB) {
+		goto backtrack
+	}
+	if schA[p] == sep || schB[p] == sep {
+		if schA[p] != schB[p] {
+			if schA[p] <= sep && schB[p] <= sep {
+				goto backtrack
+			}
+		} else if p+1 == len(schA) {
+			u.schABuf = schA[:0]
+			u.schBBuf = schB[:0]
+			u.substBuf = substitution[:0]
+			state.UnifiedScheme = append(state.UnifiedScheme[:0], schA[:len(schA)-1]...)
+			state.Active = true
+			return 1
+		}
+	}
+
+	{
+		aUnk := schA[p] > sep
+		bUnk := schB[p] > sep
+		useA := false
+		if aUnk && bUnk {
+			useA = stackPos[schB[p]] == -1
+		} else if aUnk {
+			useA = true
+		} else if bUnk {
+			useA = false
+		} else {
+			goto backtrack
+		}
+
+		srcSch := schB
+		otherSch := schA
+		if useA {
+			srcSch = schA
+			otherSch = schB
+		}
+		substToken := srcSch[p]
+
+		if stackPos[substToken] == -1 {
+			state.StackTop++
+			st := state.StackTop
+			state.StackUnkVar[st] = substToken
+			stackPos[substToken] = int32(st)
+			state.StackUnkVarStart[st] = p
+			state.StackUnkVarLen[st] = u.MinSubstLen
+			for i := 0; i <= st; i++ {
+				state.StackSaveUnkVarStart[st][i] = state.StackUnkVarStart[i]
+				state.StackSaveUnkVarLen[st][i] = state.StackUnkVarLen[i]
+			}
+			state.StackSaveSchemeA[st] = append(state.StackSaveSchemeA[st][:0], schA...)
+			state.StackSaveSchemeB[st] = append(state.StackSaveSchemeB[st][:0], schB...)
+		}
+
+		st := state.StackTop
+		if substToken != state.StackUnkVar[st] {
+			if useA {
+				u.io.Bug(1904)
+			} else {
+				u.io.Bug(1903)
+			}
+			goto abort
+		}
+
+		length := state.StackUnkVarLen[st]
+		if p+length > len(otherSch) {
+			stackPos[state.StackUnkVar[st]] = -1
+			state.StackTop--
+			goto backtrack
+		}
+		substitution = append(substitution[:0], otherSch[p:p+length]...)
+
+		if slices.Contains(substitution, substToken) {
+			goto backtrack
+		}
+		if len(substitution) > 0 && substitution[0] == sep {
+			stackPos[state.StackUnkVar[st]] = -1
+			state.StackTop--
+			goto backtrack
+		}
+		if u.bracketMatchOn && len(substitution) > 0 && u.hasBracketMismatch(substitution) {
+			goto backtrack
+		}
+		if len(substitution) > 0 && u.MinSubstLen > 0 {
+			f := substitution[0]
+			l := substitution[len(substitution)-1]
+			if f >= 0 && int(f) < len(u.firstConst) && mathToks[f].TokenType == TokCon {
+				if u.firstConst[f] == 0 || (len(substitution) == 1 && u.oneConst[f] == 0) {
+					goto backtrack
+				}
+			}
+			if l >= 0 && int(l) < len(u.lastConst) && mathToks[l].TokenType == TokCon {
+				if u.lastConst[l] == 0 {
+					goto backtrack
+				}
+			}
+		}
+
+		delta := len(substitution) - 1
+		applySubst := func(target MathString, adjustP bool) MathString {
+			count := 0
+			for _, t := range target {
+				if t == substToken {
+					count++
+				}
+			}
+			if count == 0 {
+				return target
+			}
+			need := len(target) + count*delta
+			next := u.tmpBuf[:0]
+			if cap(next) < need {
+				next = make(MathString, 0, need)
+			}
+			curP := p
+			for _, t := range target {
+				if t == substToken {
+					k0 := len(next)
+					if adjustP && k0 <= curP {
+						if k0 < curP {
+							for i := 0; i <= state.StackTop; i++ {
+								if k0 < state.StackUnkVarStart[i] {
+									state.StackUnkVarStart[i] += delta
+								} else if k0 < state.StackUnkVarStart[i]+state.StackUnkVarLen[i] {
+									state.StackUnkVarLen[i] += delta
+								}
+							}
+						}
+						curP += delta
+					}
+					next = append(next, substitution...)
+				} else {
+					next = append(next, t)
+				}
+			}
+			if adjustP {
+				p = curP
+			}
+			u.tmpBuf = target[:0]
+			return next
+		}
+
+		schA = applySubst(schA, useA)
+		schB = applySubst(schB, !useA)
+		p++
+		goto scan
+	}
+
+backtrack:
+	if state.StackTop < 0 {
+		goto abort
+	}
+	if u.UnifTrialCount > 0 {
+		u.UnifTrialCount++
+		if u.UnifTrialCount > u.UserMaxUnifTrials {
+			u.UnifTimeouts++
+			timeoutAbort = true
+			goto abort
+		}
+	}
+	{
+		st := state.StackTop
+		state.StackSaveUnkVarLen[st][st]++
+		copy(state.StackUnkVarStart, state.StackSaveUnkVarStart[st])
+		schA = append(schA[:0], state.StackSaveSchemeA[st]...)
+		schB = append(schB[:0], state.StackSaveSchemeB[st]...)
+		p = state.StackUnkVarStart[st]
+	}
+
+switchVarToB:
+	{
+		st := state.StackTop
+		copy(state.StackUnkVarLen, state.StackSaveUnkVarLen[st])
+		vlen := state.StackUnkVarLen[st]
+		checkIdx := p - 1 + vlen
+		if p < len(schA) && state.StackUnkVar[st] == schA[p] {
+			if checkIdx >= 0 && (checkIdx >= len(schB) || schB[checkIdx] == sep) {
+				stackPos[state.StackUnkVar[st]] = -1
+				if p < len(schB) && schB[p] > sep {
+					if stackPos[schB[p]] != -1 {
+						u.io.Bug(1905)
+					}
+					state.StackUnkVar[st] = schB[p]
+					stackPos[schB[p]] = int32(st)
+					state.StackUnkVarLen[st] = u.MinSubstLen
+					state.StackSaveUnkVarLen[st][st] = u.MinSubstLen
+					goto switchVarToB
+				}
+				state.StackTop--
+				goto backtrack
+			}
+		} else {
+			if checkIdx >= 0 && (checkIdx >= len(schA) || schA[checkIdx] == sep) {
+				stackPos[state.StackUnkVar[st]] = -1
+				state.StackTop--
+				goto backtrack
+			}
+		}
+	}
+	if reEntry {
+		goto reEntry1
+	}
+	goto scan
+
+abort:
+	u.schABuf = schA[:0]
+	u.schBBuf = schB[:0]
+	u.substBuf = substitution[:0]
+	for i := 0; i <= state.StackTop; i++ {
+		stackPos[state.StackUnkVar[i]] = -1
+	}
+	state.Clear()
+	if timeoutAbort {
+		return 2
+	}
+	return 0
+}
+
+func (u *Unifier) OneDirUnif(schemeA, schemeB []TokenId, state *UnifyState, reEntry bool) byte {
+	if !reEntry {
+		r := u.Unify(schemeA, schemeB, state, false)
+		if r == 1 {
+			state.OneDirSavedStart = slices.Clone(state.StackUnkVarStart)
+			state.OneDirSavedLen = slices.Clone(state.StackUnkVarLen)
+		}
+		return r
+	}
+	for {
+		r := u.Unify(schemeA, schemeB, state, true)
+		if r != 1 {
+			return r
+		}
+		for i := 0; i < state.SchemeAUnkVarsLen; i++ {
+			if state.StackUnkVarStart[i] != state.OneDirSavedStart[i] ||
+				state.StackUnkVarLen[i] != state.OneDirSavedLen[i] {
+				state.OneDirSavedStart = slices.Clone(state.StackUnkVarStart)
+				state.OneDirSavedLen = slices.Clone(state.StackUnkVarLen)
+				return 1
+			}
+		}
+	}
+}
+
+func (u *Unifier) hentyNormalize(state *UnifyState) HentyEntry {
+	vars := state.StackTop + 1
+	out := HentyEntry{
+		Vars:     slices.Clone(state.StackUnkVar[:vars]),
+		VarStart: slices.Clone(state.StackUnkVarStart[:vars]),
+		VarLen:   slices.Clone(state.StackUnkVarLen[:vars]),
+	}
+	raw := slices.Clone(state.UnifiedScheme)
+	sep := u.db.NumMathTokens
+	for i := 0; i < vars; i++ {
+		if out.VarLen[i] == 1 {
+			s := out.VarStart[i]
+			var2 := raw[s]
+			if var2 > sep && out.Vars[i] > var2 {
+				var1 := out.Vars[i]
+				out.Vars[i] = var2
+				if raw[s] == var2 {
+					raw[s] = var1
+				}
+			}
+		}
+	}
+	order := make([]int, vars)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return out.Vars[order[i]] < out.Vars[order[j]]
+	})
+	sorted := HentyEntry{
+		Vars:     make([]TokenId, 0, vars),
+		VarStart: make([]int, 0, vars),
+		VarLen:   make([]int, 0, vars),
+	}
+	pos := 0
+	for _, idx := range order {
+		sorted.Vars = append(sorted.Vars, out.Vars[idx])
+		sorted.VarStart = append(sorted.VarStart, pos)
+		sorted.VarLen = append(sorted.VarLen, out.VarLen[idx])
+		st := out.VarStart[idx]
+		ln := out.VarLen[idx]
+		sorted.SubstList = append(sorted.SubstList, raw[st:st+ln]...)
+		pos += ln
+	}
+	return sorted
+}
+
+func (u *Unifier) hentyMatch(state *UnifyState, entry HentyEntry) bool {
+	for _, e := range state.HentyEntries {
+		if slices.Equal(e.Vars, entry.Vars) && slices.Equal(e.VarStart, entry.VarStart) && slices.Equal(e.SubstList, entry.SubstList) {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *Unifier) UnifyH(schemeA, schemeB []TokenId, state *UnifyState, reEntry bool) byte {
+	if !u.HentyFilter {
+		return u.Unify(schemeA, schemeB, state, reEntry)
+	}
+	if !reEntry {
+		r := u.Unify(schemeA, schemeB, state, false)
+		if r == 1 {
+			e := u.hentyNormalize(state)
+			state.HentyEntries = append(state.HentyEntries, e)
+		}
+		return r
+	}
+	for {
+		r := u.Unify(schemeA, schemeB, state, true)
+		if r != 1 {
+			return r
+		}
+		e := u.hentyNormalize(state)
+		if !u.hentyMatch(state, e) {
+			state.HentyEntries = append(state.HentyEntries, e)
+			return 1
+		}
+	}
+}
+
+func (u *Unifier) UniqueUnif(schemeA, schemeB []TokenId, state *UnifyState) byte {
+	r1 := u.UnifyH(schemeA, schemeB, state, false)
+	if r1 != 1 {
+		return r1
+	}
+	saved := state.clone()
+	r2 := u.UnifyH(schemeA, schemeB, state, true)
+	if r2 == 0 {
+		*state = saved
+		return 1
+	}
+	state.Clear()
+	if r2 == 2 {
+		return 2
+	}
+	return 3
+}
+
+func (u *Unifier) PrintSubst(state *UnifyState) {
+	for d := 0; d <= state.StackTop; d++ {
+		st := state.StackUnkVarStart[d]
+		ln := state.StackUnkVarLen[d]
+		u.io.PrintLongLine(
+			" Variable '"+u.db.MathTokens[state.StackUnkVar[d]].TokenName+
+				"' was replaced with '"+u.db.CvtMToString(state.UnifiedScheme[st:st+ln])+"'.",
+			"    ", " ")
+	}
+}

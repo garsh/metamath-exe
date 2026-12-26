@@ -1,0 +1,2050 @@
+package mm
+
+import (
+	"slices"
+)
+
+const (
+	matchLimit          = 100
+	proveFloatMaxDepth  = 40
+	maxGrowthFactor     = 2
+)
+
+func hasDummyVarToken(m []TokenId, numMathTokens TokenId) bool {
+	for _, tok := range m {
+		if tok > numMathTokens {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceAllToken(str MathString, targetTok TokenId, replacement []TokenId) (out MathString, numSubs int, changed bool) {
+	hits := 0
+	for _, tok := range str {
+		if tok == targetTok {
+			hits++
+		}
+	}
+	if hits == 0 {
+		return str, 0, false
+	}
+	extra := 0
+	if len(replacement) > 1 {
+		extra = hits * (len(replacement) - 1)
+	}
+	out = make(MathString, 0, len(str)+extra)
+	for _, tok := range str {
+		if tok == targetTok {
+			out = append(out, replacement...)
+		} else {
+			out = append(out, tok)
+		}
+	}
+	return out, hits, true
+}
+
+func cloneMathSlice(src []MathString) []MathString {
+	if src == nil {
+		return nil
+	}
+	dst := make([]MathString, len(src))
+	for i, s := range src {
+		dst[i] = slices.Clone(s)
+	}
+	return dst
+}
+
+// ProofInProgress holds a proof in progress for the Proof Assistant.
+type ProofInProgress struct {
+	Proof  ProofString
+	Target []MathString
+	Source []MathString
+	User   []MathString
+}
+
+func (p *ProofInProgress) Clear() {
+	p.Proof = nil
+	p.Target = nil
+	p.Source = nil
+	p.User = nil
+}
+
+func (p *ProofInProgress) Clone() ProofInProgress {
+	return ProofInProgress{
+		Proof:  slices.Clone(p.Proof),
+		Target: cloneMathSlice(p.Target),
+		Source: cloneMathSlice(p.Source),
+		User:   cloneMathSlice(p.User),
+	}
+}
+
+// UndoEntry stores a snapshot on the PA undo/redo stack.
+type UndoEntry struct {
+	Pip          ProofInProgress
+	Info         string
+	PipDummyVars TokenId
+}
+
+// UndoAction matches mm::UndoAction in cpp/src/proof_asst.hpp.
+type UndoAction int
+
+const (
+	UndoInit UndoAction = iota
+	UndoPush
+	UndoDo
+	UndoRedo
+	UndoNewSize
+	UndoGetSize
+	UndoGetStatus
+)
+
+// ProofAssistant implements the Metamath Proof Assistant (mirroring cpp/src/proof_asst.cpp).
+type ProofAssistant struct {
+	db       *Database
+	parser   *Parser
+	verifier *Verifier
+	unifier  *Unifier
+	io       *ConsoleIO
+
+	Pip              ProofInProgress
+	UndoStack        []UndoEntry
+	UndoPos          int
+	MaxUndoStackSize int
+	ProofChangedFlag bool
+	PipDummyVars     TokenId
+	UserMaxProveFloat int
+
+	InDiffMathboxesFn func(cand, target StmtId) bool
+	GetMathboxUserFn  func(stmt StmtId) string
+
+	undoOverflowed     bool
+	undoAborted        bool
+	pfDepth            int
+	pfTrials           int
+	pfMaxDepthExceeded bool
+	qmfMark            []uint32
+	qmfGen             uint32
+	newVarMark         []uint32
+	newVarGen          uint32
+}
+
+func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
+	return &ProofAssistant{
+		db:                db,
+		parser:            parser,
+		verifier:          verifier,
+		unifier:           unifier,
+		io:                ioCtx,
+		UndoPos:           -1,
+		MaxUndoStackSize:  20,
+		UserMaxProveFloat: 50000,
+		qmfGen:            1,
+		newVarGen:         1,
+	}
+}
+
+func (pa *ProofAssistant) ResetAll() {
+	pa.Pip.Clear()
+	pa.UndoStack = nil
+	pa.UndoPos = -1
+	pa.undoOverflowed = false
+	pa.undoAborted = false
+	pa.ProofChangedFlag = false
+	pa.PipDummyVars = 0
+	pa.pfDepth = 0
+	pa.pfTrials = 0
+	pa.pfMaxDepthExceeded = false
+	pa.qmfMark = nil
+	pa.qmfGen = 1
+	pa.newVarMark = nil
+	pa.newVarGen = 1
+}
+
+func (pa *ProofAssistant) lacksDummyVarMapping(stmtNum StmtId) bool {
+	if stmtNum < 1 || stmtNum > pa.db.NumStatements {
+		return true
+	}
+	if pa.db.Statements[stmtNum].HasVarWithoutHyp {
+		return true
+	}
+	for _, hyp := range pa.db.ReqHypSpan(stmtNum) {
+		if hyp < 1 || hyp > pa.db.NumStatements {
+			return true
+		}
+		if pa.db.Statements[hyp].HasVarWithoutHyp {
+			return true
+		}
+	}
+	return false
+}
+
+func (pa *ProofAssistant) mapReqVarsToDummyVars(stmtNum StmtId, numVars int) {
+	if TokenId(numVars)+pa.PipDummyVars > pa.db.DummyVars {
+		pa.DeclareDummyVars(TokenId(numVars) + pa.PipDummyVars - pa.db.DummyVars)
+	}
+	reqVars := pa.db.ReqVarSpan(stmtNum)
+	count := numVars
+	if len(reqVars) < count {
+		count = len(reqVars)
+	}
+	for v := 0; v < count; v++ {
+		vTok := reqVars[v]
+		if vTok >= 0 && int(vTok) < len(pa.db.MathTokens) {
+			pa.db.MathTokens[vTok].Tmp = pa.db.DummyVarBase + 1 + pa.PipDummyVars + TokenId(v)
+		}
+	}
+}
+
+func (pa *ProofAssistant) applyDummyMap(tokens MathString) {
+	nToks := len(pa.db.MathTokens)
+	for i, sym := range tokens {
+		if sym >= 0 && int(sym) < nToks && pa.db.MathTokens[sym].TokenType == TokVar {
+			tokens[i] = pa.db.MathTokens[sym].Tmp
+		}
+	}
+}
+
+func (pa *ProofAssistant) DeclareDummyVars(numNewVars TokenId) {
+	pa.db.DeclareDummyVars(numNewVars)
+}
+
+func (pa *ProofAssistant) InteractiveMatch(step, maxEssential int) {
+	if step < 0 || step >= len(pa.Pip.Proof) {
+		return
+	}
+	pa.io.PrintLongLine("Step "+FormatInt(int64(step+1))+":  "+pa.db.CvtMToString(pa.Pip.Target[step]), "  ", " ")
+	if len(pa.Pip.User[step]) > 0 {
+		pa.io.PrintLongLine("Step "+FormatInt(int64(step+1))+"(user):  "+pa.db.CvtMToString(pa.Pip.User[step]), "  ", " ")
+	}
+
+	proveStmt := pa.db.ProveStatement
+	var matchList, timeoutList []StmtId
+
+	for stmt := StmtId(1); stmt < proveStmt && stmt <= pa.db.NumStatements; stmt++ {
+		t := pa.db.Statements[stmt].Type
+		if t != StmtE && t != StmtF && t != StmtA && t != StmtP {
+			continue
+		}
+		if maxEssential != -1 {
+			essCount := 0
+			for _, hyp := range pa.db.ReqHypSpan(stmt) {
+				if hyp >= 1 && hyp <= pa.db.NumStatements && pa.db.Statements[hyp].Type == StmtE {
+					essCount++
+					if essCount > maxEssential {
+						break
+					}
+				}
+			}
+			if essCount > maxEssential {
+				continue
+			}
+		}
+		flag := pa.CheckStmtMatch(stmt, step)
+		if flag == 1 {
+			matchList = append(matchList, stmt)
+		} else if flag == 2 {
+			timeoutList = append(timeoutList, stmt)
+		}
+	}
+
+	if len(matchList) == 0 && len(timeoutList) == 0 {
+		pa.io.Print("No statements match step %d.  The proof has an error.\n", step+1)
+		return
+	}
+	if len(matchList) > matchLimit {
+		ans := pa.io.CmdInput1("There are " + FormatInt(int64(len(matchList))) +
+			" matches for step " + FormatInt(int64(step+1)) + ".  View them (Y, N) <N>? ")
+		if ans == "" || (ans[0] != 'Y' && ans[0] != 'y') {
+			return
+		}
+	}
+
+	matchStr := pa.db.CvtRToString(matchList, false, 0, pa.io)
+	timeoutStr := pa.db.CvtRToString(timeoutList, false, 0, pa.io)
+	pa.io.PrintLongLine("Step "+FormatInt(int64(step+1))+" matches statements:  "+matchStr, "  ", " ")
+	if len(timeoutList) > 0 {
+		pa.io.PrintLongLine(
+			"In addition, there were unification timeouts with the following steps, "+
+				"which may or may not match:  "+timeoutStr, "  ", " ")
+	}
+
+	chosenStmt := StmtId(0)
+	if len(matchList) == 1 && len(timeoutList) == 0 && maxEssential == -1 {
+		chosenStmt = matchList[0]
+		pa.io.Print("Step %d was assigned statement %s since it is the only match.\n",
+			step+1, pa.db.StmtMeta[chosenStmt].LabelName)
+	} else {
+		choices := " " + matchStr + " " + timeoutStr + " "
+		for {
+			ans := pa.io.CmdInput1("What statement to select for step " +
+				FormatInt(int64(step+1)) + " (<return> to bypass)? ")
+			if ans == "" {
+				return
+			}
+			found := false
+			if Instr(1, choices, " "+ans+" ") != 0 {
+				for _, st := range matchList {
+					if pa.db.StmtMeta[st].LabelName == ans {
+						chosenStmt = st
+						found = true
+						break
+					}
+				}
+				if !found {
+					for _, st := range timeoutList {
+						if pa.db.StmtMeta[st].LabelName == ans {
+							chosenStmt = st
+							found = true
+							break
+						}
+					}
+				}
+			}
+			if !found {
+				pa.io.Print("\"%s\" is not one of the choices.  Try again.\n", ans)
+			} else {
+				break
+			}
+		}
+		pa.io.Print("Step %d was assigned statement %s.\n",
+			step+1, pa.db.StmtMeta[chosenStmt].LabelName)
+	}
+
+	pa.AssignStatement(chosenStmt, step)
+	pa.ProofChangedFlag = true
+}
+
+func (pa *ProofAssistant) AssignStatement(statemNum StmtId, step int) {
+	if step < 0 || step >= len(pa.Pip.Proof) || statemNum < 1 || statemNum > pa.db.NumStatements {
+		return
+	}
+	if pa.Pip.Proof[step] != ProofUnknown {
+		pa.io.Bug(1802)
+		return
+	}
+	numHyps := len(pa.db.ReqHypSpan(statemNum))
+	hypList := make(ProofString, numHyps+1)
+	for i := 0; i < numHyps; i++ {
+		hypList[i] = ProofUnknown
+	}
+	hypList[numHyps] = statemNum
+	pa.AddSubProof(hypList, step)
+	pa.InitStep(step + numHyps)
+}
+
+func (pa *ProofAssistant) ProveByReplacement(prfStmt StmtId, prfStep int,
+	noDistinct, dummyVarFlag, searchMethod bool, improveDepth, overrideFlag int, mathboxFlag bool) ProofString {
+	if prfStmt < 1 || prfStmt > pa.db.NumStatements || prfStep < 0 || prfStep >= len(pa.Pip.Target) {
+		return nil
+	}
+	prfMath := pa.Pip.Target[prfStep]
+	if len(prfMath) == 0 {
+		return nil
+	}
+	for trialStmt := StmtId(1); trialStmt < prfStmt; trialStmt++ {
+		if pa.QuickMatchFilter(trialStmt, prfMath, dummyVarFlag) == 0 {
+			continue
+		}
+		if overrideFlag == 0 && pa.db.GetMarkupFlag(trialStmt, MarkupUsageDiscouraged) {
+			continue
+		}
+		if !mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(trialStmt, prfStmt) {
+			continue
+		}
+		if noDistinct && len(pa.db.ReqDisjASpan(trialStmt)) > 0 {
+			continue
+		}
+		trialPrf := pa.ReplaceStatement(trialStmt, prfStep, prfStmt, false, noDistinct, searchMethod, improveDepth, overrideFlag, mathboxFlag)
+		if len(trialPrf) > 0 {
+			if overrideFlag == 1 && pa.db.GetMarkupFlag(trialStmt, MarkupUsageDiscouraged) {
+				pa.io.Print(">>> ?Warning: Overriding discouraged usage of statement \"%s\".\n",
+					pa.db.StmtMeta[trialStmt].LabelName)
+			}
+			return trialPrf
+		}
+	}
+	return nil
+}
+
+func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, provStmtNum StmtId,
+	subProofFlag, noDistinct, searchMethod bool, improveDepth, overrideFlag int, mathboxFlag bool) ProofString {
+	if replStatemNum < 1 || replStatemNum > pa.db.NumStatements ||
+		provStmtNum < 1 || provStmtNum > pa.db.NumStatements ||
+		prfStep < 0 || prfStep >= len(pa.Pip.Proof) {
+		return nil
+	}
+	if overrideFlag == 0 && pa.db.GetMarkupFlag(replStatemNum, MarkupUsageDiscouraged) {
+		pa.io.Bug(1868)
+	}
+	prfMath := pa.Pip.Target[prfStep]
+	if len(prfMath) == 0 {
+		return nil
+	}
+
+	var scanUpperBound, scanLowerBound int
+	if subProofFlag {
+		subPfLen := pa.SubproofLen(pa.Pip.Proof, prfStep)
+		scanUpperBound = prfStep
+		scanLowerBound = scanUpperBound - subPfLen + 1
+	} else {
+		scanUpperBound = len(pa.Pip.Proof) - 1
+		scanLowerBound = 0
+	}
+
+	replType := pa.db.Statements[replStatemNum].Type
+	if replType != StmtA && replType != StmtP {
+		pa.io.Bug(1822)
+		return nil
+	}
+	if pa.lacksDummyVarMapping(replStatemNum) {
+		return nil
+	}
+
+	replReqHyps := pa.db.ReqHypSpan(replStatemNum)
+	schReqHyps := len(replReqHyps)
+	reqVars := len(pa.db.ReqVarSpan(replStatemNum))
+
+	scheme := slices.Clone(pa.db.MathSpan(replStatemNum))
+	pa.mapReqVarsToDummyVars(replStatemNum, reqVars)
+	pa.applyDummyMap(scheme)
+
+	hypList := make([]MathString, schReqHyps)
+	hypSortMap := make([]int, schReqHyps)
+	hypProofList := make([]ProofString, schReqHyps)
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		hypList[hyp] = slices.Clone(pa.db.MathSpan(replReqHyps[hyp]))
+		pa.applyDummyMap(hypList[hyp])
+		hypSortMap[hyp] = hyp
+	}
+
+	schEHyps := 0
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		hStmt := replReqHyps[hypSortMap[hyp]]
+		if pa.db.Statements[hStmt].Type == StmtE {
+			hypSortMap[hyp], hypSortMap[schEHyps] = hypSortMap[schEHyps], hypSortMap[hyp]
+			schEHyps++
+		}
+	}
+	for hyp := 0; hyp < schEHyps; hyp++ {
+		for i := hyp + 1; i < schEHyps; i++ {
+			if len(hypList[hypSortMap[i]]) > len(hypList[hypSortMap[hyp]]) {
+				hypSortMap[hyp], hypSortMap[i] = hypSortMap[i], hypSortMap[hyp]
+			}
+		}
+	}
+
+	var indepKnownSteps string
+	if !subProofFlag {
+		indepKnownSteps = pa.GetIndepKnownSteps(provStmtNum, prfStep)
+	}
+
+	const (
+		hypFresh byte = 1
+		hypReEntry byte = 2
+		hypFromProveFloat byte = 3
+	)
+	hypStateVectorList := make([]UnifyState, schReqHyps)
+	hypReEntryFlagList := make([]byte, schReqHyps)
+	for i := range hypReEntryFlagList {
+		hypReEntryFlagList[i] = hypFresh
+	}
+	hypStepList := make([]int, schReqHyps)
+	hypMakeSubstList := make([]MathString, schReqHyps)
+	hasFloatingProof := make([]bool, schReqHyps)
+	tryFloatingProofLater := make([]bool, schReqHyps)
+
+	var stateVector UnifyState
+	pa.unifier.UnifTrialCount = 1
+	reEntryFlag := false
+
+	provReqHyps := pa.db.ReqHypSpan(provStmtNum)
+	reqHyps := len(provReqHyps)
+	nToks := len(pa.db.MathTokens)
+	numMathToks := pa.db.NumMathTokens
+
+	for {
+		tmpFlag := pa.unifier.UnifyH(scheme, prfMath, &stateVector, reEntryFlag)
+		if tmpFlag == 0 {
+			break
+		}
+		if tmpFlag == 2 {
+			pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+			pa.unifier.UnifTrialCount = 1
+			break
+		}
+		reEntryFlag = true
+
+		noHypMatch := false
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			mapped := hypSortMap[hyp]
+			var dummyVarFlag bool
+			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnif(hypList[mapped], &stateVector)
+			hasFloatingProof[hyp] = false
+			tryFloatingProofLater[hyp] = false
+
+			for i := 0; i < hyp && i < schEHyps; i++ {
+				if hasFloatingProof[i] {
+					continue
+				}
+				mappedI := hypSortMap[i]
+				var tmpD bool
+				hypMakeSubstList[mapped], tmpD = pa.unifier.MakeSubstUnif(hypMakeSubstList[mapped], &hypStateVectorList[mappedI])
+				dummyVarFlag = tmpD
+			}
+
+			hType := pa.db.Statements[replReqHyps[mapped]].Type
+			if hyp < schEHyps {
+				if hType != StmtE {
+					pa.io.Bug(1823)
+				}
+			} else if hType != StmtF {
+				pa.io.Bug(1824)
+			}
+
+			foundTrialStepMatch := false
+			reenterFFlag := false
+			trialStep := 0
+			switch hypReEntryFlagList[mapped] {
+			case hypReEntry:
+				trialStep = hypStepList[mapped]
+				if hyp >= schEHyps || hasFloatingProof[hyp] {
+					reenterFFlag = true
+				}
+			case hypFresh:
+				trialStep = scanLowerBound - reqHyps
+			case hypFromProveFloat:
+				hypReEntryFlagList[mapped] = hypFresh
+				reenterFFlag = true
+				trialStep = scanUpperBound
+			default:
+				pa.io.Bug(1826)
+			}
+
+			for ; trialStep < scanUpperBound; trialStep++ {
+				var hypTestPtr []TokenId
+				hypOrSubproofFlag := false
+				if trialStep < scanLowerBound {
+					rIdx := trialStep - (scanLowerBound - reqHyps)
+					hypTestPtr = pa.db.MathSpan(provReqHyps[rIdx])
+				} else {
+					hypOrSubproofFlag = true
+					hypTestPtr = pa.Pip.Target[trialStep]
+					if !subProofFlag {
+						flag := indepKnownSteps[trialStep]
+						if flag != 'Y' {
+							if flag != 'N' {
+								pa.io.Bug(1836)
+							}
+							continue
+						}
+					}
+				}
+
+				hSubst := hypMakeSubstList[mapped]
+				if !dummyVarFlag && !slices.Equal(hypTestPtr, hSubst) {
+					continue
+				}
+				if len(hypTestPtr) > 0 && len(hSubst) > 0 {
+					t0, s0 := hypTestPtr[0], hSubst[0]
+					if t0 >= 0 && int(t0) < nToks && s0 >= 0 && int(s0) < nToks &&
+						pa.db.MathTokens[t0].TokenType == TokCon && pa.db.MathTokens[s0].TokenType == TokCon &&
+						t0 != s0 {
+						continue
+					}
+				}
+
+				pa.unifier.UnifTrialCount = 1
+				if hypReEntryFlagList[mapped] != hypFresh && hypReEntryFlagList[mapped] != hypReEntry {
+					pa.io.Bug(1851)
+				}
+				hReEntry := hypReEntryFlagList[mapped] == hypReEntry
+				uFlag := pa.unifier.UnifyH(hSubst, hypTestPtr, &hypStateVectorList[mapped], hReEntry)
+				if uFlag == 0 || uFlag == 2 {
+					if uFlag == 2 {
+						pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
+						pa.unifier.UnifTrialCount = 1
+						hypStateVectorList[mapped].Clear()
+					}
+					if !dummyVarFlag && hReEntry {
+						trialStep = scanUpperBound - 1
+					}
+					hypReEntryFlagList[mapped] = hypFresh
+					continue
+				}
+				if uFlag != 1 {
+					pa.io.Bug(1828)
+				}
+
+				if hypReEntryFlagList[mapped] == hypFresh {
+					dup := false
+					for i := scanLowerBound - reqHyps; i < trialStep; i++ {
+						var prev []TokenId
+						if i < scanLowerBound {
+							prev = pa.db.MathSpan(provReqHyps[i-(scanLowerBound-reqHyps)])
+						} else {
+							prev = pa.Pip.Target[i]
+						}
+						if slices.Equal(hypTestPtr, prev) {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						hypStateVectorList[mapped].Clear()
+						continue
+					}
+				}
+
+				hypReEntryFlagList[mapped] = hypReEntry
+				hypStepList[mapped] = trialStep
+				if !hypOrSubproofFlag {
+					hypProofList[mapped] = ProofString{provReqHyps[trialStep-(scanLowerBound-reqHyps)]}
+				} else {
+					spLen := pa.SubproofLen(pa.Pip.Proof, trialStep)
+					hypProofList[mapped] = slices.Clone(pa.Pip.Proof[trialStep-spLen+1 : trialStep+1])
+				}
+				foundTrialStepMatch = true
+				break
+			}
+
+			if !foundTrialStepMatch {
+				hasDummy := hasDummyVarToken(hypMakeSubstList[mapped], numMathToks)
+				if (hyp >= schEHyps || searchMethod) && !reenterFFlag {
+					if hasDummy {
+						if hyp < schEHyps {
+							tryFloatingProofLater[hyp] = true
+							hReEntry := hypReEntryFlagList[mapped] == hypReEntry
+							selfUnif := pa.unifier.UnifyH(hypMakeSubstList[mapped], hypMakeSubstList[mapped],
+								&hypStateVectorList[mapped], hReEntry)
+							if selfUnif != 1 {
+								pa.io.Bug(1849)
+							}
+							foundTrialStepMatch = true
+						}
+					} else {
+						saveTrialCount := pa.unifier.UnifTrialCount
+						hypProof := pa.ProveFloating(hypMakeSubstList[mapped], provStmtNum, improveDepth, prfStep,
+							noDistinct, overrideFlag, mathboxFlag)
+						pa.unifier.UnifTrialCount = saveTrialCount
+						if len(hypProof) > 0 {
+							hypProofList[mapped] = hypProof
+							foundTrialStepMatch = true
+							hypReEntryFlagList[mapped] = hypFromProveFloat
+							hasFloatingProof[hyp] = true
+						}
+					}
+				}
+			}
+
+			if hyp == schEHyps-1 && foundTrialStepMatch {
+				for i := 0; i < schEHyps; i++ {
+					if !tryFloatingProofLater[i] {
+						continue
+					}
+					mappedI := hypSortMap[i]
+					for j := i + 1; j < schEHyps; j++ {
+						if hasFloatingProof[j] {
+							continue
+						}
+						mappedJ := hypSortMap[j]
+						hypMakeSubstList[mappedI], _ = pa.unifier.MakeSubstUnif(hypMakeSubstList[mappedI], &hypStateVectorList[mappedJ])
+					}
+					if hasDummyVarToken(hypMakeSubstList[mappedI], numMathToks) {
+						foundTrialStepMatch = false
+						hyp = 0
+						break
+					}
+					saveTrialCount := pa.unifier.UnifTrialCount
+					hypProof := pa.ProveFloating(hypMakeSubstList[mappedI], provStmtNum, improveDepth, prfStep,
+						noDistinct, overrideFlag, mathboxFlag)
+					pa.unifier.UnifTrialCount = saveTrialCount
+					if len(hypProof) > 0 {
+						hypProofList[mappedI] = hypProof
+						foundTrialStepMatch = true
+						hypReEntryFlagList[mappedI] = hypFromProveFloat
+						hasFloatingProof[i] = true
+					} else {
+						foundTrialStepMatch = false
+						hyp = 0
+						break
+					}
+				}
+			}
+
+			if !foundTrialStepMatch {
+				for i := hyp - 1; i >= 0; i-- {
+					if !tryFloatingProofLater[i] {
+						break
+					}
+					hyp--
+				}
+				if hyp == 0 {
+					noHypMatch = true
+					break
+				}
+				hyp -= 2
+			}
+		}
+
+		if noHypMatch {
+			continue
+		}
+
+		totalLen := 1
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			if len(hypProofList[hyp]) == 0 {
+				pa.io.Bug(1852)
+			}
+			totalLen += len(hypProofList[hyp])
+		}
+		proof := make(ProofString, 0, totalLen)
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			proof = append(proof, hypProofList[hyp]...)
+		}
+		proof = append(proof, replStatemNum)
+		return proof
+	}
+	return nil
+}
+
+func (pa *ProofAssistant) GetIndepKnownSteps(_ StmtId, refStep int) string {
+	proofLen := len(pa.Pip.Proof)
+	indep := make([]byte, proofLen)
+	for i := range indep {
+		indep[i] = 'N'
+	}
+	for prfStep := proofLen - 2; prfStep >= 0; prfStep-- {
+		wrkLen := pa.SubproofLen(pa.Pip.Proof, prfStep)
+		if prfStep >= refStep && prfStep-wrkLen+1 <= refStep {
+			continue
+		}
+		for step2 := prfStep - wrkLen + 1; step2 <= prfStep; step2++ {
+			if indep[step2] == 'Y' {
+				pa.io.Bug(1832)
+			}
+			indep[step2] = 'Y'
+		}
+		prfStep = prfStep - wrkLen + 1
+	}
+
+	for prfStep := 0; prfStep < proofLen; prfStep++ {
+		if indep[prfStep] == 'N' {
+			continue
+		}
+		st := pa.Pip.Proof[prfStep]
+		if st < 0 {
+			if st != ProofUnknown {
+				pa.io.Bug(1833)
+			}
+		} else if st >= 1 && st <= pa.db.NumStatements {
+			t := pa.db.Statements[st].Type
+			if t == StmtE || t == StmtF {
+				indep[prfStep] = 'N'
+			} else if t != StmtP && t != StmtA {
+				pa.io.Bug(1834)
+			}
+		} else {
+			indep[prfStep] = 'N'
+		}
+		if indep[prfStep] == 'N' {
+			continue
+		}
+		content := pa.Pip.Target[prfStep]
+		if len(content) == 0 {
+			pa.io.Bug(1835)
+			indep[prfStep] = 'N'
+			continue
+		}
+		if hasDummyVarToken(content, pa.db.NumMathTokens) {
+			indep[prfStep] = 'N'
+		}
+	}
+
+	knownSubPrf := pa.GetKnownSubProofs()
+	for prfStep := 0; prfStep < proofLen; prfStep++ {
+		if prfStep < len(knownSubPrf) && knownSubPrf[prfStep] == 'U' {
+			indep[prfStep] = 'N'
+		}
+	}
+	return string(indep)
+}
+
+func (pa *ProofAssistant) GetKnownSubProofs() string {
+	proofLen := len(pa.Pip.Proof)
+	known := make([]byte, proofLen)
+	stack := make([]byte, 0, proofLen)
+	for prfStep, stmt := range pa.Pip.Proof {
+		if stmt < 0 {
+			if stmt != ProofUnknown {
+				pa.io.Bug(1837)
+			}
+			known[prfStep] = 'U'
+			stack = append(stack, 'U')
+			continue
+		}
+		if stmt < 1 || stmt > pa.db.NumStatements {
+			pa.io.Bug(1838)
+			known[prfStep] = 'U'
+			stack = append(stack, 'U')
+			continue
+		}
+		t := pa.db.Statements[stmt].Type
+		if t == StmtE || t == StmtF {
+			known[prfStep] = 'K'
+			stack = append(stack, 'K')
+			continue
+		}
+		if t != StmtA && t != StmtP {
+			pa.io.Bug(1838)
+		}
+		status := byte('K')
+		numHyps := len(pa.db.ReqHypSpan(stmt))
+		for hyp := 0; hyp < numHyps; hyp++ {
+			if len(stack) == 0 {
+				pa.io.Bug(1839)
+				status = 'U'
+				break
+			}
+			if stack[len(stack)-1] == 'U' {
+				status = 'U'
+			}
+			stack = stack[:len(stack)-1]
+		}
+		known[prfStep] = status
+		stack = append(stack, status)
+	}
+	if len(stack) != 1 {
+		pa.io.Bug(1841)
+	}
+	return string(known)
+}
+
+func (pa *ProofAssistant) AddSubProof(subProof []StmtId, step int) {
+	if step < 0 || step >= len(pa.Pip.Proof) || len(subProof) == 0 {
+		return
+	}
+	if pa.Pip.Proof[step] != ProofUnknown {
+		pa.io.Bug(1803)
+	}
+	if len(pa.Pip.Source[step]) != 0 {
+		pa.io.Bug(1804)
+	}
+	extra := len(subProof) - 1
+	pa.Pip.Proof[step] = subProof[extra]
+	if extra > 0 {
+		pa.Pip.Proof = slices.Insert(pa.Pip.Proof, step, subProof[:extra]...)
+		zeros := make([]MathString, extra)
+		pa.Pip.Target = slices.Insert(pa.Pip.Target, step, zeros...)
+		pa.Pip.Source = slices.Insert(pa.Pip.Source, step, zeros...)
+		pa.Pip.User = slices.Insert(pa.Pip.User, step, zeros...)
+	}
+}
+
+func (pa *ProofAssistant) ExpandProof(rawTargetProof []StmtId, sourceStmtNum StmtId) ProofString {
+	sourceProof := UnsquishProof(pa.db, pa.parser.GetProof(sourceStmtNum, false), pa.io)
+	origTargetProof := UnsquishProof(pa.db, rawTargetProof, pa.io)
+	expanded := slices.Clone(origTargetProof)
+
+	if sourceStmtNum < 1 || sourceStmtNum > pa.db.NumStatements || pa.db.Statements[sourceStmtNum].Type != StmtP {
+		pa.io.Bug(1871)
+		return expanded
+	}
+	sourceReqHyps := pa.db.ReqHypSpan(sourceStmtNum)
+	sourceHyps := len(sourceReqHyps)
+	hypSubproofs := make([]ProofString, sourceHyps)
+	hasDummyVar := false
+	hasUnknownStep := false
+
+	for {
+		targetProof := expanded
+		foundMatch := false
+		for targetStep := len(targetProof) - 1; targetStep >= 0; targetStep-- {
+			if targetProof[targetStep] != sourceStmtNum {
+				continue
+			}
+			foundMatch = true
+			targetSubpLen := pa.SubproofLen(targetProof, targetStep)
+			hypStep := targetStep - 1
+			totalSubpLen := 0
+			for srcHyp := sourceHyps - 1; srcHyp >= 0; srcHyp-- {
+				spLen := pa.SubproofLen(targetProof, hypStep)
+				hypSubproofs[srcHyp] = slices.Clone(targetProof[hypStep+1-spLen : hypStep+1])
+				hypStep -= spLen
+				totalSubpLen += spLen
+			}
+			if totalSubpLen != targetSubpLen-1 {
+				pa.io.Bug(1872)
+				return targetProof
+			}
+
+			expandedSub := make(ProofString, 0, len(sourceProof)+targetSubpLen)
+			for _, srcStmt := range sourceProof {
+				if srcStmt < 0 {
+					if srcStmt == ProofUnknown {
+						hasUnknownStep = true
+					} else {
+						pa.io.Bug(1873)
+					}
+					expandedSub = append(expandedSub, ProofUnknown)
+					continue
+				}
+				srcType := pa.db.Statements[srcStmt].Type
+				if srcType == StmtE || srcType == StmtF {
+					srcHypNum := -1
+					for srcHyp := 0; srcHyp < sourceHyps; srcHyp++ {
+						if sourceReqHyps[srcHyp] == srcStmt {
+							srcHypNum = srcHyp
+							break
+						}
+					}
+					if srcHypNum >= 0 {
+						expandedSub = append(expandedSub, hypSubproofs[srcHypNum]...)
+					} else if srcType == StmtE {
+						pa.io.Bug(1874)
+					} else {
+						hasDummyVar = true
+						expandedSub = append(expandedSub, ProofUnknown)
+					}
+				} else if srcType != StmtA && srcType != StmtP {
+					pa.io.Bug(1875)
+				} else {
+					expandedSub = append(expandedSub, srcStmt)
+				}
+			}
+
+			eraseStart := targetStep + 1 - targetSubpLen
+			eraseEnd := targetStep + 1
+			next := make(ProofString, 0, len(targetProof)-targetSubpLen+len(expandedSub))
+			next = append(next, targetProof[:eraseStart]...)
+			next = append(next, expandedSub...)
+			next = append(next, targetProof[eraseEnd:]...)
+			expanded = next
+			break
+		}
+		if !foundMatch {
+			break
+		}
+	}
+
+	if !slices.Equal(origTargetProof, expanded) {
+		label := pa.db.StmtMeta[sourceStmtNum].LabelName
+		if hasDummyVar {
+			pa.io.PrintLongLine("******* Note: The expansion of \""+label+
+				"\" has dummy variable(s) that need to be assigned.", " ", " ")
+		}
+		if hasUnknownStep {
+			pa.io.PrintLongLine("******* Note: The expansion of \""+label+
+				"\" has unknown step(s) that need to be assigned.", " ", " ")
+		}
+	}
+	return expanded
+}
+
+func (pa *ProofAssistant) DeleteSubProof(step int) {
+	if step < 0 || step >= len(pa.Pip.Proof) || pa.Pip.Proof[step] == ProofUnknown {
+		return
+	}
+	sbPfLen := pa.SubproofLen(pa.Pip.Proof, step)
+	start := step - sbPfLen + 1
+	pa.Pip.Proof[step] = ProofUnknown
+	pa.Pip.Source[step] = nil
+	if start < step {
+		pa.Pip.Proof = slices.Delete(pa.Pip.Proof, start, step)
+		pa.Pip.Target = slices.Delete(pa.Pip.Target, start, step)
+		pa.Pip.Source = slices.Delete(pa.Pip.Source, start, step)
+		pa.Pip.User = slices.Delete(pa.Pip.User, start, step)
+	}
+}
+
+func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
+	if step < 0 || step >= len(pa.Pip.Target) || statemNum < 1 || statemNum > pa.db.NumStatements {
+		return 0
+	}
+	target := pa.Pip.Target[step]
+	if len(target) == 0 {
+		pa.io.Bug(1807)
+		return 0
+	}
+	t := pa.db.Statements[statemNum].Type
+	mString := pa.db.MathSpan(statemNum)
+	if len(mString) == 0 {
+		return 0
+	}
+
+	var stateVector UnifyState
+	targetFlag := byte(0)
+	userFlag := byte(1)
+
+	if t == StmtE || t == StmtF {
+		if pa.db.ProveStatement < 1 || pa.db.ProveStatement > pa.db.NumStatements {
+			return 0
+		}
+		isHyp := slices.Contains(pa.db.ReqHypSpan(pa.db.ProveStatement), statemNum) ||
+			slices.Contains(pa.db.StmtMeta[pa.db.ProveStatement].OptHypList, statemNum)
+		if !isHyp {
+			return 0
+		}
+		pa.unifier.UnifTrialCount = 1
+		targetFlag = pa.unifier.UnifyH(target, mString, &stateVector, false)
+		if len(pa.Pip.User[step]) > 0 {
+			pa.unifier.UnifTrialCount = 1
+			userFlag = pa.unifier.UnifyH(pa.Pip.User[step], mString, &stateVector, false)
+		}
+	} else {
+		nToks := len(pa.db.MathTokens)
+		isCon := func(tok TokenId) bool {
+			return tok >= 0 && int(tok) < nToks && pa.db.MathTokens[tok].TokenType == TokCon
+		}
+		firstSymbsAreConsts := false
+		s0, t0 := mString[0], target[0]
+		if isCon(s0) && isCon(t0) {
+			firstSymbsAreConsts = true
+			if s0 != t0 {
+				return 0
+			}
+		}
+		sLast, tLast := mString[len(mString)-1], target[len(target)-1]
+		if sLast != tLast && isCon(sLast) && isCon(tLast) {
+			return 0
+		}
+		if len(target) > 1 && len(mString) > 1 && firstSymbsAreConsts {
+			s1, t1 := mString[1], target[1]
+			if s1 != t1 && isCon(s1) && isCon(t1) {
+				return 0
+			}
+		}
+		if pa.lacksDummyVarMapping(statemNum) {
+			return 0
+		}
+		scheme := slices.Clone(mString)
+		pa.mapReqVarsToDummyVars(statemNum, len(pa.db.ReqVarSpan(statemNum)))
+		pa.applyDummyMap(scheme)
+		pa.unifier.UnifTrialCount = 1
+		targetFlag = pa.unifier.UnifyH(target, scheme, &stateVector, false)
+		if len(pa.Pip.User[step]) > 0 {
+			pa.unifier.UnifTrialCount = 1
+			userFlag = pa.unifier.UnifyH(pa.Pip.User[step], scheme, &stateVector, false)
+		}
+	}
+
+	if targetFlag == 0 || userFlag == 0 {
+		return 0
+	}
+	if targetFlag == 1 && userFlag == 1 {
+		return 1
+	}
+	return 2
+}
+
+func (pa *ProofAssistant) CheckMStringMatch(mString []TokenId, step int) byte {
+	if step < 0 || step >= len(pa.Pip.Target) {
+		return 0
+	}
+	var stateVector UnifyState
+	pa.unifier.UnifTrialCount = 1
+	targetFlag := pa.unifier.UnifyH(mString, pa.Pip.Target[step], &stateVector, false)
+	sourceFlag := byte(1)
+	if len(pa.Pip.Source[step]) > 0 {
+		pa.unifier.UnifTrialCount = 1
+		sourceFlag = pa.unifier.UnifyH(mString, pa.Pip.Source[step], &stateVector, false)
+	}
+	if targetFlag == 0 || sourceFlag == 0 {
+		return 0
+	}
+	if targetFlag == 1 && sourceFlag == 1 {
+		return 1
+	}
+	return 2
+}
+
+func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, maxEDepth, step int,
+	noDistinct bool, overrideFlag int, mathboxFlag bool) ProofString {
+	if len(mString) == 0 || statemNum < 1 || statemNum > pa.db.NumStatements {
+		return nil
+	}
+	if pa.pfDepth == 0 {
+		pa.pfTrials = 0
+		pa.pfMaxDepthExceeded = false
+	} else {
+		pa.pfTrials++
+	}
+	pa.pfDepth++
+	defer func() { pa.pfDepth-- }()
+
+	if pa.pfTrials > pa.UserMaxProveFloat {
+		pa.io.Print("Exceeded trial limit at step %d.  You may increase with SET SEARCH_LIMIT.\n", step+1)
+		return nil
+	}
+	if pa.pfMaxDepthExceeded {
+		return nil
+	}
+	if pa.pfDepth > proveFloatMaxDepth {
+		pa.io.PrintLongLine(
+			"?Warning: A possible infinite loop was found in $f hypothesis backtracking "+
+				"(i.e., depth > "+FormatInt(proveFloatMaxDepth)+
+				").  The last proof attempt was for math string \""+pa.db.CvtMToString(mString)+
+				"\".  Your axiom system may have an error or you may have to SET EMPTY_SUBSTITUTION ON.",
+			" ", " ")
+		pa.pfMaxDepthExceeded = true
+		return nil
+	}
+
+	for _, h := range pa.db.ReqHypSpan(statemNum) {
+		if slices.Equal(mString, pa.db.MathSpan(h)) {
+			return ProofString{h}
+		}
+	}
+	for _, h := range pa.db.StmtMeta[statemNum].OptHypList {
+		if slices.Equal(mString, pa.db.MathSpan(h)) {
+			return ProofString{h}
+		}
+	}
+
+	for selfScan := len(pa.Pip.Proof) - 1; selfScan >= 0; selfScan-- {
+		if !slices.Equal(mString, pa.Pip.Target[selfScan]) {
+			continue
+		}
+		spLen := pa.SubproofLen(pa.Pip.Proof, selfScan)
+		spStart := selfScan - spLen + 1
+		if !slices.Contains(pa.Pip.Proof[spStart:selfScan+1], ProofUnknown) {
+			return slices.Clone(pa.Pip.Proof[spStart : selfScan+1])
+		}
+	}
+
+	var stateVector UnifyState
+	for stmt := statemNum - 1; stmt >= 1; stmt-- {
+		if pa.QuickMatchFilter(stmt, mString, false) == 0 {
+			continue
+		}
+		if overrideFlag == 0 && pa.db.GetMarkupFlag(stmt, MarkupUsageDiscouraged) {
+			continue
+		}
+		if !mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(stmt, statemNum) {
+			continue
+		}
+		if noDistinct && len(pa.db.ReqDisjASpan(stmt)) > 0 {
+			continue
+		}
+
+		stmtMath := pa.db.MathSpan(stmt)
+		stmtReqHyps := pa.db.ReqHypSpan(stmt)
+		stmtReqVars := pa.db.ReqVarSpan(stmt)
+		schReqHyps := len(stmtReqHyps)
+
+		skipStmt := false
+		firstEHyp := true
+		for _, hypStmt := range stmtReqHyps {
+			if pa.db.Statements[hypStmt].Type != StmtE {
+				continue
+			}
+			if pa.pfDepth > maxEDepth {
+				skipStmt = true
+				break
+			}
+			if firstEHyp {
+				if len(pa.newVarMark) < len(pa.db.MathTokens) {
+					pa.newVarMark = make([]uint32, len(pa.db.MathTokens))
+				}
+				pa.newVarGen++
+				if pa.newVarGen == 0 {
+					clear(pa.newVarMark)
+					pa.newVarGen = 1
+				}
+				for _, v := range stmtReqVars {
+					if v >= 0 && int(v) < len(pa.newVarMark) {
+						pa.newVarMark[v] = pa.newVarGen
+					}
+				}
+				for _, sym := range stmtMath {
+					if sym >= 0 && int(sym) < len(pa.newVarMark) {
+						pa.newVarMark[sym] = 0
+					}
+				}
+				for _, v := range stmtReqVars {
+					if v >= 0 && int(v) < len(pa.newVarMark) && pa.newVarMark[v] == pa.newVarGen {
+						skipStmt = true
+						break
+					}
+				}
+				if skipStmt {
+					break
+				}
+				firstEHyp = false
+			}
+		}
+		if skipStmt || pa.lacksDummyVarMapping(stmt) {
+			continue
+		}
+
+		scheme := slices.Clone(stmtMath)
+		pa.mapReqVarsToDummyVars(stmt, len(stmtReqVars))
+		pa.applyDummyMap(scheme)
+
+		hypList := make([]MathString, schReqHyps)
+		hypOrdMap := make([]int, schReqHyps)
+		hypProofList := make([]ProofString, schReqHyps)
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			hypList[hyp] = slices.Clone(pa.db.MathSpan(stmtReqHyps[hyp]))
+			pa.applyDummyMap(hypList[hyp])
+			hypOrdMap[hyp] = hyp
+		}
+
+		pa.unifier.UnifTrialCount = 1
+		reEntryFlag := false
+		for {
+			tmpFlag := pa.unifier.UnifyH(scheme, mString, &stateVector, reEntryFlag)
+			if tmpFlag == 0 {
+				break
+			}
+			if tmpFlag == 2 {
+				pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
+				pa.unifier.UnifTrialCount = 1
+				break
+			}
+			reEntryFlag = true
+
+			breakFlag := false
+			failedHyp := 0
+			for hyp := 0; hyp < schReqHyps; hyp++ {
+				mapped := hypOrdMap[hyp]
+				subst, newVar := pa.unifier.MakeSubstUnif(hypList[mapped], &stateVector)
+				if newVar {
+					pa.io.Bug(1808)
+					breakFlag = true
+					failedHyp = hyp
+					break
+				}
+				saveTrialCount := pa.unifier.UnifTrialCount
+				hypProof := pa.ProveFloating(subst, statemNum, maxEDepth, step, noDistinct, overrideFlag, mathboxFlag)
+				pa.unifier.UnifTrialCount = saveTrialCount
+				if len(hypProof) == 0 {
+					breakFlag = true
+					failedHyp = hyp
+					break
+				}
+				hypProofList[mapped] = hypProof
+			}
+
+			if breakFlag {
+				if pa.pfTrials > pa.UserMaxProveFloat {
+					return nil
+				}
+				j := hypOrdMap[failedHyp]
+				for i := failedHyp; i >= 1; i-- {
+					hypOrdMap[i] = hypOrdMap[i-1]
+				}
+				hypOrdMap[0] = j
+				continue
+			}
+
+			totalLen := 1
+			for _, hp := range hypProofList {
+				totalLen += len(hp)
+			}
+			proof := make(ProofString, 0, totalLen)
+			for _, hp := range hypProofList {
+				proof = append(proof, hp...)
+			}
+
+			if pa.db.GetMarkupFlag(stmt, MarkupUsageDiscouraged) {
+				switch overrideFlag {
+				case 0:
+					pa.io.Bug(1869)
+				case 2:
+				case 1:
+					pa.io.Print(">>> ?Warning: Overriding discouraged usage of statement \"%s\".\n",
+						pa.db.StmtMeta[stmt].LabelName)
+				default:
+					pa.io.Bug(1870)
+				}
+			}
+			if mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(stmt, pa.db.ProveStatement) {
+				mboxUser := ""
+				if pa.GetMathboxUserFn != nil {
+					mboxUser = pa.GetMathboxUserFn(stmt)
+				}
+				pa.io.PrintLongLine("Used \""+pa.db.StmtMeta[stmt].LabelName+"\" from the mathbox for "+mboxUser+".", "  ", " ")
+			}
+			proof = append(proof, stmt)
+			return proof
+		}
+	}
+	return nil
+}
+
+func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, dummyVarFlag bool) byte {
+	if trialStmt < 1 || trialStmt > pa.db.NumStatements {
+		return 0
+	}
+	t := pa.db.Statements[trialStmt].Type
+	if t != StmtP && t != StmtA {
+		return 0
+	}
+	stmtMath := pa.db.MathSpan(trialStmt)
+	if len(mString) == 0 || len(stmtMath) == 0 {
+		return 0
+	}
+	nToks := len(pa.db.MathTokens)
+	isCon := func(tok TokenId) bool {
+		return tok >= 0 && int(tok) < nToks && pa.db.MathTokens[tok].TokenType == TokCon
+	}
+
+	firstSym := TokenId(0)
+	if isCon(mString[0]) {
+		firstSym = mString[0]
+	}
+	secondSym := TokenId(0)
+	if firstSym != 0 && len(mString) > 1 && isCon(mString[1]) {
+		secondSym = mString[1]
+	}
+	lastSym := TokenId(0)
+	if isCon(mString[len(mString)-1]) {
+		lastSym = mString[len(mString)-1]
+	}
+
+	if firstSym != 0 && firstSym != stmtMath[0] && isCon(stmtMath[0]) {
+		return 0
+	}
+	if secondSym != 0 && len(stmtMath) > 1 && secondSym != stmtMath[1] && isCon(stmtMath[0]) && isCon(stmtMath[1]) {
+		return 0
+	}
+	if lastSym != 0 && lastSym != stmtMath[len(stmtMath)-1] && isCon(stmtMath[len(stmtMath)-1]) {
+		return 0
+	}
+
+	if !dummyVarFlag {
+		if len(pa.qmfMark) < nToks {
+			pa.qmfMark = make([]uint32, nToks)
+		}
+		pa.qmfGen++
+		if pa.qmfGen == 0 {
+			clear(pa.qmfMark)
+			pa.qmfGen = 1
+		}
+		gen := pa.qmfGen
+		for _, sym := range stmtMath {
+			if sym >= 0 && int(sym) < len(pa.qmfMark) {
+				pa.qmfMark[sym] = gen
+			}
+		}
+		for _, sym := range mString {
+			if sym >= 0 && int(sym) < len(pa.qmfMark) {
+				pa.qmfMark[sym] = 0
+			}
+		}
+		for _, sym := range stmtMath {
+			if isCon(sym) && pa.qmfMark[sym] == gen {
+				return 0
+			}
+		}
+	}
+	return 1
+}
+
+func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) {
+	startingPlen := 0
+	if allowGrowthFlag {
+		startingPlen = len(pa.Pip.Proof)
+	}
+	numMathToks := pa.db.NumMathTokens
+	for {
+		plen := len(pa.Pip.Proof)
+		foundFlag := false
+		for step := plen - 1; step >= 0; step-- {
+			if hasDummyVarToken(pa.Pip.Target[step], numMathToks) {
+				continue
+			}
+			if pa.CheckStmtMatch(repStatemNum, step) == 0 {
+				continue
+			}
+			var newSub ProofString
+			if pa.Pip.Proof[step] != repStatemNum || !allowGrowthFlag {
+				newSub = pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
+			}
+			if len(newSub) == 0 || slices.Contains(newSub, ProofUnknown) {
+				continue
+			}
+			sublen := pa.SubproofLen(pa.Pip.Proof, step)
+			if sublen > len(newSub) || allowGrowthFlag {
+				if pa.Pip.Proof[step] == ProofUnknown {
+					if !allowGrowthFlag {
+						pa.io.Bug(1831)
+					}
+				} else {
+					pa.DeleteSubProof(step)
+				}
+				insertStep := step - sublen + 1
+				pa.AddSubProof(newSub, insertStep)
+				pa.AssignKnownSteps(insertStep, len(newSub))
+				foundFlag = true
+				break
+			}
+		}
+		if !foundFlag {
+			break
+		}
+		if allowGrowthFlag && plen > maxGrowthFactor*startingPlen {
+			pa.io.Print("Suppressed excessive MAY_GROW growth.\n")
+			break
+		}
+	}
+}
+
+func (pa *ProofAssistant) InitStep(step int) {
+	if step < 0 || step >= len(pa.Pip.Proof) {
+		return
+	}
+	stmt := pa.Pip.Proof[step]
+	if stmt < 0 {
+		if stmt == ProofUnknown {
+			pa.Pip.Source[step] = nil
+		} else {
+			pa.io.Print("step %d stmt %d\n", step, stmt)
+			pa.io.Bug(1809)
+		}
+		return
+	}
+	if stmt < 1 || stmt > pa.db.NumStatements {
+		return
+	}
+	t := pa.db.Statements[stmt].Type
+	pa.Pip.Source[step] = slices.Clone(pa.db.MathSpan(stmt))
+	if t == StmtE || t == StmtF {
+		return
+	}
+
+	reqHyps := pa.db.ReqHypSpan(stmt)
+	numHyps := len(reqHyps)
+	reqHypPos := make([]int, numHyps)
+	pos := step - 1
+	for hyp := numHyps - 1; hyp >= 0; hyp-- {
+		if pos < 0 || pos >= len(pa.Pip.Target) {
+			break
+		}
+		reqHypPos[hyp] = pos
+		pa.Pip.Target[pos] = slices.Clone(pa.db.MathSpan(reqHyps[hyp]))
+		if hyp > 0 {
+			pos -= pa.SubproofLen(pa.Pip.Proof, pos)
+		}
+	}
+	if pa.lacksDummyVarMapping(stmt) {
+		return
+	}
+	reqVars := len(pa.db.ReqVarSpan(stmt))
+	pa.mapReqVarsToDummyVars(stmt, reqVars)
+	pa.applyDummyMap(pa.Pip.Source[step])
+	for hyp := 0; hyp < numHyps; hyp++ {
+		hPos := reqHypPos[hyp]
+		if hPos >= 0 && hPos < len(pa.Pip.Target) {
+			pa.applyDummyMap(pa.Pip.Target[hPos])
+		}
+	}
+	pa.PipDummyVars += TokenId(reqVars)
+}
+
+func (pa *ProofAssistant) AssignKnownSubProofs() {
+	plen := len(pa.Pip.Proof)
+	for pos := plen - 1; pos >= 0; pos-- {
+		subplen := pa.SubproofLen(pa.Pip.Proof, pos)
+		if !slices.Contains(pa.Pip.Proof[pos-subplen+1:pos+1], ProofUnknown) {
+			pa.AssignKnownSteps(pos-subplen+1, subplen)
+			pos = pos - subplen + 1
+		}
+	}
+}
+
+func (pa *ProofAssistant) AssignKnownSteps(startStep, sbProofLen int) {
+	if sbProofLen <= 0 || startStep < 0 || startStep+sbProofLen > len(pa.Pip.Proof) {
+		return
+	}
+	stack := make([]int, 0, sbProofLen)
+	var instance, scheme, assertion MathString
+	var stateVector UnifyState
+	sep := pa.db.NumMathTokens
+
+	assignTargets := func() {
+		for pos := startStep; pos < startStep+sbProofLen-1; pos++ {
+			pa.Pip.Target[pos] = slices.Clone(pa.Pip.Source[pos])
+		}
+	}
+
+	for pos := startStep; pos < startStep+sbProofLen; pos++ {
+		stmt := pa.Pip.Proof[pos]
+		if stmt <= 0 {
+			if stmt != ProofUnknown {
+				pa.io.Bug(1810)
+			} else {
+				pa.io.Bug(1830)
+			}
+			assignTargets()
+			return
+		}
+		t := pa.db.Statements[stmt].Type
+		if t == StmtE || t == StmtF {
+			pa.Pip.Source[pos] = slices.Clone(pa.db.MathSpan(stmt))
+			stack = append(stack, pos)
+			continue
+		}
+		reqHyps := pa.db.ReqHypSpan(stmt)
+		numHyps := len(reqHyps)
+		if len(stack) < numHyps {
+			pa.io.Bug(1850)
+			assignTargets()
+			return
+		}
+
+		instance = instance[:0]
+		instance = append(instance, sep)
+		for k := len(stack) - numHyps; k < len(stack); k++ {
+			instance = append(instance, pa.Pip.Source[stack[k]]...)
+			instance = append(instance, sep)
+		}
+
+		scheme = scheme[:0]
+		scheme = append(scheme, sep)
+		for _, h := range reqHyps {
+			scheme = append(scheme, pa.db.MathSpan(h)...)
+			scheme = append(scheme, sep)
+		}
+
+		if pa.lacksDummyVarMapping(stmt) {
+			assignTargets()
+			return
+		}
+		pa.mapReqVarsToDummyVars(stmt, len(pa.db.ReqVarSpan(stmt)))
+		pa.applyDummyMap(scheme)
+		assertion = append(assertion[:0], pa.db.MathSpan(stmt)...)
+		pa.applyDummyMap(assertion)
+
+		pa.unifier.UnifTrialCount = 0
+		if pa.unifier.UnifyH(scheme, instance, &stateVector, false) == 0 {
+			pa.io.PrintLongLine(
+				"?Error in step "+FormatInt(int64(pos+1))+
+					":  Could not simultaneously unify the hypotheses of \""+
+					pa.db.StmtMeta[stmt].LabelName+"\":\n    "+pa.db.CvtMToString(scheme)+
+					"\nwith the following statement list:\n    "+pa.db.CvtMToString(instance)+
+					"\n(The $|$ tokens are internal statement separation markers)"+
+					"\nZapping targets so we can proceed (but you should exit the "+
+					"Proof Assistant and fix this problem)\n(This may take a while; please wait...)",
+				"", " ")
+			assignTargets()
+			return
+		}
+		var newVar bool
+		pa.Pip.Source[pos], newVar = pa.unifier.MakeSubstUnif(assertion, &stateVector)
+		if newVar {
+			pa.io.Bug(1814)
+		}
+		if pa.unifier.UnifyH(scheme, instance, &stateVector, true) != 0 {
+			pa.io.Bug(1815)
+		}
+		stack = stack[:len(stack)-numHyps]
+		stack = append(stack, pos)
+	}
+	if len(stack) != 1 {
+		pa.io.Bug(1816)
+	}
+	assignTargets()
+}
+
+func (pa *ProofAssistant) InteractiveUnifyStep(step int, messageFlag byte) {
+	if step < 0 || step >= len(pa.Pip.Target) {
+		return
+	}
+	if len(pa.Pip.Target[step]) == 0 {
+		pa.io.Bug(1817)
+		return
+	}
+	var stateVector UnifyState
+	unifFlag := byte(0)
+	attempted := false
+
+	if len(pa.Pip.User[step]) > 0 {
+		if !slices.Equal(pa.Pip.Target[step], pa.Pip.User[step]) {
+			if messageFlag == 0 {
+				pa.io.Print("Step %d:\n", step+1)
+			}
+			unifFlag = pa.InteractiveUnify(pa.Pip.Target[step], pa.Pip.User[step], &stateVector)
+			attempted = true
+		} else if len(pa.Pip.Source[step]) > 0 && !slices.Equal(pa.Pip.Source[step], pa.Pip.User[step]) {
+			if messageFlag == 0 {
+				pa.io.Print("Step %d:\n", step+1)
+			}
+			unifFlag = pa.InteractiveUnify(pa.Pip.Source[step], pa.Pip.User[step], &stateVector)
+			attempted = true
+		}
+	} else if len(pa.Pip.Source[step]) > 0 && !slices.Equal(pa.Pip.Target[step], pa.Pip.Source[step]) {
+		if messageFlag == 0 {
+			pa.io.Print("Step %d:\n", step+1)
+		}
+		unifFlag = pa.InteractiveUnify(pa.Pip.Target[step], pa.Pip.Source[step], &stateVector)
+		attempted = true
+	}
+
+	if !attempted {
+		if messageFlag == 1 {
+			pa.io.Print("?Step %d is already unified.\n", step+1)
+		}
+		return
+	}
+	if unifFlag == 1 {
+		pa.ProofChangedFlag = true
+		pa.MakeSubstAll(&stateVector)
+	}
+}
+
+func (pa *ProofAssistant) InteractiveUnify(schemeA, schemeB []TokenId, state *UnifyState) byte {
+	if slices.Equal(schemeA, schemeB) {
+		pa.io.Bug(1818)
+	}
+	pa.unifier.UnifTrialCount = 1
+	unifCount := 0
+	reEntryFlag := false
+	minWeight := -1
+	maxWeight := 0
+	var weights []int
+	numMathToks := pa.db.NumMathTokens
+
+	for {
+		flag := pa.unifier.UnifyH(schemeA, schemeB, state, reEntryFlag)
+		if flag == 2 {
+			pa.io.PrintLongLine("Unify:  "+pa.db.CvtMToString(schemeA), "    ", " ")
+			pa.io.PrintLongLine(" with:  "+pa.db.CvtMToString(schemeB), "    ", " ")
+			pa.io.PrintRaw("The unification timed out.  Increase timeout (SET UNIFICATION_TIMEOUT) or\n")
+			pa.io.PrintRaw("assign some variables (LET VARIABLE) or the step (LET STEP) manually.\n")
+			return 2
+		}
+		if flag == 0 {
+			break
+		}
+		reEntryFlag = true
+
+		w := state.StackTop * 2
+		onesCount := 0
+		unkCount := 0
+		for v := 0; v <= state.StackTop; v++ {
+			ln := state.StackUnkVarLen[v]
+			w += ln
+			if ln == 1 {
+				onesCount++
+			}
+			st := state.StackUnkVarStart[v]
+			for k := 0; k < ln; k++ {
+				if state.UnifiedScheme[st+k] > numMathToks {
+					unkCount++
+				}
+			}
+		}
+		w = w - onesCount + 7*unkCount
+		if minWeight == -1 || w < minWeight {
+			minWeight = w
+		}
+		if w > maxWeight {
+			maxWeight = w
+		}
+		weights = append(weights, w)
+		unifCount++
+	}
+
+	if unifCount == 0 {
+		pa.io.PrintRaw("The unification is not possible.  The proof has an error.\n")
+		return 0
+	}
+	if unifCount > 1 {
+		pa.io.PrintLongLine("There are "+FormatInt(int64(unifCount))+
+			" possible unifications.  Please select the correct one or QUIT if "+
+			"you want to UNIFY later.", "    ", " ")
+		pa.io.PrintLongLine("Unify:  "+pa.db.CvtMToString(schemeA), "    ", " ")
+		pa.io.PrintLongLine(" with:  "+pa.db.CvtMToString(schemeB), "    ", " ")
+	}
+
+	unifTrials := 0
+	for trialWeight := minWeight; trialWeight <= maxWeight; trialWeight++ {
+		if !slices.Contains(weights, trialWeight) {
+			continue
+		}
+		pa.unifier.UnifTrialCount = 1
+		reEntryFlag = false
+		for unifNum := 1; unifNum <= unifCount; unifNum++ {
+			if pa.unifier.UnifyH(schemeA, schemeB, state, reEntryFlag) != 1 {
+				pa.io.Bug(1819)
+			}
+			reEntryFlag = true
+			if weights[unifNum-1] != trialWeight {
+				continue
+			}
+			if unifCount == 1 {
+				pa.io.PrintRaw("Step was successfully unified.\n")
+				return 1
+			}
+			unifTrials++
+			pa.io.Print("Unification #%d of %d (weight = %d):\n", unifTrials, unifCount, trialWeight)
+			for v := 0; v <= state.StackTop; v++ {
+				st := state.StackUnkVarStart[v]
+				ln := state.StackUnkVarLen[v]
+				vName := pa.db.MathTokens[state.StackUnkVar[v]].TokenName
+				pa.io.PrintLongLine("  Replace \""+vName+"\" with \""+
+					pa.db.CvtMToString(state.UnifiedScheme[st:st+ln])+"\"", "    ", " ")
+			}
+			for {
+				ans := pa.io.CmdInput1("  Accept (A), reject (R), or quit (Q) <A>? ")
+				if ans == "" {
+					return 1
+				}
+				if len(ans) == 1 {
+					if ans[0] == 'R' || ans[0] == 'r' {
+						break
+					}
+					if ans[0] == 'Q' || ans[0] == 'q' {
+						return 3
+					}
+					if ans[0] == 'A' || ans[0] == 'a' {
+						return 1
+					}
+				}
+			}
+		}
+	}
+	if unifTrials != unifCount {
+		pa.io.Bug(1829)
+	}
+	return 3
+}
+
+func (pa *ProofAssistant) AutoUnify(congrats bool) {
+	plen := len(pa.Pip.Proof)
+	var stateVector UnifyState
+	somethingChanged := true
+	somethingNotUnified := false
+
+	for somethingChanged {
+		somethingChanged = false
+		for step := 0; step < plen; step++ {
+			for pass := 0; pass < 3; pass++ {
+				var schemeA, schemeB []TokenId
+				switch pass {
+				case 0:
+					schemeA = pa.Pip.Target[step]
+					if len(schemeA) == 0 {
+						pa.io.PrintRaw("?Bad unification selected:  A proof step should never be completely empty\n")
+					}
+					schemeB = pa.Pip.User[step]
+				case 1:
+					schemeA = pa.Pip.Source[step]
+					schemeB = pa.Pip.User[step]
+				case 2:
+					schemeA = pa.Pip.Target[step]
+					schemeB = pa.Pip.Source[step]
+				}
+				if len(schemeA) == 0 || len(schemeB) == 0 || slices.Equal(schemeA, schemeB) {
+					continue
+				}
+				pa.unifier.UnifTrialCount = 1
+				unifFlag := pa.unifier.UniqueUnif(schemeA, schemeB, &stateVector)
+				if unifFlag != 1 {
+					somethingNotUnified = true
+				}
+				if unifFlag == 2 {
+					pa.io.Print("A unification timeout occurred at step %d.\n", step+1)
+				}
+				if unifFlag == 0 {
+					pa.io.Print("Step %d cannot be unified.  THERE IS AN ERROR IN THE PROOF.\n", step+1)
+					continue
+				}
+				if unifFlag == 1 {
+					pa.MakeSubstAll(&stateVector)
+					somethingChanged = true
+					pa.ProofChangedFlag = true
+				}
+			}
+		}
+	}
+
+	if congrats && !somethingNotUnified && !slices.Contains(pa.Pip.Proof, ProofUnknown) {
+		pa.io.PrintRaw("CONGRATULATIONS!  The proof is complete.  Use SAVE NEW_PROOF to save it.\n")
+		pa.io.PrintRaw("Note:  The Proof Assistant does not detect $d violations.  After saving\n")
+		pa.io.PrintRaw("the proof, you should verify it with VERIFY PROOF.\n")
+	}
+}
+
+func (pa *ProofAssistant) MakeSubstAll(state *UnifyState) {
+	for step := range pa.Pip.Proof {
+		pa.Pip.Target[step], _ = pa.unifier.MakeSubstUnif(pa.Pip.Target[step], state)
+		if len(pa.Pip.Source[step]) > 0 {
+			pa.Pip.Source[step], _ = pa.unifier.MakeSubstUnif(pa.Pip.Source[step], state)
+		}
+		if len(pa.Pip.User[step]) > 0 {
+			pa.Pip.User[step], _ = pa.unifier.MakeSubstUnif(pa.Pip.User[step], state)
+		}
+	}
+}
+
+func (pa *ProofAssistant) ReplaceDummyVar(dummyVar TokenId, mString []TokenId) {
+	numSubs := 0
+	numSteps := 0
+	targetTok := dummyVar + pa.db.DummyVarBase
+	for step := range pa.Pip.Proof {
+		var s1, s2, s3 int
+		var c1, c2, c3 bool
+		pa.Pip.Target[step], s1, c1 = replaceAllToken(pa.Pip.Target[step], targetTok, mString)
+		pa.Pip.Source[step], s2, c2 = replaceAllToken(pa.Pip.Source[step], targetTok, mString)
+		pa.Pip.User[step], s3, c3 = replaceAllToken(pa.Pip.User[step], targetTok, mString)
+		numSubs += s1 + s2 + s3
+		if c1 || c2 || c3 {
+			numSteps++
+		}
+	}
+	if numSubs > 0 {
+		pa.ProofChangedFlag = true
+		pa.io.Print("%d substitutions were made in %d steps.\n", numSubs, numSteps)
+	} else {
+		pa.io.Print("?The dummy variable $%d is nowhere in the proof.\n", dummyVar)
+	}
+}
+
+func (pa *ProofAssistant) SubproofLen(proof []StmtId, endStep int) int {
+	if len(proof) == 0 || endStep < 0 || endStep >= len(proof) {
+		pa.io.Bug(1821)
+		return 0
+	}
+	lvl := 1
+	p := endStep + 1
+	for lvl > 0 {
+		p--
+		lvl--
+		if p < 0 {
+			pa.io.Bug(1821)
+			return endStep + 1
+		}
+		stmt := proof[p]
+		if stmt < 0 || stmt < 1 || stmt > pa.db.NumStatements {
+			continue
+		}
+		t := pa.db.Statements[stmt].Type
+		if t == StmtE || t == StmtF {
+			continue
+		}
+		lvl += len(pa.db.ReqHypSpan(stmt))
+	}
+	return endStep - p + 1
+}
+
+func (pa *ProofAssistant) CheckDummyVarIsolation(testStep int) byte {
+	if testStep < 0 || testStep >= len(pa.Pip.Proof) {
+		return 0
+	}
+	numMathToks := pa.db.NumMathTokens
+	var dummyList []TokenId
+	for _, tok := range pa.Pip.Target[testStep] {
+		if tok > numMathToks && !slices.Contains(dummyList, tok) {
+			dummyList = append(dummyList, tok)
+		}
+	}
+	if len(dummyList) == 0 {
+		return 0
+	}
+	if testStep == len(pa.Pip.Proof)-1 {
+		return 1
+	}
+	parentStep := pa.GetParentStep(testStep)
+	if parentStep < 0 || parentStep >= len(pa.Pip.Proof) {
+		return 1
+	}
+	for _, tok := range pa.Pip.Target[parentStep] {
+		if tok > numMathToks && slices.Contains(dummyList, tok) {
+			return 2
+		}
+	}
+	parentStmt := pa.Pip.Proof[parentStep]
+	if parentStmt < 0 {
+		pa.io.Bug(1845)
+		return 1
+	}
+	pType := pa.db.Statements[parentStmt].Type
+	if pType != StmtA && pType != StmtP {
+		pa.io.Bug(1846)
+		return 1
+	}
+	parentHyps := pa.db.ReqHypSpan(parentStmt)
+	sawTestStep := false
+	prfStep := parentStep - 1
+	for hyp := len(parentHyps) - 1; hyp >= 0; hyp-- {
+		if hyp < len(parentHyps)-1 {
+			prfStep -= pa.SubproofLen(pa.Pip.Proof, prfStep)
+		}
+		if prfStep == testStep {
+			sawTestStep = true
+			continue
+		}
+		hypType := pa.db.Statements[parentHyps[hyp]].Type
+		if hypType == StmtE {
+			for _, tok := range pa.Pip.Target[prfStep] {
+				if tok > numMathToks && slices.Contains(dummyList, tok) {
+					return 2
+				}
+			}
+		} else if hypType != StmtF {
+			pa.io.Bug(1848)
+		}
+	}
+	if !sawTestStep {
+		pa.io.Bug(1847)
+	}
+	return 1
+}
+
+func (pa *ProofAssistant) GetParentStep(startStep int) int {
+	proofLen := len(pa.Pip.Proof)
+	if startStep < 0 || startStep >= proofLen {
+		return startStep
+	}
+	stackPtr := 0
+	for prfStep := startStep + 1; prfStep < proofLen; prfStep++ {
+		stmt := pa.Pip.Proof[prfStep]
+		if stmt < 0 {
+			if stmt != ProofUnknown {
+				pa.io.Bug(1842)
+			}
+			stackPtr++
+		} else if stmt >= 1 && stmt <= pa.db.NumStatements {
+			t := pa.db.Statements[stmt].Type
+			if t == StmtE || t == StmtF {
+				stackPtr++
+			} else {
+				if t != StmtA && t != StmtP {
+					pa.io.Bug(1843)
+				}
+				stackPtr = stackPtr - len(pa.db.ReqHypSpan(stmt)) + 1
+				if stackPtr <= 0 {
+					return prfStep
+				}
+			}
+		} else {
+			pa.io.Bug(1843)
+			stackPtr++
+		}
+	}
+	if startStep != proofLen-1 {
+		pa.io.Bug(1844)
+	}
+	return startStep
+}
+
+func (pa *ProofAssistant) InitProofStruct(proof []StmtId, proveStmt StmtId) {
+	tmpProof := UnsquishProof(pa.db, proof, pa.io)
+	if len(pa.Pip.Proof) > 0 {
+		pa.io.Bug(1876)
+	}
+	pa.Pip.Proof = tmpProof
+	plen := len(pa.Pip.Proof)
+	pa.Pip.Target = make([]MathString, plen)
+	pa.Pip.Source = make([]MathString, plen)
+	pa.Pip.User = make([]MathString, plen)
+	if plen > 0 && proveStmt >= 1 && proveStmt <= pa.db.NumStatements {
+		pa.Pip.Target[plen-1] = slices.Clone(pa.db.MathSpan(proveStmt))
+		pa.PipDummyVars = 0
+		pa.AssignKnownSubProofs()
+		for step := 0; step < plen; step++ {
+			if len(pa.Pip.Source[step]) == 0 {
+				pa.InitStep(step)
+			}
+		}
+		pa.AutoUnify(false)
+	}
+}
+
+func (pa *ProofAssistant) ProcessUndoStack(action UndoAction, info string, newStackSize int) int {
+	stackEnd := len(pa.UndoStack) - 1
+	if pa.UndoPos < -1 || pa.UndoPos > stackEnd || pa.UndoPos > pa.MaxUndoStackSize ||
+		stackEnd < -1 || stackEnd > pa.MaxUndoStackSize {
+		pa.io.Bug(1858)
+	}
+	switch action {
+	case UndoGetSize, UndoGetStatus:
+	case UndoInit:
+		pa.UndoStack = nil
+		pa.UndoPos = -1
+		pa.undoOverflowed = false
+		pa.undoAborted = false
+	case UndoNewSize:
+		if pa.UndoPos > 0 {
+			pa.io.PrintRaw("The previous UNDOs are no longer available.\n")
+			pa.undoAborted = true
+		}
+		if pa.undoOverflowed {
+			pa.undoAborted = true
+		}
+		pa.UndoStack = nil
+		pa.UndoPos = -1
+		pa.undoOverflowed = false
+		if newStackSize < 0 {
+			pa.io.Bug(1867)
+			newStackSize = 0
+		}
+		pa.MaxUndoStackSize = newStackSize
+	case UndoPush:
+		if len(pa.Pip.Proof) == 0 {
+			pa.io.Bug(1854)
+			break
+		}
+		if pa.UndoPos < stackEnd {
+			pa.UndoStack = pa.UndoStack[:pa.UndoPos+1]
+		}
+		if pa.UndoPos == pa.MaxUndoStackSize {
+			pa.undoOverflowed = true
+			if len(pa.UndoStack) > 0 {
+				pa.UndoStack = pa.UndoStack[1:]
+				pa.UndoPos--
+			}
+		}
+		pa.UndoPos++
+		pa.UndoStack = append(pa.UndoStack, UndoEntry{
+			Pip:          pa.Pip.Clone(),
+			Info:         info,
+			PipDummyVars: pa.PipDummyVars,
+		})
+	case UndoDo:
+		if pa.UndoPos < 0 {
+			pa.io.Bug(1864)
+			break
+		}
+		if pa.UndoPos == 0 {
+			if !pa.undoOverflowed {
+				pa.io.PrintRaw("There is nothing to undo.\n")
+			} else {
+				pa.io.PrintLongLine("Exceeded maximum of "+FormatInt(int64(pa.MaxUndoStackSize))+
+					" UNDOs.  To increase the number, see HELP SET UNDO.", "", " ")
+			}
+			break
+		}
+		pa.io.PrintLongLine("Undid:  "+pa.UndoStack[pa.UndoPos].Info, "", " ")
+		pa.UndoPos--
+		pa.Pip = pa.UndoStack[pa.UndoPos].Pip.Clone()
+		pa.PipDummyVars = pa.UndoStack[pa.UndoPos].PipDummyVars
+	case UndoRedo:
+		if pa.UndoPos >= stackEnd {
+			pa.io.PrintRaw("There is nothing more to redo.\n")
+			break
+		}
+		pa.UndoPos++
+		pa.Pip = pa.UndoStack[pa.UndoPos].Pip.Clone()
+		pa.PipDummyVars = pa.UndoStack[pa.UndoPos].PipDummyVars
+		pa.io.PrintLongLine("Redid:  "+pa.UndoStack[pa.UndoPos].Info, "", " ")
+	default:
+		pa.io.Bug(1865)
+	}
+
+	newEnd := len(pa.UndoStack) - 1
+	if pa.UndoPos < -1 || pa.UndoPos > newEnd || pa.UndoPos > pa.MaxUndoStackSize ||
+		newEnd < -1 || newEnd > pa.MaxUndoStackSize {
+		pa.io.Bug(1866)
+	}
+	if action == UndoGetStatus {
+		if pa.undoOverflowed || pa.undoAborted || pa.UndoPos != 0 {
+			return 1
+		}
+		return 0
+	}
+	return pa.MaxUndoStackSize
+}

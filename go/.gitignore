@@ -1,0 +1,7 @@
+metamath-go
+*.test
+*.out
+*.prof
+!Makefile
+!cmd/metamath/
+!cmd/metamath/**
