@@ -1,0 +1,7 @@
+# Generated benchmark artifacts and cached synthetic databases
+results/
+.cache/
+*.json
+*.csv
+__pycache__/
+*.pyc
