@@ -79,6 +79,10 @@ class TexHtmlRenderer {
   bool printTexComment(std::string_view commentPtr, bool htmlCenterFlag,
                        long actionBits, bool fileCheck);
 
+  // Thread-safe zero-alloc fast validation for verifyMarkup (errorsOnly, !fileCheck, HTML mode).
+  // Returns true only when guaranteed warning-free; returns false to replay via printTexComment.
+  bool fastCheckTexComment(std::string_view commentPtr) const;
+
   // Render a long math expression / proof step to texFilePtr.
   void printTexLongMath(std::span<const TokenId> mathString,
                         std::string_view startPrefix,
@@ -208,6 +212,11 @@ class TexHtmlRenderer {
     if (!htmlFlag) return texDefs_;
     return altHtmlFlag ? altHtmlDefs_ : htmlDefs_;
   }
+  const std::vector<std::string_view>& activeDefsByTok() const noexcept {
+    if (!htmlFlag) return texDefsByTok_;
+    return altHtmlFlag ? altHtmlDefsByTok_ : htmlDefsByTok_;
+  }
+  std::string_view tokenIdToTexView(TokenId tokId, StmtId statemNum, std::string& fallback);
 
   Database& db_;
   Parser& parser_;
@@ -219,6 +228,9 @@ class TexHtmlRenderer {
   FlatHashMap<std::string, std::string> texDefs_;
   FlatHashMap<std::string, std::string> htmlDefs_;
   FlatHashMap<std::string, std::string> altHtmlDefs_;
+  std::vector<std::string_view> texDefsByTok_;
+  std::vector<std::string_view> htmlDefsByTok_;
+  std::vector<std::string_view> altHtmlDefsByTok_;
 };
 
 }  // namespace mm

@@ -671,6 +671,9 @@ class Session {
       tex_.showStatement = cli_.showStatement;
       return static_cast<char>(tex_.printTexComment(cmt, center, bits, fc) ? 1 : 0);
     };
+    h.fastCheckTexComment = [this](std::string_view cmt) {
+      return tex_.fastCheckTexComment(cmt);
+    };
     h.printTexLongMath = [this](std::span<const TokenId> math, std::string_view sp,
                                 std::string_view cp, StmtId hyp, long ind) {
       tex_.showStatement = cli_.showStatement;
@@ -969,12 +972,27 @@ class Session {
                         cli_.switchPos("BRIEF_ALT_HTML") != 0);
 
     bool foundAny = false;
+    const bool exactSingle =
+        !briefHtml && cli_.fullArg[2].find_first_of("*?,") == std::string::npos;
     StmtId startS = (startsWith(cli_.fullArg[2], "*") || briefHtml) ? -2 : 1;
-    for (StmtId s = startS; s <= db_.numStatements; ++s) {
+    StmtId endS = db_.numStatements;
+    if (exactSingle) {
+      const StmtId hit = db_.lookupLabel(cli_.fullArg[2]);
+      if (hit < 1) {
+        startS = 1;
+        endS = 0;
+      } else {
+        startS = hit;
+        endS = hit;
+      }
+    }
+    for (StmtId s = startS; s <= endS; ++s) {
       if (s > 0 && briefHtml) break;
       if (s > 0) {
-        const std::string& lbl = stmtLabel(s);
-        if (lbl.empty() || !db_.matchesLabelList(lbl, cli_.fullArg[2])) continue;
+        if (!exactSingle) {
+          const std::string& lbl = stmtLabel(s);
+          if (lbl.empty() || !db_.matchesLabelList(lbl, cli_.fullArg[2])) continue;
+        }
         const char t = db_.statements[static_cast<std::size_t>(s)].type;
         if (t != kStmtA && t != kStmtP) continue;
       }

@@ -85,6 +85,15 @@ var bibKeywords = [43]string{
 	"STATEMENT", "SUBSECTION", "TABLE",
 }
 
+var bibKeywordBuckets [256][]string
+
+func init() {
+	for _, kw := range bibKeywords {
+		c := kw[0]
+		bibKeywordBuckets[c] = append(bibKeywordBuckets[c], kw)
+	}
+}
+
 // Precomputed RGB reference table matching PARTITIONS=28 in src/mmwtex.c.
 const spectrumPartitions = 28
 
@@ -306,6 +315,10 @@ type TexHtmlRenderer struct {
 	texDefs     map[string]string
 	htmlDefs    map[string]string
 	altHtmlDefs map[string]string
+
+	texDefsByTok     []string
+	htmlDefsByTok    []string
+	altHtmlDefsByTok []string
 }
 
 // NewTexHtmlRenderer creates a new TexHtmlRenderer bound to db, parser, and ioCtx.
@@ -392,6 +405,9 @@ func (r *TexHtmlRenderer) EraseTexDefs() {
 	clear(r.texDefs)
 	clear(r.htmlDefs)
 	clear(r.altHtmlDefs)
+	r.texDefsByTok = nil
+	r.htmlDefsByTok = nil
+	r.altHtmlDefsByTok = nil
 
 	r.HtmlTitle = ""
 	r.HtmlTitleAbbr = ""
@@ -781,14 +797,9 @@ func (r *TexHtmlRenderer) ReadTexDefs(errorsOnly, gifCheck bool) int {
 
 	// Look up extended database start label.
 	if r.ExtHtmlLabel != "" {
-		found := totalStmts + 1
-		for i := StmtId(1); i <= totalStmts; i++ {
-			if r.db.StmtMeta[i].LabelName == r.ExtHtmlLabel {
-				found = i
-				break
-			}
-		}
-		if found > totalStmts {
+		found := r.db.LookupAnyLabel(r.ExtHtmlLabel)
+		if found < 1 {
+			found = totalStmts + 1
 			r.io.PrintLongLine(
 				"?Warning: There is no statement with label \""+r.ExtHtmlLabel+
 					"\" (specified by exthtmllabel in the database source $t comment).  "+
@@ -855,6 +866,24 @@ func (r *TexHtmlRenderer) ReadTexDefs(errorsOnly, gifCheck bool) int {
 		r.ExtHtmlTitleAbbr = extractUpperAbbr(r.ExtHtmlTitle) + " Home"
 	}
 
+	// Build O(1) TokenId -> definition slice for the active $t map.
+	buildByTok := func(defs map[string]string) []string {
+		out := make([]string, r.db.NumMathTokens)
+		for tid := TokenId(0); tid < r.db.NumMathTokens; tid++ {
+			if v, ok := defs[r.db.MathTokens[tid].TokenName]; ok {
+				out[tid] = v
+			}
+		}
+		return out
+	}
+	if !r.HtmlFlag {
+		r.texDefsByTok = buildByTok(r.texDefs)
+	} else if r.AltHtmlFlag {
+		r.altHtmlDefsByTok = buildByTok(r.altHtmlDefs)
+	} else {
+		r.htmlDefsByTok = buildByTok(r.htmlDefs)
+	}
+
 	r.TexDefsRead = true
 	if warningFound {
 		return 1
@@ -864,6 +893,9 @@ func (r *TexHtmlRenderer) ReadTexDefs(errorsOnly, gifCheck bool) int {
 
 // AsciiToTt converts ASCII to \tt LaTeX or HTML-escaped text (caller wraps in {\tt } for TeX).
 func (r *TexHtmlRenderer) AsciiToTt(s string) string {
+	if r.HtmlFlag && strings.IndexAny(s, "<>\"") < 0 {
+		return s
+	}
 	var out strings.Builder
 	out.Grow(len(s) + len(s)/4)
 	if !r.HtmlFlag {
@@ -913,6 +945,23 @@ func (r *TexHtmlRenderer) AsciiToTt(s string) string {
 		}
 	}
 	return out.String()
+}
+
+func (r *TexHtmlRenderer) tokenIdToTex(tokId TokenId, statemNum StmtId) string {
+	var byTok []string
+	if !r.HtmlFlag {
+		byTok = r.texDefsByTok
+	} else if r.AltHtmlFlag {
+		byTok = r.altHtmlDefsByTok
+	} else {
+		byTok = r.htmlDefsByTok
+	}
+	if tokId >= 0 && int(tokId) < len(byTok) {
+		if v := byTok[tokId]; v != "" {
+			return v
+		}
+	}
+	return r.TokenToTex(r.db.MathTokens[tokId].TokenName, statemNum)
 }
 
 // TokenToTex converts a single math symbol token to its LaTeX/HTML/ALT_HTML equivalent.
@@ -1361,6 +1410,107 @@ func (r *TexHtmlRenderer) PrintTexHeader(texHeaderFlag bool) {
 
 // PrintTexComment renders an embedded comment to TexFile/TexWriter (or validates only if HtmlErrorsOnly).
 // Returns true if any error or warning was reported.
+// FastCheckTexComment is a thread-safe zero-alloc validator for VerifyMarkup (errorsOnly, !fileCheck, HTML mode).
+// Returns true only when guaranteed warning-free; returns false to replay via PrintTexComment.
+func (r *TexHtmlRenderer) FastCheckTexComment(cmt string) bool {
+	if !r.TexDefsRead || !r.HtmlFlag {
+		return false
+	}
+	if strings.IndexByte(cmt, '<') >= 0 ||
+		strings.Contains(cmt, "$)") ||
+		strings.IndexByte(cmt, texDollarSubst) >= 0 {
+		return false
+	}
+	defs := r.activeDefs()
+	n := len(cmt)
+	inMath := false
+	i := 0
+	for i < n {
+		c := cmt[i]
+		if inMath {
+			if c == '`' {
+				if i+1 < n && cmt[i+1] == '`' {
+					return false
+				}
+				inMath = false
+				i++
+				continue
+			}
+			for i < n && isAsciiSpace(cmt[i]) {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if cmt[i] == '`' {
+				continue
+			}
+			tokStart := i
+			for i < n && !isAsciiSpace(cmt[i]) && cmt[i] != '`' {
+				i++
+			}
+			if _, ok := defs[cmt[tokStart:i]]; !ok {
+				return false
+			}
+			continue
+		}
+		if c == '`' {
+			if i+1 < n && cmt[i+1] == '`' {
+				i += 2
+				continue
+			}
+			inMath = true
+			i++
+			continue
+		}
+		if c == '[' {
+			if i+1 < n && cmt[i+1] == '[' {
+				i += 2
+				continue
+			}
+			if closeRel := strings.IndexByte(cmt[i+1:], ']'); closeRel >= 0 {
+				inside := cmt[i : i+1+closeRel+1]
+				if strings.IndexAny(inside, " \n\r\t\f") < 0 {
+					i = i + 1 + closeRel + 1
+					continue
+				}
+			}
+			i++
+			continue
+		}
+		if c == '~' {
+			if i+1 < n && cmt[i+1] == '~' {
+				i += 2
+				continue
+			}
+			i++
+			for i < n && isAsciiSpace(cmt[i]) {
+				i++
+			}
+			lStart := i
+			for i < n && !isAsciiSpace(cmt[i]) {
+				if cmt[i] == '~' || cmt[i] == '`' {
+					return false
+				}
+				i++
+			}
+			lbl := cmt[lStart:i]
+			if lbl == "" || strings.IndexAny(lbl, "<>\"_&[") >= 0 {
+				return false
+			}
+			if strings.HasPrefix(lbl, "http://") || strings.HasPrefix(lbl, "https://") || strings.HasPrefix(lbl, "mm") {
+				continue
+			}
+			if r.db.LookupLabel(lbl) < 0 {
+				return false
+			}
+			continue
+		}
+		i++
+	}
+	return !inMath
+}
+
 func (r *TexHtmlRenderer) PrintTexComment(commentPtr string, htmlCenterFlag bool, actionBits int, fileCheck bool) bool {
 	errorsOnly := (actionBits & HtmlErrorsOnly) != 0
 	processSymbols := (actionBits & HtmlProcessSymbols) != 0
@@ -2039,7 +2189,9 @@ func (r *TexHtmlRenderer) PrintTexComment(commentPtr string, htmlCenterFlag bool
 
 			switch mode {
 			case 'n':
-				outputBuf.WriteString(content)
+				if !errorsOnly {
+					outputBuf.WriteString(content)
+				}
 			case 'l':
 				if !processLabels {
 					r.io.Bug(2345)
@@ -2060,21 +2212,23 @@ func (r *TexHtmlRenderer) PrintTexComment(commentPtr string, htmlCenterFlag bool
 				if strings.HasPrefix(tmpStr, "http://") ||
 					strings.HasPrefix(tmpStr, "https://") ||
 					strings.HasPrefix(tmpStr, "mm") {
-					if r.HtmlFlag {
-						outputBuf.WriteString("<A HREF=\"")
-						outputBuf.WriteString(tmpStr)
-						outputBuf.WriteString("\">")
-						outputBuf.WriteString(tmpStr)
-						outputBuf.WriteString("</A>")
-						outputBuf.WriteString(lastLabelPink)
-					} else {
-						if tildeEsc := strings.Index(tmpStr, "\\char`\\~"); tildeEsc >= 0 {
-							tmpStr = tmpStr[:tildeEsc] + tmpStr[tildeEsc+7:] // keep trailing '~'
+					if !errorsOnly {
+						if r.HtmlFlag {
+							outputBuf.WriteString("<A HREF=\"")
+							outputBuf.WriteString(tmpStr)
+							outputBuf.WriteString("\">")
+							outputBuf.WriteString(tmpStr)
+							outputBuf.WriteString("</A>")
+							outputBuf.WriteString(lastLabelPink)
+						} else {
+							if tildeEsc := strings.Index(tmpStr, "\\char`\\~"); tildeEsc >= 0 {
+								tmpStr = tmpStr[:tildeEsc] + tmpStr[tildeEsc+7:] // keep trailing '~'
+							}
+							outputBuf.WriteString("\\url{")
+							outputBuf.WriteString(tmpStr)
+							outputBuf.WriteByte('}')
+							outputBuf.WriteString(lastLabelPink)
 						}
-						outputBuf.WriteString("\\url{")
-						outputBuf.WriteString(tmpStr)
-						outputBuf.WriteByte('}')
-						outputBuf.WriteString(lastLabelPink)
 					}
 				} else {
 					lblStmt := r.db.LookupLabel(tmpStr)
@@ -2088,27 +2242,29 @@ func (r *TexHtmlRenderer) PrintTexComment(commentPtr string, htmlCenterFlag bool
 						r.io.OutputToString = true
 						returnVal = true
 					}
-					if !r.HtmlFlag {
-						outputBuf.WriteString("{\\tt ")
-						outputBuf.WriteString(tmpStr)
-						outputBuf.WriteByte('}')
-					} else {
-						lastLabelPink = ""
-						if addColoredLabelNumber {
-							lastLabelPink = r.PinkHTML(lblStmt)
-						}
-						if lblStmt < 0 {
-							outputBuf.WriteString("<FONT COLOR=blue >")
+					if !errorsOnly {
+						if !r.HtmlFlag {
+							outputBuf.WriteString("{\\tt ")
 							outputBuf.WriteString(tmpStr)
-							outputBuf.WriteString("</FONT>")
-							outputBuf.WriteString(lastLabelPink)
+							outputBuf.WriteByte('}')
 						} else {
-							outputBuf.WriteString("<A HREF=\"")
-							outputBuf.WriteString(tmpStr)
-							outputBuf.WriteString(".html\">")
-							outputBuf.WriteString(tmpStr)
-							outputBuf.WriteString("</A>")
-							outputBuf.WriteString(lastLabelPink)
+							lastLabelPink = ""
+							if addColoredLabelNumber {
+								lastLabelPink = r.PinkHTML(lblStmt)
+							}
+							if lblStmt < 0 {
+								outputBuf.WriteString("<FONT COLOR=blue >")
+								outputBuf.WriteString(tmpStr)
+								outputBuf.WriteString("</FONT>")
+								outputBuf.WriteString(lastLabelPink)
+							} else {
+								outputBuf.WriteString("<A HREF=\"")
+								outputBuf.WriteString(tmpStr)
+								outputBuf.WriteString(".html\">")
+								outputBuf.WriteString(tmpStr)
+								outputBuf.WriteString("</A>")
+								outputBuf.WriteString(lastLabelPink)
+							}
 						}
 					}
 				}
@@ -2117,82 +2273,86 @@ func (r *TexHtmlRenderer) PrintTexComment(commentPtr string, htmlCenterFlag bool
 					r.io.Bug(2346)
 				}
 				texMath := r.AsciiMathToTex(content, r.ShowStatement)
-				if !r.HtmlFlag {
-					outputBuf.WriteByte('$')
-					outputBuf.WriteString(Edit(texMath, EditDiscardTrailingBlanks))
-					outputBuf.WriteByte('$')
-				} else {
-					texMath = Edit(texMath, EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
-					if r.AltHtmlFlag {
-						outputBuf.WriteString("<SPAN ")
-						outputBuf.WriteString(r.HtmlFont)
-						outputBuf.WriteByte('>')
-						outputBuf.WriteString(texMath)
-						outputBuf.WriteString("</SPAN>")
+				if !errorsOnly {
+					if !r.HtmlFlag {
+						outputBuf.WriteByte('$')
+						outputBuf.WriteString(Edit(texMath, EditDiscardTrailingBlanks))
+						outputBuf.WriteByte('$')
 					} else {
-						outputBuf.WriteString(texMath)
+						texMath = Edit(texMath, EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
+						if r.AltHtmlFlag {
+							outputBuf.WriteString("<SPAN ")
+							outputBuf.WriteString(r.HtmlFont)
+							outputBuf.WriteByte('>')
+							outputBuf.WriteString(texMath)
+							outputBuf.WriteString("</SPAN>")
+						} else {
+							outputBuf.WriteString(texMath)
+						}
 					}
 				}
 			}
 		}
 
-		outputLine := Edit(outputBuf.String(), EditDiscardTrailingBlanks)
-
-		if r.HtmlFlag {
-			if outputLine == "" && !preformattedMode && convertToHtml {
-				outputLine = "<P STYLE=\"margin-bottom:0em\">"
-			}
-			if convertToHtml {
-				var found bool
-				outputLine, found = replaceFirstFrom(outputLine, 0, "<HTML>", "")
-				if found {
-					preformattedMode = true
-				}
-				outputLine, found = replaceFirstFrom(outputLine, 0, "</HTML>", "")
-				if found {
-					preformattedMode = false
-				}
-			}
-		} else {
-			outputLine = strings.ReplaceAll(outputLine, "<PRE>", "\\begin{verbatim} ")
-			outputLine = strings.ReplaceAll(outputLine, "</PRE>", "\\end{verbatim} ")
-			outputLine = strings.ReplaceAll(outputLine, "<HTML>", "")
-			outputLine = strings.ReplaceAll(outputLine, "</HTML>", "")
-		}
-
-		saveScreenWidth := r.io.ScreenWidth
-		if preformattedMode {
-			r.io.ScreenWidth = 50000
-		}
 		if !errorsOnly {
+			outputLine := Edit(outputBuf.String(), EditDiscardTrailingBlanks)
+
+			if r.HtmlFlag {
+				if outputLine == "" && !preformattedMode && convertToHtml {
+					outputLine = "<P STYLE=\"margin-bottom:0em\">"
+				}
+				if convertToHtml {
+					var found bool
+					outputLine, found = replaceFirstFrom(outputLine, 0, "<HTML>", "")
+					if found {
+						preformattedMode = true
+					}
+					outputLine, found = replaceFirstFrom(outputLine, 0, "</HTML>", "")
+					if found {
+						preformattedMode = false
+					}
+				}
+			} else {
+				outputLine = strings.ReplaceAll(outputLine, "<PRE>", "\\begin{verbatim} ")
+				outputLine = strings.ReplaceAll(outputLine, "</PRE>", "\\end{verbatim} ")
+				outputLine = strings.ReplaceAll(outputLine, "<HTML>", "")
+				outputLine = strings.ReplaceAll(outputLine, "</HTML>", "")
+			}
+
+			saveScreenWidth := r.io.ScreenWidth
+			if preformattedMode {
+				r.io.ScreenWidth = 50000
+			}
 			brk := "\\"
 			if r.HtmlFlag {
 				brk = "\""
 			}
 			r.io.PrintLongLine(outputLine, "", brk)
+			r.io.ScreenWidth = saveScreenWidth
 		}
-		r.io.ScreenWidth = saveScreenWidth
 
 		if lastLineFlag {
 			break
 		}
 	}
 
-	if r.HtmlFlag {
-		if convertToHtml {
-			r.io.PrintRaw("\n")
-		} else if r.io.PrintString.Len() > 0 {
-			s := r.io.PrintString.String()
-			n := len(s)
-			if s[n-1] != '\n' {
+	if !errorsOnly {
+		if r.HtmlFlag {
+			if convertToHtml {
 				r.io.PrintRaw("\n")
-			} else if n > 1 && s[n-2] == '\n' {
-				r.io.PrintString.Reset()
-				r.io.PrintString.WriteString(s[:n-1])
+			} else if r.io.PrintString.Len() > 0 {
+				s := r.io.PrintString.String()
+				n := len(s)
+				if s[n-1] != '\n' {
+					r.io.PrintRaw("\n")
+				} else if n > 1 && s[n-2] == '\n' {
+					r.io.PrintString.Reset()
+					r.io.PrintString.WriteString(s[:n-1])
+				}
 			}
+		} else if r.OldTexFlag {
+			r.io.PrintRaw("\n")
 		}
-	} else if r.OldTexFlag {
-		r.io.PrintRaw("\n")
 	}
 
 	r.io.OutputToString = false
@@ -3035,6 +3195,10 @@ func (r *TexHtmlRenderer) GetSectionHeadings(stmt StmtId, fineResolution, fullCo
 		labelArea = endSec.View(r.db.SourceBuf)
 	}
 
+	if !strings.Contains(labelArea, "$(") {
+		r.io.OutputToString = saveOutputToString
+		return "", "", "", "", "", "", "", "", false
+	}
 	scanPos := 0
 
 	extractLevel := func(decor string) (outTitle, outComment string) {
@@ -3163,11 +3327,13 @@ func (r *TexHtmlRenderer) SpectrumToRGB(color, maxColor int) string {
 		r.io.Bug(2323)
 	}
 
-	hex := fmt.Sprintf("%02X%02X%02X", red, green, blue)
-	if len(hex) != 6 {
-		r.io.Bug(2324)
+	const hexDigits = "0123456789ABCDEF"
+	buf := [6]byte{
+		hexDigits[(red>>4)&0xF], hexDigits[red&0xF],
+		hexDigits[(green>>4)&0xF], hexDigits[green&0xF],
+		hexDigits[(blue>>4)&0xF], hexDigits[blue&0xF],
 	}
-	return hex
+	return string(buf[:])
 }
 
 // GetTexLongMath returns the TeX, GIF HTML, or Unicode HTML string for a math token span.
@@ -3185,7 +3351,7 @@ func (r *TexHtmlRenderer) GetTexLongMath(mathString []TokenId, statemNum StmtId)
 	}
 
 	for pos := 0; pos < len(mathString); pos++ {
-		tex := r.TokenToTex(tokAt(pos), statemNum)
+		tex := r.tokenIdToTex(mathString[pos], statemNum)
 		if !r.HtmlFlag {
 			alphnew := len(tex) > 0 && isAsciiAlpha(tex[0])
 			unknownnew := strings.HasPrefix(tex, "\\mathrm{")
@@ -3469,11 +3635,15 @@ func (r *TexHtmlRenderer) WriteBibliography(bibFile, labelMatch string, errorsOn
 					continue
 				}
 
-				// Backtrack to rightmost bibliography keyword.
+				// Backtrack to rightmost bibliography keyword using first-byte bucket table.
 				kwPos := -1
 				for k := openBr - 1; k >= 0; k-- {
+					bucket := bibKeywordBuckets[upper[k]]
+					if len(bucket) == 0 {
+						continue
+					}
 					tail := upper[k:]
-					for _, kw := range bibKeywords {
+					for _, kw := range bucket {
 						if strings.HasPrefix(tail, kw) {
 							kwPos = k
 							break
@@ -3517,6 +3687,10 @@ func (r *TexHtmlRenderer) WriteBibliography(bibFile, labelMatch string, errorsOn
 					continue
 				}
 				s := q + sRel
+				if errorsOnly {
+					bScan = openBr + 1
+					continue
+				}
 
 				refType := descr[kwPos:p]
 				bibKey := descr[p+1 : q]
@@ -3601,23 +3775,23 @@ func (r *TexHtmlRenderer) WriteBibliography(bibFile, labelMatch string, errorsOn
 
 		if !errorsOnly {
 			r.io.Print("%d references were processed.\n", len(entries))
-		}
 
-		slices.Sort(entries)
+			slices.Sort(entries)
 
-		// Combine duplicate references sharing the same key before "|||".
-		var prevKey string
-		for i := 0; i < len(entries); i++ {
-			sep1 := strings.Index(entries[i], "|||")
-			curKey := entries[i][:sep1]
-			if i > 0 && curKey == prevKey {
-				sep2Rel := strings.Index(entries[i][sep1:], "&&&")
-				sep2 := sep1 + sep2Rel
-				href := entries[i][sep1+3 : sep2]
-				entries[i] = entries[i-1] + " &nbsp;" + href
-				entries[i-1] = ""
+			// Combine duplicate references sharing the same key before "|||".
+			var prevKey string
+			for i := 0; i < len(entries); i++ {
+				sep1 := strings.Index(entries[i], "|||")
+				curKey := entries[i][:sep1]
+				if i > 0 && curKey == prevKey {
+					sep2Rel := strings.Index(entries[i][sep1:], "&&&")
+					sep2 := sep1 + sep2Rel
+					href := entries[i][sep1+3 : sep2]
+					entries[i] = entries[i-1] + " &nbsp;" + href
+					entries[i-1] = ""
+				}
+				prevKey = curKey
 			}
-			prevKey = curKey
 		}
 
 		if fileCheck && !errorsOnly {

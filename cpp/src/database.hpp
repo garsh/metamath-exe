@@ -313,6 +313,13 @@ class Database {
   std::string getDescription(StmtId statemNum) const;
   std::string getDescriptionAndLabel(StmtId statemNum) const;
   bool getMarkupFlag(StmtId statemNum, char mode);
+  void ensureMarkupCache();
+  void ensureContribCache();
+  // Thread-safe fast path for verifyMarkup (disjoint [stmtNum] slot only; does not touch contribNorm_).
+  // Returns true if statement has no contrib warnings; sets outDefaultContrib/outDefaultReviser/outMostRecent.
+  bool checkContribFast(StmtId stmtNum, std::string_view descr, bool dateCheck,
+                        std::string& outMostRecent, bool& outDefaultContrib,
+                        bool& outDefaultReviser);
   void resetMarkupCache();
   std::string getContrib(StmtId stmtNum, char mode, ConsoleIO& io);
   void getProofDate(StmtId stmtNum, std::string& date1, std::string& date2) const;

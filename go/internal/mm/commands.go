@@ -765,7 +765,6 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 					pfStr := c.db.CvtRToString(pf, false, 0, c.io)
 					savedProofSec := mutMeta.ProofSection
 					mutMeta.ProofSection.SetOwned(pfStr)
-					c.db.InvalidateUsageIndex()
 
 					c.TypeProof(showStmt, false, 0, 0, 0, false, true, false, false, false,
 						true, 0, false, true, true)
@@ -794,7 +793,7 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 
 		if subType != subtypeSyntax {
 			c.io.OutputToString = false
-			used := c.TraceUsage(showStmt, false, 0)
+			c.ensureUsageIndex()
 			c.io.OutputToString = true
 			kind := "theorem"
 			if subType == subtypeAxiom {
@@ -808,11 +807,12 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 			out.WriteString("<TR><TD ALIGN=LEFT><FONT SIZE=-1><B>This ")
 			out.WriteString(kind)
 			out.WriteString(" is used by:</B>")
-			if used[0] != 0 {
-				for m := showStmt + 1; m <= c.db.NumStatements; m++ {
-					if used[m] == 0 {
-						continue
-					}
+			var directUsers []StmtId
+			if showStmt >= 1 && int(showStmt) < len(c.db.usageDirect) {
+				directUsers = c.db.usageDirect[showStmt]
+			}
+			if len(directUsers) > 0 {
+				for _, m := range directUsers {
 					if c.db.Statements[m].Type != StmtP {
 						c.io.Bug(241)
 					}
@@ -2524,36 +2524,126 @@ func (c *Commands) ensureUsageIndex() {
 	}
 	n := int(db.NumStatements)
 	users := make([][]StmtId, n+1)
-	mark := make([]uint32, n+1)
-	gen := uint32(1)
+	pStmts := make([]StmtId, 0, n/4)
 	for stmt := StmtId(1); stmt <= db.NumStatements; stmt++ {
-		if db.Statements[stmt].Type != StmtP {
-			continue
+		if db.Statements[stmt].Type == StmtP {
+			pStmts = append(pStmts, stmt)
 		}
-		var proof []StmtId
-		if c.parser.ParseProof(stmt) > 1 {
-			// Same as the unindexed scan: a severe error contributes no references.
-			proof = nil
-		} else {
-			proof = db.WrkProof.ProofString
+	}
+
+	numWorkers := runtime.GOMAXPROCS(0)
+	if numWorkers > 8 {
+		numWorkers = 8
+	}
+	if numWorkers > 1 && len(pStmts) >= 128 {
+		refs := make([][]StmtId, len(pStmts))
+		needSerial := make([]byte, len(pStmts))
+		var nextIdx atomic.Int64
+		const chunk = 128
+		nW := (len(pStmts) + chunk - 1) / chunk
+		if nW > numWorkers {
+			nW = numWorkers
 		}
-		gen++
-		if gen == 0 {
-			clear(mark)
-			gen = 1
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for w := 0; w < nW; w++ {
+			go func() {
+				defer wg.Done()
+				var wp WorkingProof
+				mark := make([]uint32, n+1)
+				gen := uint32(1)
+				for {
+					start := int(nextIdx.Add(chunk) - chunk)
+					if start >= len(pStmts) {
+						break
+					}
+					end := start + chunk
+					if end > len(pStmts) {
+						end = len(pStmts)
+					}
+					for idx := start; idx < end; idx++ {
+						stmt := pStmts[idx]
+						if !c.parser.ParseCompressedProofFast(stmt, &wp) {
+							needSerial[idx] = 1
+							continue
+						}
+						gen++
+						if gen == 0 {
+							clear(mark)
+							gen = 1
+						}
+						out := make([]StmtId, 0, len(wp.ProofString))
+						for _, s := range wp.ProofString {
+							if s < 1 || int(s) > n || s >= stmt {
+								continue
+							}
+							if mark[s] == gen {
+								continue
+							}
+							mark[s] = gen
+							out = append(out, s)
+						}
+						refs[idx] = out
+					}
+				}
+			}()
 		}
-		for _, s := range proof {
-			// Only an earlier real statement can be reported. The forward scan
-			// starts at the target and walks later proofs, so a future or local
-			// reference (negative id) must not create an edge.
-			if s < 1 || int(s) > n || s >= stmt {
-				continue
+		wg.Wait()
+
+		mark := make([]uint32, n+1)
+		gen := uint32(1)
+		for idx, stmt := range pStmts {
+			if needSerial[idx] != 0 {
+				var proof []StmtId
+				if c.parser.ParseProof(stmt) <= 1 {
+					proof = db.WrkProof.ProofString
+				}
+				gen++
+				if gen == 0 {
+					clear(mark)
+					gen = 1
+				}
+				for _, s := range proof {
+					if s < 1 || int(s) > n || s >= stmt {
+						continue
+					}
+					if mark[s] == gen {
+						continue
+					}
+					mark[s] = gen
+					users[s] = append(users[s], stmt)
+				}
+			} else {
+				for _, s := range refs[idx] {
+					users[s] = append(users[s], stmt)
+				}
 			}
-			if mark[s] == gen {
-				continue
+		}
+	} else {
+		mark := make([]uint32, n+1)
+		gen := uint32(1)
+		for _, stmt := range pStmts {
+			var proof []StmtId
+			if c.parser.ParseProof(stmt) > 1 {
+				proof = nil
+			} else {
+				proof = db.WrkProof.ProofString
 			}
-			mark[s] = gen
-			users[s] = append(users[s], stmt)
+			gen++
+			if gen == 0 {
+				clear(mark)
+				gen = 1
+			}
+			for _, s := range proof {
+				if s < 1 || int(s) > n || s >= stmt {
+					continue
+				}
+				if mark[s] == gen {
+					continue
+				}
+				mark[s] = gen
+				users[s] = append(users[s], stmt)
+			}
 		}
 	}
 	db.usageDirect = users
@@ -3414,8 +3504,17 @@ func (c *Commands) VerifyMarkup(labelMatch string, dateCheck, topDateCheck, file
 			continue
 		}
 
-		up := "," + Edit(meta.LabelName, EditUpperCase) + ","
-		if strings.Contains(reservedNames, up) || strings.HasPrefix(up, ",MM") {
+		llen := len(meta.LabelName)
+		isReserved := false
+		if llen >= 2 &&
+			(meta.LabelName[0] == 'm' || meta.LabelName[0] == 'M') &&
+			(meta.LabelName[1] == 'm' || meta.LabelName[1] == 'M') {
+			isReserved = true
+		} else if llen == 3 || llen == 4 {
+			up := "," + Edit(meta.LabelName, EditUpperCase) + ","
+			isReserved = strings.Contains(reservedNames, up)
+		}
+		if isReserved {
 			c.parser.AssignStmtFileAndLineNum(stmtNum)
 			c.io.PrintLongLine(
 				"?Warning: In statement \""+meta.LabelName+"\" at line "+
@@ -3603,16 +3702,9 @@ func (c *Commands) VerifyMarkup(labelMatch string, dateCheck, topDateCheck, file
 	c.io.Print("Checking statement comments...\n")
 	mostRecentDate := ""
 	mostRecentStmt := StmtId(0)
-	for stmtNum := StmtId(1); stmtNum <= c.db.NumStatements; stmtNum++ {
+	runSerialStmtComment := func(stmtNum StmtId) {
 		t := c.db.Statements[stmtNum].Type
-		if t != StmtA && t != StmtP {
-			continue
-		}
 		lbl := c.db.StmtMeta[stmtNum].LabelName
-		if !c.db.MatchesLabelList(lbl, labelMatch, '*', '?') {
-			continue
-		}
-
 		if c.db.GetContrib(stmtNum, GcContributor, c.io) == DefaultContributor {
 			c.io.PrintLongLine("?Warning: Contributor \""+DefaultContributor+
 				"\" should be updated in statement \""+lbl+"\".", "    ", " ")
@@ -3664,6 +3756,109 @@ func (c *Commands) VerifyMarkup(labelMatch string, dateCheck, topDateCheck, file
 					errFound = true
 				}
 			}
+		}
+	}
+
+	if !fileCheck && c.tex != nil {
+		c.db.EnsureContribCache()
+		c.db.EnsureMarkupCache()
+		commentStmts := make([]StmtId, 0, int(c.db.NumStatements)/4)
+		for stmtNum := StmtId(1); stmtNum <= c.db.NumStatements; stmtNum++ {
+			t := c.db.Statements[stmtNum].Type
+			if t != StmtA && t != StmtP {
+				continue
+			}
+			if !c.db.MatchesLabelList(c.db.StmtMeta[stmtNum].LabelName, labelMatch, '*', '?') {
+				continue
+			}
+			commentStmts = append(commentStmts, stmtNum)
+		}
+		numWorkers := runtime.GOMAXPROCS(0)
+		if numWorkers > 8 {
+			numWorkers = 8
+		}
+		if numWorkers > 1 && len(commentStmts) >= 128 {
+			needsReplay := make([]byte, len(commentStmts))
+			stmtMR := make([]string, len(commentStmts))
+			var nextIdx atomic.Int64
+			const chunk = 128
+			nW := (len(commentStmts) + chunk - 1) / chunk
+			if nW > numWorkers {
+				nW = numWorkers
+			}
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for w := 0; w < nW; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						start := int(nextIdx.Add(chunk) - chunk)
+						if start >= len(commentStmts) {
+							break
+						}
+						end := start + chunk
+						if end > len(commentStmts) {
+							end = len(commentStmts)
+						}
+						for idx := start; idx < end; idx++ {
+							stmtNum := commentStmts[idx]
+							t := c.db.Statements[stmtNum].Type
+							lbl := c.db.StmtMeta[stmtNum].LabelName
+							descr := c.db.GetDescription(stmtNum)
+							mr, defC, defR, contribOk := c.db.CheckContribFast(stmtNum, descr, dateCheck)
+							ok := contribOk && !defC && !defR
+							if ok {
+								ok = c.tex.FastCheckTexComment(descr)
+							}
+							if ok && t == StmtA && c.db.GetMarkupFlag(stmtNum, MarkupProofDiscouraged) {
+								ok = false
+							}
+							if ok && len(lbl) >= 3 {
+								suf := lbl[len(lbl)-3:]
+								if suf == "OLD" || suf == "ALT" {
+									if t == StmtP && !c.db.GetMarkupFlag(stmtNum, MarkupProofDiscouraged) {
+										ok = false
+									}
+									if !c.db.GetMarkupFlag(stmtNum, MarkupUsageDiscouraged) {
+										ok = false
+									}
+								}
+							}
+							if dateCheck {
+								stmtMR[idx] = mr
+							}
+							if !ok {
+								needsReplay[idx] = 1
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+
+			for idx, stmtNum := range commentStmts {
+				if needsReplay[idx] != 0 {
+					runSerialStmtComment(stmtNum)
+				} else if dateCheck && CompareDates(mostRecentDate, stmtMR[idx]) == -1 {
+					mostRecentDate = stmtMR[idx]
+					mostRecentStmt = stmtNum
+				}
+			}
+		} else {
+			for _, stmtNum := range commentStmts {
+				runSerialStmtComment(stmtNum)
+			}
+		}
+	} else {
+		for stmtNum := StmtId(1); stmtNum <= c.db.NumStatements; stmtNum++ {
+			t := c.db.Statements[stmtNum].Type
+			if t != StmtA && t != StmtP {
+				continue
+			}
+			if !c.db.MatchesLabelList(c.db.StmtMeta[stmtNum].LabelName, labelMatch, '*', '?') {
+				continue
+			}
+			runSerialStmtComment(stmtNum)
 		}
 	}
 
@@ -3747,16 +3942,130 @@ func (c *Commands) VerifyMarkup(labelMatch string, dateCheck, topDateCheck, file
 		c.tex.AssignMathboxInfo()
 		mboxes := len(c.tex.MathboxStart)
 		mbStmt := c.tex.MathboxStmt
+
+		type mbItem struct {
+			pmbox int
+			start StmtId
+			pstmt StmtId
+		}
+		type mbResult struct {
+			needSerial bool
+			badRefs    []StmtId
+		}
+		var items []mbItem
 		for pmbox := 2; pmbox <= mboxes; pmbox++ {
 			start := c.tex.MathboxStart[pmbox-1]
 			end := c.tex.MathboxEnd[pmbox-1]
-			seenPairs := make(map[uint64]struct{})
 			for pstmt := start; pstmt <= end; pstmt++ {
-				if c.db.Statements[pstmt].Type != StmtP {
-					continue
+				if c.db.Statements[pstmt].Type == StmtP {
+					items = append(items, mbItem{pmbox: pmbox, start: start, pstmt: pstmt})
 				}
+			}
+		}
+
+		numWorkers := runtime.GOMAXPROCS(0)
+		if numWorkers > 8 {
+			numWorkers = 8
+		}
+		results := make([]mbResult, len(items))
+		if numWorkers > 1 && len(items) >= 64 {
+			var nextIdx atomic.Int64
+			const chunk = 64
+			nW := (len(items) + chunk - 1) / chunk
+			if nW > numWorkers {
+				nW = numWorkers
+			}
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for w := 0; w < nW; w++ {
+				go func() {
+					defer wg.Done()
+					var wp WorkingProof
+					for {
+						beg := int(nextIdx.Add(chunk) - chunk)
+						if beg >= len(items) {
+							break
+						}
+						fin := beg + chunk
+						if fin > len(items) {
+							fin = len(items)
+						}
+						for idx := beg; idx < fin; idx++ {
+							it := items[idx]
+							if !c.parser.ParseCompressedProofFast(it.pstmt, &wp) {
+								results[idx].needSerial = true
+								continue
+							}
+							for _, s := range wp.ProofString {
+								if s < 0 {
+									continue
+								}
+								if s == 0 {
+									results[idx].needSerial = true
+									results[idx].badRefs = nil
+									break
+								}
+								if s > mbStmt && s < it.start {
+									results[idx].badRefs = append(results[idx].badRefs, s)
+								}
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		} else {
+			for idx := range results {
+				results[idx].needSerial = true
+			}
+		}
+
+		curBox := -1
+		var seenPairs map[uint64]struct{}
+		emitMbWarning := func(pstmt, s StmtId) {
+			key := (uint64(pstmt) << 32) | uint64(uint32(s))
+			if _, dup := seenPairs[key]; dup {
+				return
+			}
+			seenPairs[key] = struct{}{}
+			mbox := c.tex.GetMathboxNum(s)
+			if mbox == 0 {
+				c.io.Bug(267)
+			}
+			pUser := c.tex.GetMathboxUser(pstmt)
+			sUser := c.tex.GetMathboxUser(s)
+			if !verboseMode {
+				c.io.PrintLongLine(
+					"?Warning: The proof of \""+c.db.StmtMeta[pstmt].LabelName+
+						"\" in the mathbox for "+pUser+" references \""+
+						c.db.StmtMeta[s].LabelName+"\" in the mathbox for "+sUser+".",
+					"    ", " ")
+			} else {
+				c.parser.AssignStmtFileAndLineNum(s)
+				c.parser.AssignStmtFileAndLineNum(pstmt)
+				pm := &c.db.StmtMeta[pstmt]
+				sm := &c.db.StmtMeta[s]
+				c.io.PrintLongLine(
+					"?Warning: The proof of statement \""+pm.LabelName+
+						"\" in the mathbox for \""+pUser+"\" at line "+
+						int64Str(pm.LineNum)+" in file \""+pm.FileName+
+						"\" references statement \""+sm.LabelName+
+						"\" in the mathbox for \""+sUser+"\" at line "+
+						int64Str(sm.LineNum)+" in file \""+sm.FileName+
+						"\".  (Use the / MATHBOX_SKIP qualifier to skip this check.)",
+					"    ", " ")
+			}
+			errFound = true
+		}
+
+		for idx, it := range items {
+			if it.pmbox != curBox {
+				curBox = it.pmbox
+				seenPairs = make(map[uint64]struct{})
+			}
+			if results[idx].needSerial {
 				var proof ProofString
-				if c.parser.ParseProof(pstmt) > 1 {
+				if c.parser.ParseProof(it.pstmt) > 1 {
 					proof = ProofString{ProofUnknown}
 				} else {
 					proof = c.db.WrkProof.ProofString
@@ -3768,41 +4077,13 @@ func (c *Commands) VerifyMarkup(labelMatch string, dateCheck, topDateCheck, file
 					if s == 0 {
 						c.io.Bug(266)
 					}
-					if s > mbStmt && s < start {
-						key := (uint64(pstmt) << 32) | uint64(uint32(s))
-						if _, dup := seenPairs[key]; dup {
-							continue
-						}
-						seenPairs[key] = struct{}{}
-						mbox := c.tex.GetMathboxNum(s)
-						if mbox == 0 {
-							c.io.Bug(267)
-						}
-						pUser := c.tex.GetMathboxUser(pstmt)
-						sUser := c.tex.GetMathboxUser(s)
-						if !verboseMode {
-							c.io.PrintLongLine(
-								"?Warning: The proof of \""+c.db.StmtMeta[pstmt].LabelName+
-									"\" in the mathbox for "+pUser+" references \""+
-									c.db.StmtMeta[s].LabelName+"\" in the mathbox for "+sUser+".",
-								"    ", " ")
-						} else {
-							c.parser.AssignStmtFileAndLineNum(s)
-							c.parser.AssignStmtFileAndLineNum(pstmt)
-							pm := &c.db.StmtMeta[pstmt]
-							sm := &c.db.StmtMeta[s]
-							c.io.PrintLongLine(
-								"?Warning: The proof of statement \""+pm.LabelName+
-									"\" in the mathbox for \""+pUser+"\" at line "+
-									int64Str(pm.LineNum)+" in file \""+pm.FileName+
-									"\" references statement \""+sm.LabelName+
-									"\" in the mathbox for \""+sUser+"\" at line "+
-									int64Str(sm.LineNum)+" in file \""+sm.FileName+
-									"\".  (Use the / MATHBOX_SKIP qualifier to skip this check.)",
-								"    ", " ")
-						}
-						errFound = true
+					if s > mbStmt && s < it.start {
+						emitMbWarning(it.pstmt, s)
 					}
+				}
+			} else {
+				for _, s := range results[idx].badRefs {
+					emitMbWarning(it.pstmt, s)
 				}
 			}
 		}

@@ -71,6 +71,7 @@ struct CommandHooks {
   std::function<char(std::string_view comment, bool htmlCenterFlag,
                      long actionBits, bool fileCheck)>
       printTexComment;
+  std::function<bool(std::string_view comment)> fastCheckTexComment;
   std::function<void(std::span<const TokenId> math, std::string_view startPrefix,
                      std::string_view contPrefix, StmtId hypStmt, long indentLevel)>
       printTexLongMath;

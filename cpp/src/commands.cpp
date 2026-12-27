@@ -630,7 +630,6 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
           std::string pfStr = db_.cvtRToString(pf, false, 0, io_);
           SectionSlice savedProofSec = mutMeta.proofSection;
           mutMeta.proofSection.setOwned(std::move(pfStr));
-          db_.invalidateUsageIndex();
 
           typeProof(showStmt, false, 0, 0, 0, false, true, false, false, false,
                     true, 0, false, true, true);
@@ -659,7 +658,7 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
 
     if (subType != kSubtypeSyntax) {
       io_.outputToString = false;
-      const std::vector<uint8_t> used = traceUsage(showStmt, false, 0);
+      ensureUsageIndex();
       io_.outputToString = true;
       std::string_view kind = "theorem";
       if (subType == kSubtypeAxiom) kind = "axiom";
@@ -670,9 +669,13 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
       out.append("<TR><TD ALIGN=LEFT><FONT SIZE=-1><B>This ");
       out.append(kind);
       out.append(" is used by:</B>");
-      if (used[0]) {
-        for (StmtId m = showStmt + 1; m <= db_.numStatements; ++m) {
-          if (!used[static_cast<std::size_t>(m)]) continue;
+      const auto& allUsers = db_.usageDirect();
+      const auto& directUsers =
+          (showStmt >= 1 && static_cast<std::size_t>(showStmt) < allUsers.size())
+              ? allUsers[static_cast<std::size_t>(showStmt)]
+              : allUsers[0];
+      if (!directUsers.empty()) {
+        for (StmtId m : directUsers) {
           if (db_.statements[static_cast<std::size_t>(m)].type != kStmtP) io_.bug(241);
           const std::string& mLabel = db_.stmtMeta[static_cast<std::size_t>(m)].labelName;
           const std::string pink = hooks.pinkHtml ? hooks.pinkHtml(m) : std::string();
@@ -2118,29 +2121,104 @@ void Commands::ensureUsageIndex() {
   if (db_.hasUsageIndex()) return;
   const int n = db_.numStatements;
   std::vector<std::vector<StmtId>> users(static_cast<std::size_t>(n) + 1);
-  std::vector<uint32_t> mark(static_cast<std::size_t>(n) + 1, 0);
-  uint32_t gen = 1;
+  std::vector<StmtId> pStmts;
+  pStmts.reserve(static_cast<std::size_t>(n) / 4);
   for (StmtId stmt = 1; stmt <= db_.numStatements; ++stmt) {
-    if (db_.statements[static_cast<std::size_t>(stmt)].type != kStmtP) continue;
-    std::span<const StmtId> proof;
-    if (parser_.parseProof(stmt) > 1) {
-      // Same as the unindexed scan: a severe error contributes no references.
-      proof = {};
-    } else {
-      proof = db_.wrkProof.proofString;
+    if (db_.statements[static_cast<std::size_t>(stmt)].type == kStmtP) {
+      pStmts.push_back(stmt);
     }
-    if (++gen == 0) {
-      std::fill(mark.begin(), mark.end(), 0);
-      gen = 1;
+  }
+
+  const unsigned hc = std::thread::hardware_concurrency();
+  const std::size_t numWorkers = std::max<std::size_t>(1, std::min<std::size_t>(hc ? hc : 1, 8));
+
+  if (numWorkers > 1 && pStmts.size() >= 128) {
+    std::vector<std::vector<StmtId>> refs(pStmts.size());
+    std::vector<uint8_t> needSerial(pStmts.size(), 0);
+    std::atomic<std::size_t> nextIdx{0};
+    const std::size_t chunk = 128;
+    const std::size_t nW = std::min<std::size_t>(numWorkers, (pStmts.size() + chunk - 1) / chunk);
+    std::vector<std::thread> threads;
+    threads.reserve(nW);
+    for (std::size_t w = 0; w < nW; ++w) {
+      threads.emplace_back([&]() {
+        WorkingProof wp;
+        std::vector<uint32_t> mark(static_cast<std::size_t>(n) + 1, 0);
+        uint32_t gen = 1;
+        for (;;) {
+          const std::size_t start = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+          if (start >= pStmts.size()) break;
+          const std::size_t end = std::min(start + chunk, pStmts.size());
+          for (std::size_t idx = start; idx < end; ++idx) {
+            const StmtId stmt = pStmts[idx];
+            if (!parser_.parseCompressedProofFast(stmt, wp)) {
+              needSerial[idx] = 1;
+              continue;
+            }
+            if (++gen == 0) {
+              std::fill(mark.begin(), mark.end(), 0);
+              gen = 1;
+            }
+            auto& out = refs[idx];
+            out.reserve(wp.proofString.size());
+            for (StmtId s : wp.proofString) {
+              if (s < 1 || s > n || s >= stmt) continue;
+              if (mark[static_cast<std::size_t>(s)] == gen) continue;
+              mark[static_cast<std::size_t>(s)] = gen;
+              out.push_back(s);
+            }
+          }
+        }
+      });
     }
-    for (StmtId s : proof) {
-      // Only an earlier real statement can be reported. The forward scan
-      // starts at the target and walks later proofs, so a future or local
-      // reference (negative id) must not create an edge.
-      if (s < 1 || s > n || s >= stmt) continue;
-      if (mark[static_cast<std::size_t>(s)] == gen) continue;
-      mark[static_cast<std::size_t>(s)] = gen;
-      users[static_cast<std::size_t>(s)].push_back(stmt);
+    for (std::thread& th : threads) th.join();
+
+    std::vector<uint32_t> mark(static_cast<std::size_t>(n) + 1, 0);
+    uint32_t gen = 1;
+    for (std::size_t idx = 0; idx < pStmts.size(); ++idx) {
+      const StmtId stmt = pStmts[idx];
+      if (needSerial[idx]) {
+        std::span<const StmtId> proof;
+        if (parser_.parseProof(stmt) <= 1) {
+          proof = db_.wrkProof.proofString;
+        }
+        if (++gen == 0) {
+          std::fill(mark.begin(), mark.end(), 0);
+          gen = 1;
+        }
+        for (StmtId s : proof) {
+          if (s < 1 || s > n || s >= stmt) continue;
+          if (mark[static_cast<std::size_t>(s)] == gen) continue;
+          mark[static_cast<std::size_t>(s)] = gen;
+          users[static_cast<std::size_t>(s)].push_back(stmt);
+        }
+      } else {
+        for (StmtId s : refs[idx]) {
+          users[static_cast<std::size_t>(s)].push_back(stmt);
+        }
+      }
+    }
+  } else {
+    std::vector<uint32_t> mark(static_cast<std::size_t>(n) + 1, 0);
+    uint32_t gen = 1;
+    for (StmtId stmt : pStmts) {
+      std::span<const StmtId> proof;
+      if (parser_.parseProof(stmt) > 1) {
+        // Same as the unindexed scan: a severe error contributes no references.
+        proof = {};
+      } else {
+        proof = db_.wrkProof.proofString;
+      }
+      if (++gen == 0) {
+        std::fill(mark.begin(), mark.end(), 0);
+        gen = 1;
+      }
+      for (StmtId s : proof) {
+        if (s < 1 || s > n || s >= stmt) continue;
+        if (mark[static_cast<std::size_t>(s)] == gen) continue;
+        mark[static_cast<std::size_t>(s)] = gen;
+        users[static_cast<std::size_t>(s)].push_back(stmt);
+      }
     }
   }
   db_.adoptUsageIndex(std::move(users));
@@ -2801,10 +2879,19 @@ void Commands::verifyMarkup(std::string_view labelMatch, bool dateCheck,
     const char t = db_.statements[static_cast<std::size_t>(stmtNum)].type;
     if (t != kStmtA && t != kStmtP) continue;
 
-    std::string up = ",";
-    up += edit(meta.labelName, EditFlags::kUpperCase);
-    up.push_back(',');
-    if (kReservedNames.find(up) != std::string_view::npos || startsWith(up, ",MM")) {
+    const std::size_t llen = meta.labelName.size();
+    bool isReserved = false;
+    if (llen >= 2 &&
+        (meta.labelName[0] == 'm' || meta.labelName[0] == 'M') &&
+        (meta.labelName[1] == 'm' || meta.labelName[1] == 'M')) {
+      isReserved = true;
+    } else if (llen == 3 || llen == 4) {
+      std::string up = ",";
+      up += edit(meta.labelName, EditFlags::kUpperCase);
+      up.push_back(',');
+      isReserved = (kReservedNames.find(up) != std::string_view::npos);
+    }
+    if (isReserved) {
       parser_.assignStmtFileAndLineNum(stmtNum);
       io_.printLongLine(
           "?Warning: In statement \"" + meta.labelName + "\" at line " +
@@ -2980,12 +3067,9 @@ void Commands::verifyMarkup(std::string_view labelMatch, bool dateCheck,
   io_.print("Checking statement comments...\n");
   std::string mostRecentDate;
   StmtId mostRecentStmt = 0;
-  for (StmtId stmtNum = 1; stmtNum <= db_.numStatements; ++stmtNum) {
+  auto runSerialStmtComment = [&](StmtId stmtNum) {
     const char t = db_.statements[static_cast<std::size_t>(stmtNum)].type;
-    if (t != kStmtA && t != kStmtP) continue;
     const std::string& lbl = db_.stmtMeta[static_cast<std::size_t>(stmtNum)].labelName;
-    if (!db_.matchesLabelList(lbl, labelMatch)) continue;
-
     if (db_.getContrib(stmtNum, kGcContributor, io_) == kDefaultContributor) {
       io_.printLongLine("?Warning: Contributor \"" + std::string(kDefaultContributor) +
                             "\" should be updated in statement \"" + lbl + "\".",
@@ -3043,6 +3127,96 @@ void Commands::verifyMarkup(std::string_view labelMatch, bool dateCheck,
           errFound = true;
         }
       }
+    }
+  };
+
+  if (!fileCheck && hooks.fastCheckTexComment) {
+    db_.ensureContribCache();
+    db_.ensureMarkupCache();
+    std::vector<StmtId> commentStmts;
+    commentStmts.reserve(static_cast<std::size_t>(db_.numStatements) / 4);
+    for (StmtId stmtNum = 1; stmtNum <= db_.numStatements; ++stmtNum) {
+      const char t = db_.statements[static_cast<std::size_t>(stmtNum)].type;
+      if (t != kStmtA && t != kStmtP) continue;
+      if (!db_.matchesLabelList(db_.stmtMeta[static_cast<std::size_t>(stmtNum)].labelName,
+                                labelMatch)) {
+        continue;
+      }
+      commentStmts.push_back(stmtNum);
+    }
+
+    const unsigned hc = std::thread::hardware_concurrency();
+    const std::size_t numWorkers =
+        std::max<std::size_t>(1, std::min<std::size_t>(hc ? hc : 1, 8));
+    if (numWorkers > 1 && commentStmts.size() >= 128) {
+      std::vector<uint8_t> needsReplay(commentStmts.size(), 0);
+      std::vector<std::string> stmtMR(commentStmts.size());
+      std::atomic<std::size_t> nextIdx{0};
+      const std::size_t chunk = 128;
+      const std::size_t nW =
+          std::min<std::size_t>(numWorkers, (commentStmts.size() + chunk - 1) / chunk);
+      std::vector<std::thread> threads;
+      threads.reserve(nW);
+      for (std::size_t w = 0; w < nW; ++w) {
+        threads.emplace_back([&]() {
+          std::string mr;
+          for (;;) {
+            const std::size_t start = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= commentStmts.size()) break;
+            const std::size_t end = std::min(start + chunk, commentStmts.size());
+            for (std::size_t idx = start; idx < end; ++idx) {
+              const StmtId stmtNum = commentStmts[idx];
+              const char t = db_.statements[static_cast<std::size_t>(stmtNum)].type;
+              const std::string& lbl = db_.stmtMeta[static_cast<std::size_t>(stmtNum)].labelName;
+              const std::string descr = db_.getDescription(stmtNum);
+              bool defC = false, defR = false;
+              const bool contribOk =
+                  db_.checkContribFast(stmtNum, descr, dateCheck, mr, defC, defR);
+              bool ok = contribOk && !defC && !defR;
+              if (ok) ok = hooks.fastCheckTexComment(descr);
+              if (ok && t == kStmtA && db_.getMarkupFlag(stmtNum, kMarkupProofDiscouraged)) {
+                ok = false;
+              }
+              if (ok && lbl.size() >= 3) {
+                const std::string_view suf(lbl.data() + lbl.size() - 3, 3);
+                if (suf == "OLD" || suf == "ALT") {
+                  if (t == kStmtP && !db_.getMarkupFlag(stmtNum, kMarkupProofDiscouraged)) {
+                    ok = false;
+                  }
+                  if (!db_.getMarkupFlag(stmtNum, kMarkupUsageDiscouraged)) {
+                    ok = false;
+                  }
+                }
+              }
+              if (dateCheck) stmtMR[idx] = mr;
+              if (!ok) needsReplay[idx] = 1;
+            }
+          }
+        });
+      }
+      for (std::thread& th : threads) th.join();
+
+      for (std::size_t idx = 0; idx < commentStmts.size(); ++idx) {
+        const StmtId stmtNum = commentStmts[idx];
+        if (needsReplay[idx]) {
+          runSerialStmtComment(stmtNum);
+        } else if (dateCheck && compareDates(mostRecentDate, stmtMR[idx]) == -1) {
+          mostRecentDate = stmtMR[idx];
+          mostRecentStmt = stmtNum;
+        }
+      }
+    } else {
+      for (StmtId stmtNum : commentStmts) runSerialStmtComment(stmtNum);
+    }
+  } else {
+    for (StmtId stmtNum = 1; stmtNum <= db_.numStatements; ++stmtNum) {
+      const char t = db_.statements[static_cast<std::size_t>(stmtNum)].type;
+      if (t != kStmtA && t != kStmtP) continue;
+      if (!db_.matchesLabelList(db_.stmtMeta[static_cast<std::size_t>(stmtNum)].labelName,
+                                labelMatch)) {
+        continue;
+      }
+      runSerialStmtComment(stmtNum);
     }
   }
 
@@ -3121,54 +3295,127 @@ void Commands::verifyMarkup(std::string_view labelMatch, bool dateCheck,
     hooks.assignMathboxInfo();
     const long mboxes = hooks.getMathboxCount();
     const StmtId mbStmt = hooks.getMathboxStmt ? hooks.getMathboxStmt() : 0;
+
+    struct MbItem {
+      long pmbox;
+      StmtId start;
+      StmtId pstmt;
+    };
+    struct MbResult {
+      bool needSerial = false;
+      std::vector<StmtId> badRefs;
+    };
+    std::vector<MbItem> items;
     for (long pmbox = 2; pmbox <= mboxes; ++pmbox) {
       const StmtId start = hooks.getMathboxStart(pmbox - 1);
       const StmtId end = hooks.getMathboxEnd(pmbox - 1);
-      std::unordered_set<uint64_t> seenPairs;
       for (StmtId pstmt = start; pstmt <= end; ++pstmt) {
-        if (db_.statements[static_cast<std::size_t>(pstmt)].type != kStmtP) continue;
-        ProofString proofErr;
-        const bool parseFailed = (parser_.parseProof(pstmt) > 1);
-        if (parseFailed) {
-          proofErr.push_back(kProofUnknown);
+        if (db_.statements[static_cast<std::size_t>(pstmt)].type == kStmtP) {
+          items.push_back(MbItem{pmbox, start, pstmt});
         }
+      }
+    }
+
+    const unsigned hc = std::thread::hardware_concurrency();
+    const std::size_t numWorkers =
+        std::max<std::size_t>(1, std::min<std::size_t>(hc ? hc : 1, 8));
+    std::vector<MbResult> results(items.size());
+    if (numWorkers > 1 && items.size() >= 64) {
+      std::atomic<std::size_t> nextIdx{0};
+      const std::size_t chunk = 64;
+      const std::size_t nW =
+          std::min<std::size_t>(numWorkers, (items.size() + chunk - 1) / chunk);
+      std::vector<std::thread> threads;
+      threads.reserve(nW);
+      for (std::size_t w = 0; w < nW; ++w) {
+        threads.emplace_back([&]() {
+          WorkingProof wp;
+          for (;;) {
+            const std::size_t beg = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+            if (beg >= items.size()) break;
+            const std::size_t fin = std::min(beg + chunk, items.size());
+            for (std::size_t idx = beg; idx < fin; ++idx) {
+              const MbItem& it = items[idx];
+              if (!parser_.parseCompressedProofFast(it.pstmt, wp)) {
+                results[idx].needSerial = true;
+                continue;
+              }
+              for (StmtId s : wp.proofString) {
+                if (s < 0) continue;
+                if (s == 0) {
+                  results[idx].needSerial = true;
+                  results[idx].badRefs.clear();
+                  break;
+                }
+                if (s > mbStmt && s < it.start) {
+                  results[idx].badRefs.push_back(s);
+                }
+              }
+            }
+          }
+        });
+      }
+      for (std::thread& th : threads) th.join();
+    } else {
+      for (std::size_t idx = 0; idx < items.size(); ++idx) {
+        results[idx].needSerial = true;
+      }
+    }
+
+    long curBox = -1;
+    std::unordered_set<uint64_t> seenPairs;
+    auto emitMbWarning = [&](StmtId pstmt, StmtId s) {
+      const uint64_t key = (static_cast<uint64_t>(pstmt) << 32) | static_cast<uint32_t>(s);
+      if (!seenPairs.insert(key).second) return;
+      const long mbox = hooks.getMathboxNum ? hooks.getMathboxNum(s) : 0;
+      if (mbox == 0) io_.bug(267);
+      const std::string pUser = hooks.getMathboxUser ? hooks.getMathboxUser(pstmt) : "";
+      const std::string sUser = hooks.getMathboxUser ? hooks.getMathboxUser(s) : "";
+      if (!verboseMode) {
+        io_.printLongLine(
+            "?Warning: The proof of \"" +
+                db_.stmtMeta[static_cast<std::size_t>(pstmt)].labelName +
+                "\" in the mathbox for " + pUser + " references \"" +
+                db_.stmtMeta[static_cast<std::size_t>(s)].labelName +
+                "\" in the mathbox for " + sUser + ".",
+            "    ", " ");
+      } else {
+        parser_.assignStmtFileAndLineNum(s);
+        parser_.assignStmtFileAndLineNum(pstmt);
+        const StatementMeta& pm = db_.stmtMeta[static_cast<std::size_t>(pstmt)];
+        const StatementMeta& sm = db_.stmtMeta[static_cast<std::size_t>(s)];
+        io_.printLongLine(
+            "?Warning: The proof of statement \"" + pm.labelName +
+                "\" in the mathbox for \"" + pUser + "\" at line " +
+                std::to_string(pm.lineNum) + " in file \"" + pm.fileName +
+                "\" references statement \"" + sm.labelName +
+                "\" in the mathbox for \"" + sUser + "\" at line " +
+                std::to_string(sm.lineNum) + " in file \"" + sm.fileName +
+                "\".  (Use the / MATHBOX_SKIP qualifier to skip this check.)",
+            "    ", " ");
+      }
+      errFound = true;
+    };
+
+    for (std::size_t idx = 0; idx < items.size(); ++idx) {
+      const MbItem& it = items[idx];
+      if (it.pmbox != curBox) {
+        curBox = it.pmbox;
+        seenPairs.clear();
+      }
+      if (results[idx].needSerial) {
+        ProofString proofErr;
+        const bool parseFailed = (parser_.parseProof(it.pstmt) > 1);
+        if (parseFailed) proofErr.push_back(kProofUnknown);
         const ProofString& proof = parseFailed ? proofErr : db_.wrkProof.proofString;
         for (StmtId s : proof) {
           if (s < 0) continue;
           if (s == 0) io_.bug(266);
-          if (s > mbStmt && s < start) {
-            const uint64_t key = (static_cast<uint64_t>(pstmt) << 32) |
-                                 static_cast<uint32_t>(s);
-            if (!seenPairs.insert(key).second) continue;
-            const long mbox = hooks.getMathboxNum ? hooks.getMathboxNum(s) : 0;
-            if (mbox == 0) io_.bug(267);
-            const std::string pUser = hooks.getMathboxUser ? hooks.getMathboxUser(pstmt) : "";
-            const std::string sUser = hooks.getMathboxUser ? hooks.getMathboxUser(s) : "";
-            if (!verboseMode) {
-              io_.printLongLine(
-                  "?Warning: The proof of \"" +
-                      db_.stmtMeta[static_cast<std::size_t>(pstmt)].labelName +
-                      "\" in the mathbox for " + pUser + " references \"" +
-                      db_.stmtMeta[static_cast<std::size_t>(s)].labelName +
-                      "\" in the mathbox for " + sUser + ".",
-                  "    ", " ");
-            } else {
-              parser_.assignStmtFileAndLineNum(s);
-              parser_.assignStmtFileAndLineNum(pstmt);
-              const StatementMeta& pm = db_.stmtMeta[static_cast<std::size_t>(pstmt)];
-              const StatementMeta& sm = db_.stmtMeta[static_cast<std::size_t>(s)];
-              io_.printLongLine(
-                  "?Warning: The proof of statement \"" + pm.labelName +
-                      "\" in the mathbox for \"" + pUser + "\" at line " +
-                      std::to_string(pm.lineNum) + " in file \"" + pm.fileName +
-                      "\" references statement \"" + sm.labelName +
-                      "\" in the mathbox for \"" + sUser + "\" at line " +
-                      std::to_string(sm.lineNum) + " in file \"" + sm.fileName +
-                      "\".  (Use the / MATHBOX_SKIP qualifier to skip this check.)",
-                  "    ", " ");
-            }
-            errFound = true;
-          }
+          if (s > mbStmt && s < it.start) emitMbWarning(it.pstmt, s);
+        }
+      } else {
+        for (StmtId s : results[idx].badRefs) {
+          emitMbWarning(it.pstmt, s);
         }
       }
     }

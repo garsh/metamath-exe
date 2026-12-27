@@ -1035,18 +1035,31 @@ func (s *session) handleShowStatementHtml() {
 	s.tex.AltHtmlFlag = s.cli.SwitchPos("ALT_HTML") != 0 || s.cli.SwitchPos("BRIEF_ALT_HTML") != 0
 
 	foundAny := false
+	exactSingle := !briefHtml && strings.IndexAny(s.cli.FullArg[2], "*?,") < 0
 	startS := StmtId(1)
+	endS := s.db.NumStatements
 	if strings.HasPrefix(s.cli.FullArg[2], "*") || briefHtml {
 		startS = -2
+	} else if exactSingle {
+		hit := s.db.LookupLabel(s.cli.FullArg[2])
+		if hit < 1 {
+			startS = 1
+			endS = 0
+		} else {
+			startS = hit
+			endS = hit
+		}
 	}
-	for stmt := startS; stmt <= s.db.NumStatements; stmt++ {
+	for stmt := startS; stmt <= endS; stmt++ {
 		if stmt > 0 && briefHtml {
 			break
 		}
 		if stmt > 0 {
-			lbl := s.stmtLabel(stmt)
-			if lbl == "" || !s.db.MatchesLabelList(lbl, s.cli.FullArg[2], '*', '?') {
-				continue
+			if !exactSingle {
+				lbl := s.stmtLabel(stmt)
+				if lbl == "" || !s.db.MatchesLabelList(lbl, s.cli.FullArg[2], '*', '?') {
+					continue
+				}
 			}
 			t := s.db.Statements[stmt].Type
 			if t != StmtA && t != StmtP {

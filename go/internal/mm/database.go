@@ -1229,6 +1229,148 @@ func (db *Database) GetProofDate(stmtNum StmtId) (date1, date2 string) {
 }
 
 // GetContrib extracts and validates Contributed/Revised/Proof shortened metadata.
+// EnsureMarkupCache pre-allocates markup flag slices so parallel workers can write disjoint slots.
+func (db *Database) EnsureMarkupCache() {
+	if !db.markupCacheInit {
+		db.markupCacheInit = true
+		if db.ProofDiscouragedMarkup == "" {
+			db.ProofDiscouragedMarkup = ProofDiscouragedMarkup
+		}
+		if db.UsageDiscouragedMarkup == "" {
+			db.UsageDiscouragedMarkup = UsageDiscouragedMarkup
+		}
+		sz := int(db.NumStatements) + 1
+		db.commentSearched = make([]byte, sz)
+		db.proofDiscouraged = make([]byte, sz)
+		db.usageDiscouraged = make([]byte, sz)
+	}
+}
+
+// EnsureContribCache pre-allocates contrib cache slices so parallel workers can write disjoint slots.
+func (db *Database) EnsureContribCache() {
+	if !db.contribCacheInit {
+		db.contribCacheInit = true
+		sz := int(db.NumStatements) + 1
+		db.contribList = make([]string, sz)
+		db.contribDateList = make([]string, sz)
+		db.reviserList = make([]string, sz)
+		db.reviseDateList = make([]string, sz)
+		db.shortenerList = make([]string, sz)
+		db.shortenDateList = make([]string, sz)
+		db.mostRecentDateList = make([]string, sz)
+		db.contribErrList = make([]byte, sz)
+	}
+}
+
+// CheckContribFast is a thread-safe fast path for VerifyMarkup (disjoint [stmtNum] slots only;
+// does not touch contribNorm/contribNormStmt). Returns ok=true when statement has no contrib warnings.
+func (db *Database) CheckContribFast(stmtNum StmtId, descrRaw string, dateCheck bool) (mostRecent string, defContrib, defReviser, ok bool) {
+	const (
+		contribMatch = "(Contributed by "
+		reviseMatch  = "(Revised by "
+		shortenMatch = "(Proof shortened by "
+	)
+	descr := descrRaw
+	if strings.IndexByte(descr, '\n') >= 0 {
+		b := []byte(descr)
+		for i := range b {
+			if b[i] == '\n' {
+				b[i] = ' '
+			}
+		}
+		descr = string(b)
+	}
+	descr = Edit(descr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+
+	extractField := func(tag string, last bool) (who, dt string, tagPos int, bad bool) {
+		if last {
+			tagPos = Rinstr(descr, tag)
+		} else {
+			tagPos = Instr(1, descr, tag)
+		}
+		if tagPos == 0 {
+			return "", "", 0, false
+		}
+		comma := Instr(tagPos+len(tag), descr, ",")
+		closeP := Instr(tagPos+len(tag), descr, ".)")
+		if comma == 0 || closeP == 0 || comma > closeP {
+			return "", "", tagPos, true
+		}
+		who = strings.Clone(Edit(Seg(descr, tagPos+len(tag), comma-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks))
+		dt = strings.Clone(Edit(Seg(descr, comma+1, closeP-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks))
+		return who, dt, tagPos, false
+	}
+
+	cWho, cDate, cStart, cErr := extractField(contribMatch, false)
+	rWho, rDate, rStart, rErr := extractField(reviseMatch, true)
+	sWho, sDate, sStart, sErr := extractField(shortenMatch, true)
+	errFlag := cErr || rErr || sErr
+
+	mostRecent = cDate
+	if CompareDates(mostRecent, rDate) == -1 {
+		mostRecent = rDate
+	}
+	if CompareDates(mostRecent, sDate) == -1 {
+		mostRecent = sDate
+	}
+
+	db.contribList[stmtNum] = cWho
+	db.contribDateList[stmtNum] = cDate
+	db.reviserList[stmtNum] = rWho
+	db.reviseDateList[stmtNum] = rDate
+	db.shortenerList[stmtNum] = sWho
+	db.shortenDateList[stmtNum] = sDate
+	db.mostRecentDateList[stmtNum] = mostRecent
+
+	defContrib = cWho == DefaultContributor
+	defReviser = rWho == DefaultContributor
+
+	if dateCheck {
+		stType := db.Statements[stmtNum].Type
+		lbl := db.StmtMeta[stmtNum].LabelName
+		if !(stType == StmtA && !strings.HasPrefix(lbl, "df-") && !strings.HasPrefix(lbl, "ax-")) {
+			if cStart == 0 {
+				errFlag = true
+			}
+			if !errFlag && Instr(cStart+1, descr, contribMatch) != 0 {
+				errFlag = true
+			}
+			if !errFlag && (strings.IndexByte(cWho, ',') >= 0 ||
+				strings.IndexByte(rWho, ',') >= 0 ||
+				strings.IndexByte(sWho, ',') >= 0) {
+				errFlag = true
+			}
+			badDate := func(dt string) bool {
+				if dt == "" {
+					return false
+				}
+				dd, mmm, yyyy, inv := ParseDate(dt)
+				return inv || BuildDate(dd, mmm, yyyy) != dt
+			}
+			if !errFlag && (badDate(cDate) || badDate(rDate) || badDate(sDate)) {
+				errFlag = true
+			}
+			if !errFlag && cDate != "" &&
+				((rDate != "" && CompareDates(cDate, rDate) != -1) ||
+					(sDate != "" && CompareDates(cDate, sDate) != -1)) {
+				errFlag = true
+			}
+			if !errFlag && rDate != "" && sDate != "" {
+				cmp := CompareDates(rDate, sDate)
+				if (rStart < sStart && cmp == 1) || (rStart > sStart && cmp == -1) {
+					errFlag = true
+				}
+			}
+		}
+	}
+	if errFlag {
+		db.contribErrList[stmtNum] = 2
+	} else {
+		db.contribErrList[stmtNum] = 1
+	}
+	return mostRecent, defContrib, defReviser, !errFlag
+}
+
 func (db *Database) GetContrib(stmtNum StmtId, mode byte, ioCtx *ConsoleIO) string {
 	const (
 		contribMatch = "(Contributed by "
@@ -1307,8 +1449,8 @@ func (db *Database) GetContrib(stmtNum StmtId, mode byte, ioCtx *ConsoleIO) stri
 			if comma == 0 || closeP == 0 || comma > closeP {
 				return "", "", tagPos, true
 			}
-			who = Edit(Seg(descr, tagPos+len(tag), comma-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
-			dt = Edit(Seg(descr, comma+1, closeP-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks)
+			who = strings.Clone(Edit(Seg(descr, tagPos+len(tag), comma-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks))
+			dt = strings.Clone(Edit(Seg(descr, comma+1, closeP-1), EditDiscardLeadingBlanks|EditDiscardTrailingBlanks))
 			return who, dt, tagPos, false
 		}
 

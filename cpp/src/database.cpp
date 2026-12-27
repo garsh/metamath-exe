@@ -701,6 +701,123 @@ void Database::getProofDate(StmtId stmtNum, std::string& date1, std::string& dat
   }
 }
 
+void Database::ensureMarkupCache() {
+  if (!markupCacheInit_) {
+    markupCacheInit_ = true;
+    if (proofDiscouragedMarkup.empty()) proofDiscouragedMarkup = kProofDiscouragedMarkup;
+    if (usageDiscouragedMarkup.empty()) usageDiscouragedMarkup = kUsageDiscouragedMarkup;
+    const std::size_t sz = static_cast<std::size_t>(numStatements) + 1;
+    commentSearched_.assign(sz, 0);
+    proofDiscouraged_.assign(sz, 0);
+    usageDiscouraged_.assign(sz, 0);
+  }
+}
+
+void Database::ensureContribCache() {
+  if (!contribCacheInit_) {
+    contribCacheInit_ = true;
+    const std::size_t sz = static_cast<std::size_t>(numStatements) + 1;
+    contribList_.assign(sz, "");
+    contribDateList_.assign(sz, "");
+    reviserList_.assign(sz, "");
+    reviseDateList_.assign(sz, "");
+    shortenerList_.assign(sz, "");
+    shortenDateList_.assign(sz, "");
+    mostRecentDateList_.assign(sz, "");
+    contribErrList_.assign(sz, 0);
+  }
+}
+
+bool Database::checkContribFast(StmtId stmtNum, std::string_view descrRaw, bool dateCheck,
+                                std::string& outMostRecent, bool& outDefaultContrib,
+                                bool& outDefaultReviser) {
+  static constexpr std::string_view kContribMatch = "(Contributed by ";
+  static constexpr std::string_view kReviseMatch = "(Revised by ";
+  static constexpr std::string_view kShortenMatch = "(Proof shortened by ";
+  const std::size_t idx = static_cast<std::size_t>(stmtNum);
+
+  std::string descr(descrRaw);
+  for (char& c : descr) {
+    if (c == '\n') c = ' ';
+  }
+  descr = edit(descr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
+                          EditFlags::kDiscardTrailingBlanks);
+
+  auto extractField = [&](std::string_view tag, std::string& who, std::string& dt,
+                          long& tagPos, bool last) -> bool {
+    who.clear();
+    dt.clear();
+    tagPos = last ? rinstr(descr, tag) : instr(1, descr, tag);
+    if (tagPos == 0) return false;
+    const long comma = instr(tagPos + static_cast<long>(tag.size()), descr, ",");
+    const long close = instr(tagPos + static_cast<long>(tag.size()), descr, ".)");
+    if (comma == 0 || close == 0 || comma > close) {
+      return true;  // malformed
+    }
+    who = edit(segView(descr, tagPos + static_cast<long>(tag.size()), comma - 1),
+               EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+    dt = edit(segView(descr, comma + 1, close - 1),
+              EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+    return false;
+  };
+
+  long cStart = 0, rStart = 0, sStart = 0;
+  std::string cWho, cDate, rWho, rDate, sWho, sDate;
+  bool err = false;
+  err |= extractField(kContribMatch, cWho, cDate, cStart, false);
+  err |= extractField(kReviseMatch, rWho, rDate, rStart, true);
+  err |= extractField(kShortenMatch, sWho, sDate, sStart, true);
+
+  std::string mostRecent = cDate;
+  if (compareDates(mostRecent, rDate) == -1) mostRecent = rDate;
+  if (compareDates(mostRecent, sDate) == -1) mostRecent = sDate;
+
+  contribList_[idx] = cWho;
+  contribDateList_[idx] = cDate;
+  reviserList_[idx] = rWho;
+  reviseDateList_[idx] = rDate;
+  shortenerList_[idx] = sWho;
+  shortenDateList_[idx] = sDate;
+  mostRecentDateList_[idx] = mostRecent;
+
+  outDefaultContrib = (cWho == kDefaultContributor);
+  outDefaultReviser = (rWho == kDefaultContributor);
+  outMostRecent = std::move(mostRecent);
+
+  if (dateCheck) {
+    const char stType = statements[idx].type;
+    const std::string& lbl = stmtMeta[idx].labelName;
+    if (!(stType == kStmtA && !startsWith(lbl, "df-") && !startsWith(lbl, "ax-"))) {
+      if (cStart == 0) err = true;
+      if (!err && instr(cStart + 1, descr, kContribMatch) != 0) err = true;
+      if (!err && (cWho.find(',') != std::string::npos ||
+                   rWho.find(',') != std::string::npos ||
+                   sWho.find(',') != std::string::npos)) {
+        err = true;
+      }
+      auto badDate = [](std::string_view dt) {
+        if (dt.empty()) return false;
+        long dd = 0, mmm = 0, yyyy = 0;
+        return parseDate(dt, dd, mmm, yyyy) || buildDate(dd, mmm, yyyy) != dt;
+      };
+      if (!err && (badDate(cDate) || badDate(rDate) || badDate(sDate))) err = true;
+      if (!err && !cDate.empty() &&
+          ((!rDate.empty() && compareDates(cDate, rDate) != -1) ||
+           (!sDate.empty() && compareDates(cDate, sDate) != -1))) {
+        err = true;
+      }
+      if (!err && !rDate.empty() && !sDate.empty()) {
+        const int cmp = compareDates(rDate, sDate);
+        if ((rStart < sStart && cmp == 1) || (rStart > sStart && cmp == -1)) err = true;
+      }
+    }
+    contribErrList_[idx] = err ? 2 : 1;
+  } else {
+    contribErrList_[idx] = err ? 2 : 1;
+  }
+  return !err;
+}
+
 std::string Database::getContrib(StmtId stmtNum, char mode, ConsoleIO& io) {
   static constexpr std::string_view kContribMatch = "(Contributed by ";
   static constexpr std::string_view kReviseMatch = "(Revised by ";

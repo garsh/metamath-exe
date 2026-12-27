@@ -103,6 +103,30 @@ constexpr std::array<std::string_view, 43> kBibKeywords = {{
     "STATEMENT",    "SUBSECTION",  "TABLE",
 }};
 
+struct BibKeywordBuckets {
+  std::array<uint8_t, 256> start{};
+  std::array<uint8_t, 256> count{};
+  std::array<uint8_t, 43> indices{};
+  constexpr BibKeywordBuckets() {
+    std::array<uint8_t, 256> freq{};
+    for (std::size_t i = 0; i < kBibKeywords.size(); ++i) {
+      ++freq[static_cast<unsigned char>(kBibKeywords[i][0])];
+    }
+    uint8_t pos = 0;
+    for (std::size_t c = 0; c < 256; ++c) {
+      start[c] = pos;
+      pos = static_cast<uint8_t>(pos + freq[c]);
+    }
+    std::array<uint8_t, 256> cur = start;
+    for (std::size_t i = 0; i < kBibKeywords.size(); ++i) {
+      const unsigned char ch = static_cast<unsigned char>(kBibKeywords[i][0]);
+      indices[cur[ch]++] = static_cast<uint8_t>(i);
+      ++count[ch];
+    }
+  }
+};
+constexpr BibKeywordBuckets kBibKeywordBuckets{};
+
 // Precomputed RGB reference table matching PARTITIONS=28 in src/mmwtex.c.
 constexpr int kSpectrumPartitions = 28;
 constexpr std::array<double, kSpectrumPartitions + 1> kRedRef = {{
@@ -219,6 +243,9 @@ void TexHtmlRenderer::eraseTexDefs() {
   texDefs_.clear();
   htmlDefs_.clear();
   altHtmlDefs_.clear();
+  texDefsByTok_.clear();
+  htmlDefsByTok_.clear();
+  altHtmlDefsByTok_.clear();
 
   htmlTitle.clear();
   htmlTitleAbbr.clear();
@@ -589,14 +616,9 @@ int TexHtmlRenderer::readTexDefs(bool errorsOnly, bool gifCheck) {
 
   // Look up extended database start label.
   if (!extHtmlLabel.empty()) {
-    StmtId found = totalStmts + 1;
-    for (StmtId i = 1; i <= totalStmts; ++i) {
-      if (db_.stmtMeta[static_cast<std::size_t>(i)].labelName == extHtmlLabel) {
-        found = i;
-        break;
-      }
-    }
-    if (found > totalStmts) {
+    StmtId found = db_.lookupAnyLabel(extHtmlLabel);
+    if (found < 1) {
+      found = totalStmts + 1;
       io_.printLongLine(
           "?Warning: There is no statement with label \"" + extHtmlLabel +
               "\" (specified by exthtmllabel in the database source $t comment).  "
@@ -662,11 +684,33 @@ int TexHtmlRenderer::readTexDefs(bool errorsOnly, bool gifCheck) {
     extHtmlTitleAbbr = extractUpperAbbr(extHtmlTitle) + " Home";
   }
 
+  // Build O(1) TokenId -> definition views for active $t maps.
+  const auto buildByTok = [&](const FlatHashMap<std::string, std::string>& defs,
+                              std::vector<std::string_view>& out) {
+    out.assign(static_cast<std::size_t>(db_.numMathTokens), std::string_view{});
+    for (TokenId tid = 0; tid < db_.numMathTokens; ++tid) {
+      const auto it = defs.find(db_.mathTokens[static_cast<std::size_t>(tid)].tokenName);
+      if (it != defs.end()) {
+        out[static_cast<std::size_t>(tid)] = it->second;
+      }
+    }
+  };
+  if (!htmlFlag) {
+    buildByTok(texDefs_, texDefsByTok_);
+  } else if (altHtmlFlag) {
+    buildByTok(altHtmlDefs_, altHtmlDefsByTok_);
+  } else {
+    buildByTok(htmlDefs_, htmlDefsByTok_);
+  }
+
   texDefsRead = true;
   return warningFound ? 1 : 0;
 }
 
 std::string TexHtmlRenderer::asciiToTt(std::string_view s) const {
+  if (htmlFlag && s.find_first_of("<>\"") == std::string_view::npos) {
+    return std::string(s);
+  }
   std::string out;
   out.reserve(s.size() + s.size() / 4);
   if (!htmlFlag) {
@@ -789,6 +833,17 @@ std::string_view TexHtmlRenderer::tokenToTexView(std::string_view mtoken, StmtId
   }
   if (!htmlFlag) fallback.push_back('}');
   return fallback;
+}
+
+std::string_view TexHtmlRenderer::tokenIdToTexView(TokenId tokId, StmtId statemNum,
+                                                    std::string& fallback) {
+  const auto& byTok = activeDefsByTok();
+  if (tokId >= 0 && static_cast<std::size_t>(tokId) < byTok.size()) {
+    const std::string_view v = byTok[static_cast<std::size_t>(tokId)];
+    if (v.data() != nullptr) return v;
+  }
+  return tokenToTexView(db_.mathTokens[static_cast<std::size_t>(tokId)].tokenName,
+                        statemNum, fallback);
 }
 
 std::string TexHtmlRenderer::tokenToTex(std::string_view mtoken, StmtId statemNum) {
@@ -1172,6 +1227,92 @@ void TexHtmlRenderer::printTexHeader(bool texHeaderFlag) {
   std::fwrite(io_.printString.data(), 1, io_.printString.size(), texFilePtr);
   io_.printString.clear();
   io_.outputToString = false;
+}
+
+bool TexHtmlRenderer::fastCheckTexComment(std::string_view cmt) const {
+  if (!texDefsRead || !htmlFlag) return false;
+  // Conservatively replay serially on HTML tags, comments with "$)", or anything unusual.
+  if (cmt.find('<') != std::string_view::npos ||
+      cmt.find("$)") != std::string_view::npos ||
+      cmt.find(kDollarSubst) != std::string_view::npos) {
+    return false;
+  }
+  const auto& defs = activeDefs();
+  const std::size_t n = cmt.size();
+  bool inMath = false;
+  std::size_t i = 0;
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(cmt[i]);
+    if (inMath) {
+      if (c == '`') {
+        if (i + 1 < n && cmt[i + 1] == '`') {
+          // Escaped backtick inside math — let exact path handle tokenization.
+          return false;
+        }
+        inMath = false;
+        ++i;
+        continue;
+      }
+      // Skip whitespace matching TexDefWhiteSpaceLen.
+      while (i < n && std::isspace(static_cast<unsigned char>(cmt[i]))) ++i;
+      if (i >= n) break;
+      if (cmt[i] == '`') continue;
+      // Read token matching TexDefTokenLen / standard whitespace-delimited token.
+      const std::size_t tokStart = i;
+      while (i < n && !std::isspace(static_cast<unsigned char>(cmt[i])) && cmt[i] != '`') ++i;
+      const std::string_view tok(cmt.data() + tokStart, i - tokStart);
+      if (defs.find(tok) == defs.end()) return false;
+      continue;
+    }
+    if (c == '`') {
+      if (i + 1 < n && cmt[i + 1] == '`') {
+        i += 2;
+        continue;
+      }
+      inMath = true;
+      ++i;
+      continue;
+    }
+    if (c == '[') {
+      if (i + 1 < n && cmt[i + 1] == '[') {
+        i += 2;
+        continue;
+      }
+      const std::size_t closeBr = cmt.find(']', i + 1);
+      if (closeBr != std::string_view::npos) {
+        const std::string_view inside = cmt.substr(i, closeBr - i + 1);
+        if (inside.find_first_of(" \n\r\t\f") == std::string_view::npos) {
+          i = closeBr + 1;
+          continue;
+        }
+      }
+      ++i;
+      continue;
+    }
+    if (c == '~') {
+      if (i + 1 < n && cmt[i + 1] == '~') {
+        i += 2;
+        continue;
+      }
+      ++i;
+      while (i < n && std::isspace(static_cast<unsigned char>(cmt[i]))) ++i;
+      const std::size_t lStart = i;
+      while (i < n && !std::isspace(static_cast<unsigned char>(cmt[i]))) {
+        if (cmt[i] == '~' || cmt[i] == '`') return false;
+        ++i;
+      }
+      const std::string_view lbl(cmt.data() + lStart, i - lStart);
+      if (lbl.empty()) return false;
+      if (lbl.find_first_of("<>\"_&[") != std::string_view::npos) return false;
+      if (startsWith(lbl, "http://") || startsWith(lbl, "https://") || startsWith(lbl, "mm")) {
+        continue;
+      }
+      if (db_.lookupLabel(lbl) < 0) return false;
+      continue;
+    }
+    ++i;
+  }
+  return !inMath;
 }
 
 bool TexHtmlRenderer::printTexComment(std::string_view commentPtr, bool htmlCenterFlag,
@@ -1792,7 +1933,7 @@ bool TexHtmlRenderer::printTexComment(std::string_view commentPtr, bool htmlCent
       if (mode == 0) break;
 
       if (mode == 'n') {
-        outputLine.append(content);
+        if (!errorsOnly) outputLine.append(content);
       } else if (mode == 'l') {
         if (!processLabels) io_.bug(2345);
         std::string labelTrim =
@@ -1812,22 +1953,24 @@ bool TexHtmlRenderer::printTexComment(std::string_view commentPtr, bool htmlCent
 
         if (startsWith(tmpStr, "http://") || startsWith(tmpStr, "https://") ||
             startsWith(tmpStr, "mm")) {
-          if (htmlFlag) {
-            outputLine.append("<A HREF=\"");
-            outputLine.append(tmpStr);
-            outputLine.append("\">");
-            outputLine.append(tmpStr);
-            outputLine.append("</A>");
-            outputLine.append(lastLabelPink);
-          } else {
-            const std::size_t tildeEsc = tmpStr.find("\\char`\\~");
-            if (tildeEsc != std::string::npos) {
-              tmpStr.erase(tildeEsc, 7);  // keep trailing '~'
+          if (!errorsOnly) {
+            if (htmlFlag) {
+              outputLine.append("<A HREF=\"");
+              outputLine.append(tmpStr);
+              outputLine.append("\">");
+              outputLine.append(tmpStr);
+              outputLine.append("</A>");
+              outputLine.append(lastLabelPink);
+            } else {
+              const std::size_t tildeEsc = tmpStr.find("\\char`\\~");
+              if (tildeEsc != std::string::npos) {
+                tmpStr.erase(tildeEsc, 7);  // keep trailing '~'
+              }
+              outputLine.append("\\url{");
+              outputLine.append(tmpStr);
+              outputLine.push_back('}');
+              outputLine.append(lastLabelPink);
             }
-            outputLine.append("\\url{");
-            outputLine.append(tmpStr);
-            outputLine.push_back('}');
-            outputLine.append(lastLabelPink);
           }
         } else {
           const StmtId lblStmt = db_.lookupLabel(tmpStr);
@@ -1841,96 +1984,102 @@ bool TexHtmlRenderer::printTexComment(std::string_view commentPtr, bool htmlCent
             io_.outputToString = true;
             returnVal = true;
           }
-          if (!htmlFlag) {
-            outputLine.append("{\\tt ");
-            outputLine.append(tmpStr);
-            outputLine.push_back('}');
-          } else {
-            lastLabelPink.clear();
-            if (addColoredLabelNumber) {
-              lastLabelPink = pinkHTML(lblStmt);
-            }
-            if (lblStmt < 0) {
-              outputLine.append("<FONT COLOR=blue >");
+          if (!errorsOnly) {
+            if (!htmlFlag) {
+              outputLine.append("{\\tt ");
               outputLine.append(tmpStr);
-              outputLine.append("</FONT>");
-              outputLine.append(lastLabelPink);
+              outputLine.push_back('}');
             } else {
-              outputLine.append("<A HREF=\"");
-              outputLine.append(tmpStr);
-              outputLine.append(".html\">");
-              outputLine.append(tmpStr);
-              outputLine.append("</A>");
-              outputLine.append(lastLabelPink);
+              lastLabelPink.clear();
+              if (addColoredLabelNumber) {
+                lastLabelPink = pinkHTML(lblStmt);
+              }
+              if (lblStmt < 0) {
+                outputLine.append("<FONT COLOR=blue >");
+                outputLine.append(tmpStr);
+                outputLine.append("</FONT>");
+                outputLine.append(lastLabelPink);
+              } else {
+                outputLine.append("<A HREF=\"");
+                outputLine.append(tmpStr);
+                outputLine.append(".html\">");
+                outputLine.append(tmpStr);
+                outputLine.append("</A>");
+                outputLine.append(lastLabelPink);
+              }
             }
           }
         }
       } else if (mode == 'm') {
         if (!processSymbols) io_.bug(2346);
         std::string texMath = asciiMathToTex(content, showStatement);
-        if (!htmlFlag) {
-          outputLine.push_back('$');
-          outputLine.append(edit(texMath, EditFlags::kDiscardTrailingBlanks));
-          outputLine.push_back('$');
-        } else {
-          texMath = edit(texMath, EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
-          if (altHtmlFlag) {
-            outputLine.append("<SPAN ");
-            outputLine.append(htmlFont);
-            outputLine.push_back('>');
-            outputLine.append(texMath);
-            outputLine.append("</SPAN>");
+        if (!errorsOnly) {
+          if (!htmlFlag) {
+            outputLine.push_back('$');
+            outputLine.append(edit(texMath, EditFlags::kDiscardTrailingBlanks));
+            outputLine.push_back('$');
           } else {
-            outputLine.append(texMath);
+            texMath = edit(texMath, EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks);
+            if (altHtmlFlag) {
+              outputLine.append("<SPAN ");
+              outputLine.append(htmlFont);
+              outputLine.push_back('>');
+              outputLine.append(texMath);
+              outputLine.append("</SPAN>");
+            } else {
+              outputLine.append(texMath);
+            }
           }
         }
       }
     }
 
-    outputLine = edit(outputLine, EditFlags::kDiscardTrailingBlanks);
-
-    if (htmlFlag) {
-      if (outputLine.empty() && !preformattedMode && convertToHtml) {
-        outputLine = "<P STYLE=\"margin-bottom:0em\">";
-      }
-      if (convertToHtml) {
-        if (replaceFirstFrom(outputLine, 0, "<HTML>", "")) {
-          preformattedMode = true;
-        }
-        if (replaceFirstFrom(outputLine, 0, "</HTML>", "")) {
-          preformattedMode = false;
-        }
-      }
-    } else {
-      replaceAllInPlace(outputLine, "<PRE>", "\\begin{verbatim} ");
-      replaceAllInPlace(outputLine, "</PRE>", "\\end{verbatim} ");
-      replaceAllInPlace(outputLine, "<HTML>", "");
-      replaceAllInPlace(outputLine, "</HTML>", "");
-    }
-
-    const long saveScreenWidth = io_.screenWidth;
-    if (preformattedMode) io_.screenWidth = 50000;
     if (!errorsOnly) {
+      outputLine = edit(outputLine, EditFlags::kDiscardTrailingBlanks);
+
+      if (htmlFlag) {
+        if (outputLine.empty() && !preformattedMode && convertToHtml) {
+          outputLine = "<P STYLE=\"margin-bottom:0em\">";
+        }
+        if (convertToHtml) {
+          if (replaceFirstFrom(outputLine, 0, "<HTML>", "")) {
+            preformattedMode = true;
+          }
+          if (replaceFirstFrom(outputLine, 0, "</HTML>", "")) {
+            preformattedMode = false;
+          }
+        }
+      } else {
+        replaceAllInPlace(outputLine, "<PRE>", "\\begin{verbatim} ");
+        replaceAllInPlace(outputLine, "</PRE>", "\\end{verbatim} ");
+        replaceAllInPlace(outputLine, "<HTML>", "");
+        replaceAllInPlace(outputLine, "</HTML>", "");
+      }
+
+      const long saveScreenWidth = io_.screenWidth;
+      if (preformattedMode) io_.screenWidth = 50000;
       io_.printLongLine(outputLine, "", htmlFlag ? "\"" : "\\");
+      io_.screenWidth = saveScreenWidth;
     }
-    io_.screenWidth = saveScreenWidth;
 
     if (lastLineFlag) break;
   }
 
-  if (htmlFlag) {
-    if (convertToHtml) {
-      io_.printRaw("\n");
-    } else if (!io_.printString.empty()) {
-      const std::size_t n = io_.printString.size();
-      if (io_.printString[n - 1] != '\n') {
+  if (!errorsOnly) {
+    if (htmlFlag) {
+      if (convertToHtml) {
         io_.printRaw("\n");
-      } else if (n > 1 && io_.printString[n - 2] == '\n') {
-        io_.printString.pop_back();
+      } else if (!io_.printString.empty()) {
+        const std::size_t n = io_.printString.size();
+        if (io_.printString[n - 1] != '\n') {
+          io_.printRaw("\n");
+        } else if (n > 1 && io_.printString[n - 2] == '\n') {
+          io_.printString.pop_back();
+        }
       }
+    } else if (oldTexFlag) {
+      io_.printRaw("\n");
     }
-  } else if (oldTexFlag) {
-    io_.printRaw("\n");
   }
 
   io_.outputToString = false;
@@ -2710,6 +2859,10 @@ bool TexHtmlRenderer::getSectionHeadings(StmtId stmt,
   }
 
   bool errorFound = false;
+  if (labelArea.find("$(") == std::string_view::npos) {
+    io_.outputToString = saveOutputToString;
+    return false;
+  }
   long scanPos = 0;
 
   auto extractLevel = [&](std::string_view decor, std::string_view pat1, std::string_view pat2,
@@ -2822,12 +2975,15 @@ std::string TexHtmlRenderer::spectrumToRGB(long color, long maxColor) const {
     io_.bug(2323);
   }
 
-  char buf[8];
-  const int written = std::snprintf(buf, sizeof(buf), "%02X%02X%02X",
-                                    static_cast<unsigned int>(red),
-                                    static_cast<unsigned int>(green),
-                                    static_cast<unsigned int>(blue));
-  if (written != 6) io_.bug(2324);
+  static constexpr char kHexDigits[16] = {
+      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
+  char buf[6];
+  buf[0] = kHexDigits[(red >> 4) & 0xF];
+  buf[1] = kHexDigits[red & 0xF];
+  buf[2] = kHexDigits[(green >> 4) & 0xF];
+  buf[3] = kHexDigits[green & 0xF];
+  buf[4] = kHexDigits[(blue >> 4) & 0xF];
+  buf[5] = kHexDigits[blue & 0xF];
   return std::string(buf, 6);
 }
 
@@ -2845,7 +3001,7 @@ std::string TexHtmlRenderer::getTexLongMath(std::span<const TokenId> mathString,
 
   std::string fallbackTex;
   for (std::size_t pos = 0; pos < mathString.size(); ++pos) {
-    const std::string_view tex = tokenToTexView(tokAt(pos), statemNum, fallbackTex);
+    const std::string_view tex = tokenIdToTexView(mathString[pos], statemNum, fallbackTex);
     if (!htmlFlag) {
       const bool alphnew = !tex.empty() &&
                            std::isalpha(static_cast<unsigned char>(tex[0])) != 0;
@@ -3094,12 +3250,18 @@ int TexHtmlRenderer::writeBibliography(const std::string& bibFile,
           continue;
         }
 
-        // Backtrack to rightmost bibliography keyword.
+        // Backtrack to rightmost bibliography keyword using first-byte bucket table.
         std::size_t kwPos = std::string::npos;
         const std::string_view uv(upper);
         for (std::size_t k = openBr; k-- > 0;) {
-          for (std::string_view kw : kBibKeywords) {
-            if (uv.substr(k, kw.size()) == kw) {
+          const unsigned char ch = static_cast<unsigned char>(uv[k]);
+          const uint8_t cnt = kBibKeywordBuckets.count[ch];
+          if (cnt == 0) continue;
+          const uint8_t stIdx = kBibKeywordBuckets.start[ch];
+          const std::string_view tail = uv.substr(k);
+          for (uint8_t bi = 0; bi < cnt; ++bi) {
+            const std::string_view kw = kBibKeywords[kBibKeywordBuckets.indices[stIdx + bi]];
+            if (startsWith(tail, kw)) {
               kwPos = k;
               break;
             }
@@ -3131,6 +3293,10 @@ int TexHtmlRenderer::writeBibliography(const std::string& bibFile,
           io_.print("?Warning: No page number after [<author>] bib ref in \"%s\".\n",
                     label.c_str());
           warnFlag = 1;
+          bScan = openBr + 1;
+          continue;
+        }
+        if (errorsOnly) {
           bScan = openBr + 1;
           continue;
         }
@@ -3210,22 +3376,22 @@ int TexHtmlRenderer::writeBibliography(const std::string& bibFile,
 
     if (!errorsOnly) {
       io_.print("%ld references were processed.\n", static_cast<long>(entries.size()));
-    }
 
-    std::sort(entries.begin(), entries.end());
+      std::sort(entries.begin(), entries.end());
 
-    // Combine duplicate references sharing the same key before "|||".
-    std::string prevKey;
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-      const std::size_t sep1 = entries[i].find("|||");
-      const std::string curKey = entries[i].substr(0, sep1);
-      if (i > 0 && curKey == prevKey) {
-        const std::size_t sep2 = entries[i].find("&&&", sep1);
-        const std::string href = entries[i].substr(sep1 + 3, sep2 - (sep1 + 3));
-        entries[i] = entries[i - 1] + " &nbsp;" + href;
-        entries[i - 1].clear();
+      // Combine duplicate references sharing the same key before "|||".
+      std::string prevKey;
+      for (std::size_t i = 0; i < entries.size(); ++i) {
+        const std::size_t sep1 = entries[i].find("|||");
+        const std::string curKey = entries[i].substr(0, sep1);
+        if (i > 0 && curKey == prevKey) {
+          const std::size_t sep2 = entries[i].find("&&&", sep1);
+          const std::string href = entries[i].substr(sep1 + 3, sep2 - (sep1 + 3));
+          entries[i] = entries[i - 1] + " &nbsp;" + href;
+          entries[i - 1].clear();
+        }
+        prevKey = curKey;
       }
-      prevKey = curKey;
     }
 
     if (fileCheck && !errorsOnly) {
