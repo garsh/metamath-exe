@@ -484,11 +484,14 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
       io_.printLongLine("Its mandatory disjoint variable pairs are:  " + dStr, "  ", " ");
     }
 
-    if (type == kStmtP && !meta.optHypList.empty() && !texFlag) {
-      io_.printLongLine(
-          "Its optional hypotheses are:  " +
-              db_.cvtRToString(meta.optHypList, false, 0, io_),
-          "      ", " ");
+    if (type == kStmtP && !texFlag) {
+      const auto optHyps = db_.getOptHypList(showStmt);
+      if (!optHyps.empty()) {
+        io_.printLongLine(
+            "Its optional hypotheses are:  " +
+                db_.cvtRToString(optHyps, false, 0, io_),
+            "      ", " ");
+      }
     }
 
     if (type == kStmtP && !meta.optDisjVarsA.empty() && !texFlag) {
@@ -534,10 +537,13 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
       if (rv.empty()) rv = "(None)";
       io_.printLongLine("The statement and its hypotheses require the variables:  " + rv,
                         "      ", " ");
-      if (type == kStmtP && !meta.optVarList.empty()) {
-        io_.printLongLine("These additional variables are allowed in its proof:  " +
-                              db_.cvtMToString(meta.optVarList),
-                          "      ", " ");
+      if (type == kStmtP) {
+        const auto optVars = db_.getOptVarList(showStmt);
+        if (!optVars.empty()) {
+          io_.printLongLine("These additional variables are allowed in its proof:  " +
+                                db_.cvtMToString(optVars),
+                            "      ", " ");
+        }
       }
       io_.printLongLine("The variables it contains are:  " + rv, "      ", " ");
     }
@@ -713,8 +719,8 @@ std::string Commands::htmlDummyVars(StmtId showStmt) {
   const StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(showStmt)];
   const auto& optDVA = meta.optDisjVarsA;
   const auto& optDVB = meta.optDisjVarsB;
-  const auto& optHyps = meta.optHypList;
   if (optDVA.empty()) return {};
+  const auto optHyps = db_.getOptHypList(showStmt);
 
   parser_.parseProof(showStmt);
   const auto& pf = db_.wrkProof.proofString;
@@ -2341,11 +2347,11 @@ void Commands::writeExtractedSource(std::string_view extractLabelList,
     if (!extractNeeded[static_cast<std::size_t>(stmt)] || (t != kStmtA && t != kStmtP)) continue;
     const StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(stmt)];
     for (StmtId h : db_.reqHypSpan(stmt)) extractNeeded[static_cast<std::size_t>(h)] = 1;
-    for (StmtId h : meta.optHypList) extractNeeded[static_cast<std::size_t>(h)] = 1;
+    for (StmtId h : db_.getOptHypList(stmt)) extractNeeded[static_cast<std::size_t>(h)] = 1;
     for (TokenId v : db_.reqVarSpan(stmt)) {
       extractNeeded[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(v)].statement)] = 1;
     }
-    for (TokenId v : meta.optVarList) {
+    for (TokenId v : db_.getOptVarList(stmt)) {
       extractNeeded[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(v)].statement)] = 1;
     }
     for (StmtId d : meta.reqDisjVarsStmt) extractNeeded[static_cast<std::size_t>(d)] = 1;
@@ -3319,10 +3325,7 @@ StmtId Commands::getStatementNum(std::string_view stmtName, StmtId startStmt,
     if (efOnlyForMaxStmt) {
       if (maxStmt > db_.numStatements) io_.bug(247);
       if (typ == kStmtE || typ == kStmtF) {
-        const auto req = db_.reqHypSpan(maxStmt);
-        const auto& opt = db_.stmtMeta[static_cast<std::size_t>(maxStmt)].optHypList;
-        if (std::find(req.begin(), req.end(), stmt) == req.end() &&
-            std::find(opt.begin(), opt.end(), stmt) == opt.end()) {
+        if (!db_.isReqHyp(maxStmt, stmt) && !db_.isOptHyp(maxStmt, stmt)) {
           return true;
         }
       }

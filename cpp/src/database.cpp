@@ -30,8 +30,11 @@ void Database::clear() {
   dummyVarBase = 0;
   dummyVars = 0;
 
-  assertionLabelMap.clear();
+  hasDuplicateLabels = false;
+  dupAssertionLabelMap.clear();
   allLabelMap.clear();
+  allFStmts.clear();
+  allVDecls.clear();
   mathTokenFirst.clear();
   mathTokenMulti.clear();
   maxSymbolLen = 0;
@@ -213,8 +216,14 @@ void Database::declareDummyVars(TokenId numNewVars) {
 }
 
 StmtId Database::lookupLabel(std::string_view label) const noexcept {
-  auto it = assertionLabelMap.find(label);
-  return it == assertionLabelMap.end() ? -1 : it->second;
+  if (hasDuplicateLabels) {
+    auto dit = dupAssertionLabelMap.find(label);
+    if (dit != dupAssertionLabelMap.end()) return dit->second;
+  }
+  auto it = allLabelMap.find(label);
+  if (it == allLabelMap.end()) return -1;
+  const char t = statements[static_cast<std::size_t>(it->second)].type;
+  return (t == kStmtA || t == kStmtP) ? it->second : -1;
 }
 
 StmtId Database::lookupAnyLabel(std::string_view label) const noexcept {
@@ -224,6 +233,38 @@ StmtId Database::lookupAnyLabel(std::string_view label) const noexcept {
 
 bool Database::hasAnyLabel(std::string_view label) const noexcept {
   return allLabelMap.find(label) != allLabelMap.end();
+}
+
+std::vector<StmtId> Database::getOptHypList(StmtId stmt) const {
+  std::vector<StmtId> out;
+  if (stmt < 1 || stmt > numStatements) return out;
+  const auto req = reqHypSpan(stmt);
+  for (StmtId h : allFStmts) {
+    if (h >= stmt) break;
+    if (!isStmtActiveAt(h, stmt)) continue;
+    if (!std::binary_search(req.begin(), req.end(), h)) {
+      out.push_back(h);
+    }
+  }
+  return out;
+}
+
+std::vector<TokenId> Database::getOptVarList(StmtId stmt) const {
+  std::vector<TokenId> out;
+  if (stmt < 1 || stmt > numStatements) return out;
+  const auto req = reqVarSpan(stmt);
+  for (const auto& vd : allVDecls) {
+    if (vd.declStmt >= stmt) break;
+    if (vd.beginScopeStmt != 0) {
+      const StmtId endScope =
+          statements[static_cast<std::size_t>(vd.beginScopeStmt)].endScopeStmt;
+      if (endScope != 0 && stmt >= endScope) continue;
+    }
+    if (std::find(req.begin(), req.end(), vd.tokenNum) != req.end()) continue;
+    if (std::find(out.begin(), out.end(), vd.tokenNum) != out.end()) continue;
+    out.push_back(vd.tokenNum);
+  }
+  return out;
 }
 
 bool Database::matchesLabelList(std::string_view testString, std::string_view pattern,

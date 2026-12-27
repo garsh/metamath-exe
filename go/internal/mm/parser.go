@@ -312,14 +312,11 @@ func (p *Parser) GetNextInclusion(fileBuf string, startOffset int) InclusionInfo
 	n := len(fileBuf)
 
 	for {
+		idx := -1
 		if pos < n {
-			pos += RawWhiteSpaceLen(fileBuf[pos:])
+			idx = strings.IndexByte(fileBuf[pos:], '$')
 		}
-		j := 0
-		if pos < n {
-			j = RawTokenLen(fileBuf[pos:])
-		}
-		if j == 0 {
+		if idx < 0 {
 			if lookForEnd {
 				info.CmdType = 'E'
 				info.EndPos1 = 0
@@ -331,9 +328,14 @@ func (p *Parser) GetNextInclusion(fileBuf string, startOffset int) InclusionInfo
 			}
 			return info
 		}
-
-		if fileBuf[pos] != '$' {
-			pos += j
+		pos += idx
+		if pos > 0 && !isAsciiSpace(fileBuf[pos-1]) {
+			pos++
+			continue
+		}
+		j := RawTokenLen(fileBuf[pos:])
+		if j == 0 {
+			pos++
 			continue
 		}
 
@@ -866,8 +868,10 @@ func (p *Parser) ParseKeywords() {
 }
 
 func (p *Parser) ParseLabels() {
-	p.db.AllLabelMap = make(map[string]StmtId, p.db.NumStatements)
-	p.db.AssertionLabelMap = make(map[string]StmtId, p.db.NumStatements)
+	estAll := int(p.db.NumStatements)/2 + 16
+	p.db.AllLabelMap = make(map[string]StmtId, estAll)
+	p.db.DupAssertionLabelMap = make(map[string]StmtId)
+	p.db.HasDuplicateLabels = false
 
 	buf := p.db.SourceBuf
 	for stmt := StmtId(1); stmt <= p.db.NumStatements; stmt++ {
@@ -892,16 +896,20 @@ func (p *Parser) ParseLabels() {
 			}
 			label := sec[pos : pos+tlen]
 			meta.LabelName = label
-			if _, exists := p.db.AllLabelMap[label]; exists {
+			if prev, exists := p.db.AllLabelMap[label]; exists {
+				p.db.HasDuplicateLabels = true
 				p.SourceError(meta.LabelSection.Offset+pos, tlen, stmt,
 					"This label is declared more than once.  All labels must be unique.", false, "")
+				if stmtType == StmtA || stmtType == StmtP {
+					pt := p.db.Statements[prev].Type
+					if pt != StmtA && pt != StmtP {
+						if _, dexists := p.db.DupAssertionLabelMap[label]; !dexists {
+							p.db.DupAssertionLabelMap[label] = stmt
+						}
+					}
+				}
 			} else {
 				p.db.AllLabelMap[label] = stmt
-			}
-			if stmtType == StmtA || stmtType == StmtP {
-				if _, exists := p.db.AssertionLabelMap[label]; !exists {
-					p.db.AssertionLabelMap[label] = stmt
-				}
 			}
 
 			pos += tlen
@@ -1060,8 +1068,34 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 		varStackIdx[i] = -1
 	}
 
-	var wrkMath, reqVars, optVars, reqDisjA, reqDisjB, optDisjA, optDisjB []TokenId
-	var reqHyps, optHyps, reqDisjStmt, optDisjStmt []StmtId
+	type activeFEntry struct {
+		varTok   TokenId
+		prevStmt StmtId
+		scope    int32
+	}
+	activeFForVar := make([]StmtId, int(p.db.NumMathTokens)+128)
+	var activeFEntries []activeFEntry
+	malformedActiveFCount := 0
+
+	var singleCharTok [128]TokenId
+	for i := range singleCharTok {
+		singleCharTok[i] = -1
+	}
+	noMultiToks := len(p.db.MathTokenMulti) == 0
+	if noMultiToks {
+		for tid := TokenId(0); tid < p.db.NumMathTokens; tid++ {
+			nm := p.db.MathTokens[tid].TokenName
+			if len(nm) == 1 && nm[0] < 128 {
+				singleCharTok[nm[0]] = tid
+			}
+		}
+	}
+
+	p.db.AllFStmts = nil
+	p.db.AllVDecls = nil
+
+	var wrkMath, reqVars, reqDisjA, reqDisjB, optDisjA, optDisjB []TokenId
+	var reqHyps, reqFHyps, optHyps, reqDisjStmt, optDisjStmt []StmtId
 
 	// Pre-size pools conservatively to reduce growth copies on large databases.
 	if p.db.NumStatements > 1000 {
@@ -1122,6 +1156,15 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 			for len(activeFHyps) > 0 && activeFHyps[len(activeFHyps)-1].scope >= p.db.CurrentScope {
 				activeFHyps = activeFHyps[:len(activeFHyps)-1]
 			}
+			for len(activeFEntries) > 0 && activeFEntries[len(activeFEntries)-1].scope >= p.db.CurrentScope {
+				fe := activeFEntries[len(activeFEntries)-1]
+				activeFEntries = activeFEntries[:len(activeFEntries)-1]
+				if fe.varTok < 0 {
+					malformedActiveFCount--
+				} else if int(fe.varTok) < len(activeFForVar) {
+					activeFForVar[fe.varTok] = fe.prevStmt
+				}
+			}
 			for len(activeDisjs) > 0 && activeDisjs[len(activeDisjs)-1].scope >= p.db.CurrentScope {
 				activeDisjs = activeDisjs[:len(activeDisjs)-1]
 			}
@@ -1177,6 +1220,11 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 					varStackIdx[tid] = int32(len(activeVars))
 					tok.Tmp = int32(len(activeVars))
 					activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
+					p.db.AllVDecls = append(p.db.AllVDecls, VarDeclEntry{
+						TokenNum:       tid,
+						DeclStmt:       stmt,
+						BeginScopeStmt: beginScopeStmt,
+					})
 				} else {
 					activeConsts = append(activeConsts, activeSym{tid, p.db.CurrentScope, 0})
 				}
@@ -1197,49 +1245,82 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 				found := false
 
 				if origLen <= p.db.MaxSymbolLen && p.db.SymbolLenExists[origLen] != 0 {
-					if firstID, ok := p.db.MathTokenFirst[tokStr]; ok {
+					fastTid := TokenId(-1)
+					if noMultiToks && origLen == 1 && tokStr[0] < 128 {
+						fastTid = singleCharTok[tokStr[0]]
+					}
+					if fastTid >= 0 {
 						found = true
-						if multi, hasMulti := p.db.MathTokenMulti[firstID]; !hasMulti {
-							tid = firstID
-							if !p.db.MathTokens[tid].Active {
-								p.SourceError(meta.MathSection.Offset+pos, origLen, stmt,
-									"This math symbol is not active (i.e. was not declared in this scope).", false, "")
-								if len(activeVars) == 0 {
-									activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
-								}
-								p.db.MathTokens[tid].Tmp = 0
-								if int(tid) >= len(varStackIdx) {
-									grown := make([]int32, int(tid)+64)
-									for k := range grown {
-										grown[k] = -1
-									}
-									copy(grown, varStackIdx)
-									varStackIdx = grown
-								}
-								if varStackIdx[tid] < 0 {
-									varStackIdx[tid] = 0
-								}
+						tid = fastTid
+						if !p.db.MathTokens[tid].Active {
+							p.SourceError(meta.MathSection.Offset+pos, origLen, stmt,
+								"This math symbol is not active (i.e. was not declared in this scope).", false, "")
+							if len(activeVars) == 0 {
+								activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
 							}
-						} else {
-							maxScope := int32(-1)
-							for _, cand := range multi {
-								ct := &p.db.MathTokens[cand]
-								if ct.Active && ct.Scope > maxScope {
-									tid = cand
-									maxScope = ct.Scope
-									if maxScope == p.db.CurrentScope {
-										break
-									}
+							p.db.MathTokens[tid].Tmp = 0
+							if int(tid) >= len(varStackIdx) {
+								grown := make([]int32, int(tid)+64)
+								for k := range grown {
+									grown[k] = -1
 								}
+								copy(grown, varStackIdx)
+								varStackIdx = grown
 							}
-							if maxScope == -1 {
+							if varStackIdx[tid] < 0 {
+								varStackIdx[tid] = 0
+							}
+						}
+					} else if !noMultiToks || origLen != 1 || tokStr[0] >= 128 {
+						if firstID, ok := p.db.MathTokenFirst[tokStr]; ok {
+							found = true
+							var multi []TokenId
+							hasMulti := false
+							if !noMultiToks {
+								multi, hasMulti = p.db.MathTokenMulti[firstID]
+							}
+							if !hasMulti {
 								tid = firstID
-								p.SourceError(meta.MathSection.Offset+pos, origLen, stmt,
-									"This math symbol is not active (i.e. was not declared in this scope).", false, "")
-								if len(activeVars) == 0 {
-									activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
+								if !p.db.MathTokens[tid].Active {
+									p.SourceError(meta.MathSection.Offset+pos, origLen, stmt,
+										"This math symbol is not active (i.e. was not declared in this scope).", false, "")
+									if len(activeVars) == 0 {
+										activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
+									}
+									p.db.MathTokens[tid].Tmp = 0
+									if int(tid) >= len(varStackIdx) {
+										grown := make([]int32, int(tid)+64)
+										for k := range grown {
+											grown[k] = -1
+										}
+										copy(grown, varStackIdx)
+										varStackIdx = grown
+									}
+									if varStackIdx[tid] < 0 {
+										varStackIdx[tid] = 0
+									}
 								}
-								p.db.MathTokens[tid].Tmp = 0
+							} else {
+								maxScope := int32(-1)
+								for _, cand := range multi {
+									ct := &p.db.MathTokens[cand]
+									if ct.Active && ct.Scope > maxScope {
+										tid = cand
+										maxScope = ct.Scope
+										if maxScope == p.db.CurrentScope {
+											break
+										}
+									}
+								}
+								if maxScope == -1 {
+									tid = firstID
+									p.SourceError(meta.MathSection.Offset+pos, origLen, stmt,
+										"This math symbol is not active (i.e. was not declared in this scope).", false, "")
+									if len(activeVars) == 0 {
+										activeVars = append(activeVars, activeSym{tid, p.db.CurrentScope, 0})
+									}
+									p.db.MathTokens[tid].Tmp = 0
+								}
 							}
 						}
 					}
@@ -1371,6 +1452,28 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 			if stmtType == StmtE {
 				activeEHyps = append(activeEHyps, h)
 			} else {
+				p.db.AllFStmts = append(p.db.AllFStmts, stmt)
+				isSimpleF := len(mspan) == 2 &&
+					p.db.MathTokens[mspan[0]].TokenType == TokCon &&
+					p.db.MathTokens[mspan[1]].TokenType == TokVar
+				if isSimpleF {
+					v := mspan[1]
+					if int(v) >= len(activeFForVar) {
+						grown := make([]StmtId, int(v)+64)
+						copy(grown, activeFForVar)
+						activeFForVar = grown
+					}
+					if activeFForVar[v] == 0 {
+						activeFEntries = append(activeFEntries, activeFEntry{v, 0, p.db.CurrentScope})
+						activeFForVar[v] = stmt
+					} else {
+						malformedActiveFCount++
+						activeFEntries = append(activeFEntries, activeFEntry{-1, 0, p.db.CurrentScope})
+					}
+				} else {
+					malformedActiveFCount++
+					activeFEntries = append(activeFEntries, activeFEntry{-1, 0, p.db.CurrentScope})
+				}
 				activeFHyps = append(activeFHyps, h)
 			}
 		} else if stmtType == StmtA || stmtType == StmtP {
@@ -1401,59 +1504,78 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 			p.db.SetReqVarList(stmt, reqVars)
 
 			eCount := len(reqHyps)
-			for _, fh := range activeFHyps {
-				if len(fh.vars) == 0 {
-					reqHyps = append(reqHyps, fh.stmtNum)
-					continue
-				}
-				firstV := fh.vars[0]
-				reqFlag := activeVars[p.db.MathTokens[firstV].Tmp].tmpFlag
-				if reqFlag != 0 {
-					reqHyps = append(reqHyps, fh.stmtNum)
-					reqFlag = 1
-					activeVars[p.db.MathTokens[firstV].Tmp].tmpFlag = 1
-				} else {
-					optHyps = append(optHyps, fh.stmtNum)
-				}
-				for j := 1; j < len(fh.vars); j++ {
-					v := fh.vars[j]
-					sidx := p.db.MathTokens[v].Tmp
-					if activeVars[sidx].tmpFlag == 2 {
-						activeVars[sidx].tmpFlag = 1
+			fastSimpleF := malformedActiveFCount == 0 && undeclErrorCount == 0
+			if fastSimpleF {
+				reqFHyps = reqFHyps[:0]
+				for _, v := range reqVars {
+					fhStmt := StmtId(0)
+					if int(v) < len(activeFForVar) {
+						fhStmt = activeFForVar[v]
 					}
-					if reqFlag != activeVars[sidx].tmpFlag {
-						fspan := p.db.MathSpan(fh.stmtNum)
-						mpos := ElementIn(1, fspan, v)
-						idx := 0
-						if mpos > 0 {
-							idx = mpos - 1
+					if fhStmt != 0 {
+						reqFHyps = append(reqFHyps, fhStmt)
+						activeVars[p.db.MathTokens[v].Tmp].tmpFlag = 1
+					}
+				}
+				slices.Sort(reqFHyps)
+				reqHyps = append(reqHyps, reqFHyps...)
+			} else {
+				for _, fh := range activeFHyps {
+					if len(fh.vars) == 0 {
+						reqHyps = append(reqHyps, fh.stmtNum)
+						continue
+					}
+					firstV := fh.vars[0]
+					reqFlag := activeVars[p.db.MathTokens[firstV].Tmp].tmpFlag
+					if reqFlag != 0 {
+						reqHyps = append(reqHyps, fh.stmtNum)
+						reqFlag = 1
+						activeVars[p.db.MathTokens[firstV].Tmp].tmpFlag = 1
+					} else {
+						optHyps = append(optHyps, fh.stmtNum)
+					}
+					for j := 1; j < len(fh.vars); j++ {
+						v := fh.vars[j]
+						sidx := p.db.MathTokens[v].Tmp
+						if activeVars[sidx].tmpFlag == 2 {
+							activeVars[sidx].tmpFlag = 1
 						}
-						msg := "This variable occurs in statement " + FormatInt(int64(stmt)) +
-							" (label \"" + meta.LabelName + "\") or statement " + FormatInt(int64(stmt)) +
-							"'s \"$e\" hypotheses, whereas variable \"" + p.db.MathTokens[firstV].TokenName +
-							"\" does NOT occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
-						if reqFlag != 0 {
-							msg = "This variable does not occur in statement " + FormatInt(int64(stmt)) +
+						if reqFlag != activeVars[sidx].tmpFlag {
+							fspan := p.db.MathSpan(fh.stmtNum)
+							mpos := ElementIn(1, fspan, v)
+							idx := 0
+							if mpos > 0 {
+								idx = mpos - 1
+							}
+							msg := "This variable occurs in statement " + FormatInt(int64(stmt)) +
 								" (label \"" + meta.LabelName + "\") or statement " + FormatInt(int64(stmt)) +
 								"'s \"$e\" hypotheses, whereas variable \"" + p.db.MathTokens[firstV].TokenName +
-								"\" DOES occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
+								"\" does NOT occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
+							if reqFlag != 0 {
+								msg = "This variable does not occur in statement " + FormatInt(int64(stmt)) +
+									" (label \"" + meta.LabelName + "\") or statement " + FormatInt(int64(stmt)) +
+									"'s \"$e\" hypotheses, whereas variable \"" + p.db.MathTokens[firstV].TokenName +
+									"\" DOES occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
+							}
+							p.MathTokenError(idx, fspan, fh.stmtNum, msg)
+							break
 						}
-						p.MathTokenError(idx, fspan, fh.stmtNum, msg)
-						break
 					}
 				}
 			}
 
 			// Verify all vars in assertion appeared in some hypothesis.
-			for j, tid := range mspan {
-				if p.db.MathTokens[tid].TokenType == TokVar {
-					sidx := p.db.MathTokens[tid].Tmp
-					if activeVars[sidx].tmpFlag == 2 {
-						p.MathTokenError(j, mspan, stmt,
-							"This variable does not occur in any active \"$e\" or \"$f\" hypothesis.  "+
-								"All variables in \"$a\" and \"$p\" statements must appear in at least one such hypothesis.")
-						activeVars[sidx].tmpFlag = 1
-						st.HasVarWithoutHyp = true
+			if !fastSimpleF || len(reqFHyps) != len(reqVars) {
+				for j, tid := range mspan {
+					if p.db.MathTokens[tid].TokenType == TokVar {
+						sidx := p.db.MathTokens[tid].Tmp
+						if activeVars[sidx].tmpFlag == 2 {
+							p.MathTokenError(j, mspan, stmt,
+								"This variable does not occur in any active \"$e\" or \"$f\" hypothesis.  "+
+									"All variables in \"$a\" and \"$p\" statements must appear in at least one such hypothesis.")
+							activeVars[sidx].tmpFlag = 1
+							st.HasVarWithoutHyp = true
+						}
 					}
 				}
 			}
@@ -1463,9 +1585,6 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 			}
 			p.db.SetReqHypList(stmt, reqHyps)
 			st.NumReqFHyps = uint32(len(reqHyps) - eCount)
-			if stmtType == StmtP {
-				meta.OptHypList = slices.Clone(optHyps)
-			}
 
 			reqDisjA, reqDisjB, reqDisjStmt = reqDisjA[:0], reqDisjB[:0], reqDisjStmt[:0]
 			optDisjA, optDisjB, optDisjStmt = optDisjA[:0], optDisjB[:0], optDisjStmt[:0]
@@ -1489,16 +1608,9 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 				meta.OptDisjVarsStmt = slices.Clone(optDisjStmt)
 			}
 
-			optVars = optVars[:0]
-			for i := range activeVars {
-				if activeVars[i].tmpFlag != 0 {
-					activeVars[i].tmpFlag = 0
-				} else {
-					optVars = append(optVars, activeVars[i].tokenNum)
-				}
-			}
-			if stmtType == StmtP {
-				meta.OptVarList = slices.Clone(optVars)
+			// Reset tmpFlag in O(reqVars).
+			for _, v := range reqVars {
+				activeVars[p.db.MathTokens[v].Tmp].tmpFlag = 0
 			}
 
 			if stmtType == StmtA && !*minSubstLenZero && len(mspan) == 1 && mspan[0] != p.db.NumMathTokens {
@@ -1508,20 +1620,45 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 			}
 
 			allVarsHaveSimpleF := !st.HasVarWithoutHyp
-			for i := 0; i <= len(reqHyps); i++ {
-				m := stmt
-				if i < len(reqHyps) {
-					m = reqHyps[i]
-				}
-				ms := &p.db.Statements[m]
-				mm := &p.db.StmtMeta[m]
-				mhSpan := p.db.MathSpan(m)
-				if ms.Type != StmtF {
-					for _, tid := range mhSpan {
-						if p.db.MathTokens[tid].TokenType == TokCon {
+			if !(fastSimpleF && len(reqFHyps) == len(reqVars)) {
+				for i := 0; i <= len(reqHyps); i++ {
+					m := stmt
+					if i < len(reqHyps) {
+						m = reqHyps[i]
+					}
+					ms := &p.db.Statements[m]
+					mm := &p.db.StmtMeta[m]
+					mhSpan := p.db.MathSpan(m)
+					if ms.Type != StmtF {
+						for _, tid := range mhSpan {
+							if p.db.MathTokens[tid].TokenType == TokCon {
+								continue
+							}
+							foundF := false
+							for k := 0; k < i; k++ {
+								nStmt := reqHyps[k]
+								if p.db.Statements[nStmt].Type != StmtF {
+									continue
+								}
+								nSpan := p.db.MathSpan(nStmt)
+								if len(nSpan) == 2 && nSpan[1] == tid {
+									foundF = true
+									break
+								}
+							}
+							if !foundF {
+								allVarsHaveSimpleF = false
+								p.SourceError(mm.MathSection.Offset, 0, m,
+									"The variable \""+p.db.MathTokens[tid].TokenName+
+										"\" does not appear in an active \"$f\" statement.", false, "")
+							}
+						}
+					} else {
+						if len(mhSpan) != 2 {
+							allVarsHaveSimpleF = false
 							continue
 						}
-						foundF := false
+						tid := mhSpan[1]
 						for k := 0; k < i; k++ {
 							nStmt := reqHyps[k]
 							if p.db.Statements[nStmt].Type != StmtF {
@@ -1529,39 +1666,16 @@ func (p *Parser) ParseStatements(minSubstLenZero *bool) {
 							}
 							nSpan := p.db.MathSpan(nStmt)
 							if len(nSpan) == 2 && nSpan[1] == tid {
-								foundF = true
+								allVarsHaveSimpleF = false
+								p.AssignStmtFileAndLineNum(nStmt)
+								nm := &p.db.StmtMeta[nStmt]
+								p.SourceError(mm.MathSection.Offset, 0, m,
+									"The variable \""+p.db.MathTokens[tid].TokenName+
+										"\" already appears in the earlier active \"$f\" statement \""+
+										nm.LabelName+"\" on line "+FormatInt(nm.LineNum)+
+										" in file \""+nm.FileName+"\".", false, "")
 								break
 							}
-						}
-						if !foundF {
-							allVarsHaveSimpleF = false
-							p.SourceError(mm.MathSection.Offset, 0, m,
-								"The variable \""+p.db.MathTokens[tid].TokenName+
-									"\" does not appear in an active \"$f\" statement.", false, "")
-						}
-					}
-				} else {
-					if len(mhSpan) != 2 {
-						allVarsHaveSimpleF = false
-						continue
-					}
-					tid := mhSpan[1]
-					for k := 0; k < i; k++ {
-						nStmt := reqHyps[k]
-						if p.db.Statements[nStmt].Type != StmtF {
-							continue
-						}
-						nSpan := p.db.MathSpan(nStmt)
-						if len(nSpan) == 2 && nSpan[1] == tid {
-							allVarsHaveSimpleF = false
-							p.AssignStmtFileAndLineNum(nStmt)
-							nm := &p.db.StmtMeta[nStmt]
-							p.SourceError(mm.MathSection.Offset, 0, m,
-								"The variable \""+p.db.MathTokens[tid].TokenName+
-									"\" already appears in the earlier active \"$f\" statement \""+
-									nm.LabelName+"\" on line "+FormatInt(nm.LineNum)+
-									" in file \""+nm.FileName+"\".", false, "")
-							break
 						}
 					}
 				}
@@ -1710,7 +1824,7 @@ func (p *Parser) ParseProof(statemNum StmtId) byte {
 		wp.NumTokens = 1
 	}
 
-	for _, h := range meta.OptHypList {
+	for _, h := range p.db.GetOptHypList(statemNum) {
 		wp.HypAndLocMap[p.db.StmtMeta[h].LabelName] = h
 	}
 	for _, h := range p.db.ReqHypSpan(statemNum) {
@@ -2226,12 +2340,15 @@ func (p *Parser) ParseCompressedProof(statemNum StmtId) byte {
 	labelSpans := wp.LabelSpans
 
 	startProofPos := pos
-	for _, h := range meta.OptHypList {
-		wp.HypAndLocMap[p.db.StmtMeta[h].LabelName] = h
-	}
 	reqHyps := p.db.ReqHypSpan(statemNum)
-	for _, h := range reqHyps {
-		wp.HypAndLocMap[p.db.StmtMeta[h].LabelName] = -1000 - h
+	useDirectLookup := !p.db.HasDuplicateLabels
+	if !useDirectLookup {
+		for _, h := range p.db.GetOptHypList(statemNum) {
+			wp.HypAndLocMap[p.db.StmtMeta[h].LabelName] = h
+		}
+		for _, h := range reqHyps {
+			wp.HypAndLocMap[p.db.StmtMeta[h].LabelName] = -1000 - h
+		}
 	}
 
 	needMap := len(reqHyps) + len(labelSpans) + 64
@@ -2244,31 +2361,74 @@ func (p *Parser) ParseCompressedProof(statemNum StmtId) byte {
 
 	for i, sp := range labelSpans {
 		tv := sec[sp.Offset : sp.Offset+sp.Length]
-		if j, ok := wp.HypAndLocMap[tv]; ok {
+		var j StmtId
+		if useDirectLookup {
+			j = p.db.LookupAnyLabel(tv)
 			if j < 0 {
-				j = -1000 - j
 				if wp.ErrorCount == 0 {
-					errAt(sp.Offset, sp.Length, "Required hypotheses may not be explicitly declared.")
+					errAt(sp.Offset, sp.Length, "This token is not the label of an assertion or optional hypothesis.")
 				}
 				wp.ErrorCount++
-				if returnFlag < 1 {
-					returnFlag = 1
+				wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, ProofUnknown)
+				if returnFlag < 2 {
+					returnFlag = 2
 				}
+				continue
 			}
-			wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, j)
-			continue
-		}
-		j := p.db.LookupLabel(tv)
-		if j < 0 {
-			if wp.ErrorCount == 0 {
-				errAt(sp.Offset, sp.Length, "This token is not the label of an assertion or optional hypothesis.")
+			jt := p.db.Statements[j].Type
+			if jt == StmtF || jt == StmtE {
+				if slices.Contains(reqHyps, j) {
+					if wp.ErrorCount == 0 {
+						errAt(sp.Offset, sp.Length, "Required hypotheses may not be explicitly declared.")
+					}
+					wp.ErrorCount++
+					if returnFlag < 1 {
+						returnFlag = 1
+					}
+					wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, j)
+					continue
+				}
+				if jt == StmtF && p.db.IsStmtActiveAt(j, statemNum) {
+					wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, j)
+					continue
+				}
+				if wp.ErrorCount == 0 {
+					errAt(sp.Offset, sp.Length, "This token is not the label of an assertion or optional hypothesis.")
+				}
+				wp.ErrorCount++
+				wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, ProofUnknown)
+				if returnFlag < 2 {
+					returnFlag = 2
+				}
+				continue
 			}
-			wp.ErrorCount++
-			wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, ProofUnknown)
-			if returnFlag < 2 {
-				returnFlag = 2
+		} else {
+			if h, ok := wp.HypAndLocMap[tv]; ok {
+				if h < 0 {
+					h = -1000 - h
+					if wp.ErrorCount == 0 {
+						errAt(sp.Offset, sp.Length, "Required hypotheses may not be explicitly declared.")
+					}
+					wp.ErrorCount++
+					if returnFlag < 1 {
+						returnFlag = 1
+					}
+				}
+				wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, h)
+				continue
 			}
-			continue
+			j = p.db.LookupLabel(tv)
+			if j < 0 {
+				if wp.ErrorCount == 0 {
+					errAt(sp.Offset, sp.Length, "This token is not the label of an assertion or optional hypothesis.")
+				}
+				wp.ErrorCount++
+				wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, ProofUnknown)
+				if returnFlag < 2 {
+					returnFlag = 2
+				}
+				continue
+			}
 		}
 		wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, j)
 		if j >= statemNum {

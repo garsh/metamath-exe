@@ -297,9 +297,8 @@ InclusionInfo Parser::getNextInclusion(std::string_view fileBuf, std::size_t sta
   const std::size_t n = fileBuf.size();
 
   while (true) {
-    pos += rawWhiteSpaceLen(fileBuf.substr(pos));
-    std::size_t j = rawTokenLen(fileBuf.substr(pos));
-    if (j == 0) {
+    const char* hit = (pos < n) ? static_cast<const char*>(std::memchr(fileBuf.data() + pos, '$', n - pos)) : nullptr;
+    if (!hit) {
       if (lookForEnd) {
         info.cmdType = 'E';
         info.endPos1 = 0;
@@ -311,9 +310,14 @@ InclusionInfo Parser::getNextInclusion(std::string_view fileBuf, std::size_t sta
       }
       return info;
     }
-
-    if (fileBuf[pos] != '$') {
-      pos += j;
+    pos = static_cast<std::size_t>(hit - fileBuf.data());
+    if (pos > 0 && !isAsciiSpace(static_cast<unsigned char>(fileBuf[pos - 1]))) {
+      ++pos;
+      continue;
+    }
+    std::size_t j = rawTokenLen(fileBuf.substr(pos));
+    if (j == 0) {
+      ++pos;
       continue;
     }
 
@@ -846,11 +850,10 @@ void Parser::parseKeywords() {
 
 void Parser::parseLabels() {
   db_.allLabelMap.clear();
-  db_.assertionLabelMap.clear();
+  db_.dupAssertionLabelMap.clear();
+  db_.hasDuplicateLabels = false;
   const std::size_t estAll = static_cast<std::size_t>(db_.numStatements) / 2 + 16;
-  const std::size_t estAssert = static_cast<std::size_t>(db_.numStatements) / 4 + 16;
   db_.allLabelMap.reserve(estAll);
-  db_.assertionLabelMap.reserve(estAssert);
 
   const std::string_view buf = db_.sourceBuf;
   for (StmtId stmt = 1; stmt <= db_.numStatements; ++stmt) {
@@ -877,11 +880,18 @@ void Parser::parseLabels() {
 
       auto [it, inserted] = db_.allLabelMap.emplace(meta.labelName, stmt);
       if (!inserted) {
+        if (!db_.hasDuplicateLabels) {
+          db_.hasDuplicateLabels = true;
+          // Preserve first assertion mapping if colliding label was a non-assertion.
+        }
         sourceError(meta.labelSection.offset + pos, static_cast<long>(tlen), stmt,
                     "This label is declared more than once.  All labels must be unique.");
-      }
-      if (type == kStmtA || type == kStmtP) {
-        db_.assertionLabelMap.emplace(meta.labelName, stmt);
+        if (type == kStmtA || type == kStmtP) {
+          const char prevType = db_.statements[static_cast<std::size_t>(it->second)].type;
+          if (prevType != kStmtA && prevType != kStmtP) {
+            db_.dupAssertionLabelMap.emplace(meta.labelName, stmt);
+          }
+        }
       }
 
       pos += tlen;
@@ -1024,14 +1034,35 @@ void Parser::parseStatements(bool& minSubstLenZero) {
 
   // Map from variable TokenId -> activeVars index (resized as undeclared tokens appear).
   std::vector<int32_t> varStackIdx(static_cast<std::size_t>(db_.numMathTokens) + 128, -1);
+  // Fast O(1) active $f lookup per variable (valid whenever malformedActiveFCount == 0).
+  struct ActiveFEntry { TokenId varTok; StmtId prevStmt; int32_t scope; };
+  std::vector<StmtId> activeFForVar(static_cast<std::size_t>(db_.numMathTokens) + 128, 0);
+  std::vector<ActiveFEntry> activeFEntries;
+  int malformedActiveFCount = 0;
+
+  // 1-char ASCII math token direct lookup table (skips hash lookup for '(', ')', 'A', 'x', etc.).
+  std::array<TokenId, 128> singleCharTok;
+  singleCharTok.fill(-1);
+  const bool noMultiToks = db_.mathTokenMulti.empty();
+  if (noMultiToks) {
+    for (TokenId tid = 0; tid < db_.numMathTokens; ++tid) {
+      const std::string& nm = db_.mathTokens[static_cast<std::size_t>(tid)].tokenName;
+      if (nm.size() == 1 && static_cast<unsigned char>(nm[0]) < 128) {
+        singleCharTok[static_cast<unsigned char>(nm[0])] = tid;
+      }
+    }
+  }
+
+  db_.allFStmts.clear();
+  db_.allVDecls.clear();
 
   std::vector<TokenId> wrkMath;
   std::vector<TokenId> reqVars;
   std::vector<StmtId> reqHyps;
+  std::vector<StmtId> reqFHyps;
   std::vector<StmtId> optHyps;
   std::vector<TokenId> reqDisjA, reqDisjB, optDisjA, optDisjB;
   std::vector<StmtId> reqDisjStmt, optDisjStmt;
-  std::vector<TokenId> optVars;
 
   // Pre-reserve contiguous pools conservatively to avoid excess RSS and repeated reallocs.
   if (db_.numStatements > 0) {
@@ -1081,6 +1112,15 @@ void Parser::parseStatements(bool& minSubstLenZero) {
         }
         while (!activeFHyps.empty() && activeFHyps.back().scope >= db_.currentScope) {
           activeFHyps.pop_back();
+        }
+        while (!activeFEntries.empty() && activeFEntries.back().scope >= db_.currentScope) {
+          const auto& fe = activeFEntries.back();
+          if (fe.varTok < 0) {
+            --malformedActiveFCount;
+          } else if (static_cast<std::size_t>(fe.varTok) < activeFForVar.size()) {
+            activeFForVar[static_cast<std::size_t>(fe.varTok)] = fe.prevStmt;
+          }
+          activeFEntries.pop_back();
         }
         while (!activeDisj.empty() && activeDisj.back().scope >= db_.currentScope) {
           activeDisj.pop_back();
@@ -1135,6 +1175,7 @@ void Parser::parseStatements(bool& minSubstLenZero) {
             varStackIdx[static_cast<std::size_t>(tid)] = static_cast<int32_t>(activeVars.size());
             tok.tmp = static_cast<int32_t>(activeVars.size());
             activeVars.push_back({tid, db_.currentScope, 0});
+            db_.allVDecls.push_back({tid, stmt, beginScopeStmt});
           } else {
             activeConsts.push_back({tid, db_.currentScope, 0});
           }
@@ -1161,40 +1202,62 @@ void Parser::parseStatements(bool& minSubstLenZero) {
           bool found = false;
 
           if (origLen <= db_.maxSymbolLen && db_.symbolLenExists[origLen]) {
-            auto it = db_.mathTokenFirst.find(tokStr);
-            if (it != db_.mathTokenFirst.end()) {
+            TokenId fastTid = -1;
+            if (noMultiToks && origLen == 1 && static_cast<unsigned char>(tokStr[0]) < 128) {
+              fastTid = singleCharTok[static_cast<unsigned char>(tokStr[0])];
+            }
+            if (fastTid >= 0) {
               found = true;
-              auto multiIt = db_.mathTokenMulti.find(it->second);
-              if (multiIt == db_.mathTokenMulti.end()) {
-                tid = it->second;
-                if (!db_.mathTokens[static_cast<std::size_t>(tid)].active) {
-                  sourceError(meta.mathSection.offset + pos, static_cast<long>(origLen), stmt,
-                              "This math symbol is not active (i.e. was not declared in this scope).");
-                  if (activeVars.empty()) activeVars.push_back({tid, db_.currentScope, 0});
-                  db_.mathTokens[static_cast<std::size_t>(tid)].tmp = 0;
-                  if (static_cast<std::size_t>(tid) >= varStackIdx.size()) {
-                    varStackIdx.resize(static_cast<std::size_t>(tid) + 64, -1);
-                  }
-                  if (varStackIdx[static_cast<std::size_t>(tid)] < 0) {
-                    varStackIdx[static_cast<std::size_t>(tid)] = 0;
-                  }
+              tid = fastTid;
+              if (!db_.mathTokens[static_cast<std::size_t>(tid)].active) {
+                sourceError(meta.mathSection.offset + pos, static_cast<long>(origLen), stmt,
+                            "This math symbol is not active (i.e. was not declared in this scope).");
+                if (activeVars.empty()) activeVars.push_back({tid, db_.currentScope, 0});
+                db_.mathTokens[static_cast<std::size_t>(tid)].tmp = 0;
+                if (static_cast<std::size_t>(tid) >= varStackIdx.size()) {
+                  varStackIdx.resize(static_cast<std::size_t>(tid) + 64, -1);
                 }
-              } else {
-                int32_t maxScope = -1;
-                for (TokenId cand : multiIt->second) {
-                  const MathToken& ct = db_.mathTokens[static_cast<std::size_t>(cand)];
-                  if (ct.active && ct.scope > maxScope) {
-                    tid = cand;
-                    maxScope = ct.scope;
-                    if (maxScope == db_.currentScope) break;
-                  }
+                if (varStackIdx[static_cast<std::size_t>(tid)] < 0) {
+                  varStackIdx[static_cast<std::size_t>(tid)] = 0;
                 }
-                if (maxScope == -1) {
+              }
+            } else if (!noMultiToks || origLen != 1 || static_cast<unsigned char>(tokStr[0]) >= 128) {
+              auto it = db_.mathTokenFirst.find(tokStr);
+              if (it != db_.mathTokenFirst.end()) {
+                found = true;
+                auto multiIt = noMultiToks ? db_.mathTokenMulti.end()
+                                           : db_.mathTokenMulti.find(it->second);
+                if (multiIt == db_.mathTokenMulti.end()) {
                   tid = it->second;
-                  sourceError(meta.mathSection.offset + pos, static_cast<long>(origLen), stmt,
-                              "This math symbol is not active (i.e. was not declared in this scope).");
-                  if (activeVars.empty()) activeVars.push_back({tid, db_.currentScope, 0});
-                  db_.mathTokens[static_cast<std::size_t>(tid)].tmp = 0;
+                  if (!db_.mathTokens[static_cast<std::size_t>(tid)].active) {
+                    sourceError(meta.mathSection.offset + pos, static_cast<long>(origLen), stmt,
+                                "This math symbol is not active (i.e. was not declared in this scope).");
+                    if (activeVars.empty()) activeVars.push_back({tid, db_.currentScope, 0});
+                    db_.mathTokens[static_cast<std::size_t>(tid)].tmp = 0;
+                    if (static_cast<std::size_t>(tid) >= varStackIdx.size()) {
+                      varStackIdx.resize(static_cast<std::size_t>(tid) + 64, -1);
+                    }
+                    if (varStackIdx[static_cast<std::size_t>(tid)] < 0) {
+                      varStackIdx[static_cast<std::size_t>(tid)] = 0;
+                    }
+                  }
+                } else {
+                  int32_t maxScope = -1;
+                  for (TokenId cand : multiIt->second) {
+                    const MathToken& ct = db_.mathTokens[static_cast<std::size_t>(cand)];
+                    if (ct.active && ct.scope > maxScope) {
+                      tid = cand;
+                      maxScope = ct.scope;
+                      if (maxScope == db_.currentScope) break;
+                    }
+                  }
+                  if (maxScope == -1) {
+                    tid = it->second;
+                    sourceError(meta.mathSection.offset + pos, static_cast<long>(origLen), stmt,
+                                "This math symbol is not active (i.e. was not declared in this scope).");
+                    if (activeVars.empty()) activeVars.push_back({tid, db_.currentScope, 0});
+                    db_.mathTokens[static_cast<std::size_t>(tid)].tmp = 0;
+                  }
                 }
               }
             }
@@ -1321,8 +1384,32 @@ void Parser::parseStatements(bool& minSubstLenZero) {
       for (TokenId tid : h.vars) {
         activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(tid)].tmp)].tmpFlag = 0;
       }
-      if (type == kStmtE) activeEHyps.push_back(std::move(h));
-      else activeFHyps.push_back(std::move(h));
+      if (type == kStmtE) {
+        activeEHyps.push_back(std::move(h));
+      } else {
+        db_.allFStmts.push_back(stmt);
+        const bool isSimpleF =
+            (mspan.size() == 2 &&
+             db_.mathTokens[static_cast<std::size_t>(mspan[0])].tokenType == kTokCon &&
+             db_.mathTokens[static_cast<std::size_t>(mspan[1])].tokenType == kTokVar);
+        if (isSimpleF) {
+          const TokenId v = mspan[1];
+          if (static_cast<std::size_t>(v) >= activeFForVar.size()) {
+            activeFForVar.resize(static_cast<std::size_t>(v) + 64, 0);
+          }
+          if (activeFForVar[static_cast<std::size_t>(v)] == 0) {
+            activeFEntries.push_back({v, 0, db_.currentScope});
+            activeFForVar[static_cast<std::size_t>(v)] = stmt;
+          } else {
+            ++malformedActiveFCount;
+            activeFEntries.push_back({-1, 0, db_.currentScope});
+          }
+        } else {
+          ++malformedActiveFCount;
+          activeFEntries.push_back({-1, 0, db_.currentScope});
+        }
+        activeFHyps.push_back(std::move(h));
+      }
     } else if (type == kStmtA || type == kStmtP) {
       reqVars.clear();
       reqHyps.clear();
@@ -1352,57 +1439,75 @@ void Parser::parseStatements(bool& minSubstLenZero) {
       db_.setReqVarList(stmt, reqVars);
 
       const std::size_t eCount = reqHyps.size();
-      for (const auto& fh : activeFHyps) {
-        if (fh.vars.empty()) {
-          reqHyps.push_back(fh.stmtNum);
-          continue;
-        }
-        const TokenId firstV = fh.vars[0];
-        uint8_t reqFlag = activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(firstV)].tmp)].tmpFlag;
-        if (reqFlag) {
-          reqHyps.push_back(fh.stmtNum);
-          reqFlag = 1;
-          activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(firstV)].tmp)].tmpFlag = 1;
-        } else {
-          optHyps.push_back(fh.stmtNum);
-        }
-        for (std::size_t j = 1; j < fh.vars.size(); ++j) {
-          const TokenId v = fh.vars[j];
-          const int32_t sidx = db_.mathTokens[static_cast<std::size_t>(v)].tmp;
-          if (activeVars[static_cast<std::size_t>(sidx)].tmpFlag == 2) {
-            activeVars[static_cast<std::size_t>(sidx)].tmpFlag = 1;
+      const bool fastSimpleF = (malformedActiveFCount == 0 && undeclErrorCount == 0);
+      if (fastSimpleF) {
+        reqFHyps.clear();
+        for (TokenId v : reqVars) {
+          const StmtId fhStmt = (static_cast<std::size_t>(v) < activeFForVar.size())
+                                    ? activeFForVar[static_cast<std::size_t>(v)]
+                                    : 0;
+          if (fhStmt != 0) {
+            reqFHyps.push_back(fhStmt);
+            activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(v)].tmp)].tmpFlag = 1;
           }
-          if (reqFlag != activeVars[static_cast<std::size_t>(sidx)].tmpFlag) {
-            const auto fspan = db_.mathSpan(fh.stmtNum);
-            const long mpos = elementIn<TokenId>(1, fspan, v);
-            mathTokenError(static_cast<std::size_t>(mpos > 0 ? mpos - 1 : 0), fspan, fh.stmtNum,
-                           reqFlag
-                               ? "This variable does not occur in statement " + std::to_string(stmt) +
-                                     " (label \"" + meta.labelName + "\") or statement " + std::to_string(stmt) +
-                                     "'s \"$e\" hypotheses, whereas variable \"" +
-                                     db_.mathTokens[static_cast<std::size_t>(firstV)].tokenName +
-                                     "\" DOES occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
-                               : "This variable occurs in statement " + std::to_string(stmt) +
-                                     " (label \"" + meta.labelName + "\") or statement " + std::to_string(stmt) +
-                                     "'s \"$e\" hypotheses, whereas variable \"" +
-                                     db_.mathTokens[static_cast<std::size_t>(firstV)].tokenName +
-                                     "\" does NOT occur.  A \"$f\" hypothesis may not contain such a mixture of variables.");
-            break;
+        }
+        std::sort(reqFHyps.begin(), reqFHyps.end());
+        reqHyps.insert(reqHyps.end(), reqFHyps.begin(), reqFHyps.end());
+      } else {
+        for (const auto& fh : activeFHyps) {
+          if (fh.vars.empty()) {
+            reqHyps.push_back(fh.stmtNum);
+            continue;
+          }
+          const TokenId firstV = fh.vars[0];
+          uint8_t reqFlag = activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(firstV)].tmp)].tmpFlag;
+          if (reqFlag) {
+            reqHyps.push_back(fh.stmtNum);
+            reqFlag = 1;
+            activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(firstV)].tmp)].tmpFlag = 1;
+          } else {
+            optHyps.push_back(fh.stmtNum);
+          }
+          for (std::size_t j = 1; j < fh.vars.size(); ++j) {
+            const TokenId v = fh.vars[j];
+            const int32_t sidx = db_.mathTokens[static_cast<std::size_t>(v)].tmp;
+            if (activeVars[static_cast<std::size_t>(sidx)].tmpFlag == 2) {
+              activeVars[static_cast<std::size_t>(sidx)].tmpFlag = 1;
+            }
+            if (reqFlag != activeVars[static_cast<std::size_t>(sidx)].tmpFlag) {
+              const auto fspan = db_.mathSpan(fh.stmtNum);
+              const long mpos = elementIn<TokenId>(1, fspan, v);
+              mathTokenError(static_cast<std::size_t>(mpos > 0 ? mpos - 1 : 0), fspan, fh.stmtNum,
+                             reqFlag
+                                 ? "This variable does not occur in statement " + std::to_string(stmt) +
+                                       " (label \"" + meta.labelName + "\") or statement " + std::to_string(stmt) +
+                                       "'s \"$e\" hypotheses, whereas variable \"" +
+                                       db_.mathTokens[static_cast<std::size_t>(firstV)].tokenName +
+                                       "\" DOES occur.  A \"$f\" hypothesis may not contain such a mixture of variables."
+                                 : "This variable occurs in statement " + std::to_string(stmt) +
+                                       " (label \"" + meta.labelName + "\") or statement " + std::to_string(stmt) +
+                                       "'s \"$e\" hypotheses, whereas variable \"" +
+                                       db_.mathTokens[static_cast<std::size_t>(firstV)].tokenName +
+                                       "\" does NOT occur.  A \"$f\" hypothesis may not contain such a mixture of variables.");
+              break;
+            }
           }
         }
       }
 
       // Verify all vars in assertion appeared in some hypothesis
-      for (std::size_t j = 0; j < mspan.size(); ++j) {
-        const TokenId tid = mspan[j];
-        if (db_.mathTokens[static_cast<std::size_t>(tid)].tokenType == kTokVar) {
-          const int32_t sidx = db_.mathTokens[static_cast<std::size_t>(tid)].tmp;
-          if (activeVars[static_cast<std::size_t>(sidx)].tmpFlag == 2) {
-            mathTokenError(j, mspan, stmt,
-                           "This variable does not occur in any active \"$e\" or \"$f\" hypothesis.  "
-                           "All variables in \"$a\" and \"$p\" statements must appear in at least one such hypothesis.");
-            activeVars[static_cast<std::size_t>(sidx)].tmpFlag = 1;
-            st.hasVarWithoutHyp = true;
+      if (!fastSimpleF || reqFHyps.size() != reqVars.size()) {
+        for (std::size_t j = 0; j < mspan.size(); ++j) {
+          const TokenId tid = mspan[j];
+          if (db_.mathTokens[static_cast<std::size_t>(tid)].tokenType == kTokVar) {
+            const int32_t sidx = db_.mathTokens[static_cast<std::size_t>(tid)].tmp;
+            if (activeVars[static_cast<std::size_t>(sidx)].tmpFlag == 2) {
+              mathTokenError(j, mspan, stmt,
+                             "This variable does not occur in any active \"$e\" or \"$f\" hypothesis.  "
+                             "All variables in \"$a\" and \"$p\" statements must appear in at least one such hypothesis.");
+              activeVars[static_cast<std::size_t>(sidx)].tmpFlag = 1;
+              st.hasVarWithoutHyp = true;
+            }
           }
         }
       }
@@ -1419,9 +1524,6 @@ void Parser::parseStatements(bool& minSubstLenZero) {
       }
       db_.setReqHypList(stmt, reqHyps);
       st.numReqFHyps = static_cast<uint32_t>(reqHyps.size() - eCount);
-      if (type == kStmtP) {
-        meta.optHypList = optHyps;
-      }
 
       // Partition $d pairs into required and optional
       reqDisjA.clear(); reqDisjB.clear(); reqDisjStmt.clear();
@@ -1446,12 +1548,10 @@ void Parser::parseStatements(bool& minSubstLenZero) {
         meta.optDisjVarsStmt = optDisjStmt;
       }
 
-      optVars.clear();
-      for (auto& av : activeVars) {
-        if (av.tmpFlag) av.tmpFlag = 0;
-        else optVars.push_back(av.tokenNum);
+      // Reset tmpFlag in O(reqVars).
+      for (TokenId v : reqVars) {
+        activeVars[static_cast<std::size_t>(db_.mathTokens[static_cast<std::size_t>(v)].tmp)].tmpFlag = 0;
       }
-      if (type == kStmtP) meta.optVarList = optVars;
 
       // Empty substitution auto-detection ("$a wff $.")
       if (type == kStmtA && !minSubstLenZero &&
@@ -1464,53 +1564,58 @@ void Parser::parseStatements(bool& minSubstLenZero) {
 
       // Check Metamath spec: unique $f per var, and every var in $e/$a/$p has an active $f.
       bool allVarsHaveSimpleF = !st.hasVarWithoutHyp;
-      for (std::size_t i = 0; i <= reqHyps.size(); ++i) {
-        const StmtId m = (i < reqHyps.size()) ? reqHyps[i] : stmt;
-        const Statement& ms = db_.statements[static_cast<std::size_t>(m)];
-        const StatementMeta& mm = db_.stmtMeta[static_cast<std::size_t>(m)];
-        const auto mhSpan = db_.mathSpan(m);
-        if (ms.type != kStmtF) {
-          for (TokenId tid : mhSpan) {
-            if (db_.mathTokens[static_cast<std::size_t>(tid)].tokenType == kTokCon) continue;
-            bool foundF = false;
+      if (fastSimpleF && reqFHyps.size() == reqVars.size()) {
+        // Every active $f is simple and unique, and every required var has one.
+        allVarsHaveSimpleF = !st.hasVarWithoutHyp;
+      } else {
+        for (std::size_t i = 0; i <= reqHyps.size(); ++i) {
+          const StmtId m = (i < reqHyps.size()) ? reqHyps[i] : stmt;
+          const Statement& ms = db_.statements[static_cast<std::size_t>(m)];
+          const StatementMeta& mm = db_.stmtMeta[static_cast<std::size_t>(m)];
+          const auto mhSpan = db_.mathSpan(m);
+          if (ms.type != kStmtF) {
+            for (TokenId tid : mhSpan) {
+              if (db_.mathTokens[static_cast<std::size_t>(tid)].tokenType == kTokCon) continue;
+              bool foundF = false;
+              for (std::size_t k = 0; k < i; ++k) {
+                const StmtId nStmt = reqHyps[k];
+                if (db_.statements[static_cast<std::size_t>(nStmt)].type != kStmtF) continue;
+                const auto nSpan = db_.mathSpan(nStmt);
+                if (nSpan.size() != 2) continue;
+                if (nSpan[1] == tid) {
+                  foundF = true;
+                  break;
+                }
+              }
+              if (!foundF) {
+                allVarsHaveSimpleF = false;
+                sourceError(mm.mathSection.offset, 0, m,
+                            "The variable \"" + db_.mathTokens[static_cast<std::size_t>(tid)].tokenName +
+                                "\" does not appear in an active \"$f\" statement.");
+              }
+            }
+          } else {
+            if (mhSpan.size() != 2) {
+              allVarsHaveSimpleF = false;
+              continue;
+            }
+            const TokenId tid = mhSpan[1];
             for (std::size_t k = 0; k < i; ++k) {
               const StmtId nStmt = reqHyps[k];
               if (db_.statements[static_cast<std::size_t>(nStmt)].type != kStmtF) continue;
               const auto nSpan = db_.mathSpan(nStmt);
               if (nSpan.size() != 2) continue;
               if (nSpan[1] == tid) {
-                foundF = true;
+                allVarsHaveSimpleF = false;
+                assignStmtFileAndLineNum(nStmt);
+                const StatementMeta& nm = db_.stmtMeta[static_cast<std::size_t>(nStmt)];
+                sourceError(mm.mathSection.offset, 0, m,
+                            "The variable \"" + db_.mathTokens[static_cast<std::size_t>(tid)].tokenName +
+                                "\" already appears in the earlier active \"$f\" statement \"" +
+                                nm.labelName + "\" on line " + std::to_string(nm.lineNum) +
+                                " in file \"" + nm.fileName + "\".");
                 break;
               }
-            }
-            if (!foundF) {
-              allVarsHaveSimpleF = false;
-              sourceError(mm.mathSection.offset, 0, m,
-                          "The variable \"" + db_.mathTokens[static_cast<std::size_t>(tid)].tokenName +
-                              "\" does not appear in an active \"$f\" statement.");
-            }
-          }
-        } else {
-          if (mhSpan.size() != 2) {
-            allVarsHaveSimpleF = false;
-            continue;
-          }
-          const TokenId tid = mhSpan[1];
-          for (std::size_t k = 0; k < i; ++k) {
-            const StmtId nStmt = reqHyps[k];
-            if (db_.statements[static_cast<std::size_t>(nStmt)].type != kStmtF) continue;
-            const auto nSpan = db_.mathSpan(nStmt);
-            if (nSpan.size() != 2) continue;
-            if (nSpan[1] == tid) {
-              allVarsHaveSimpleF = false;
-              assignStmtFileAndLineNum(nStmt);
-              const StatementMeta& nm = db_.stmtMeta[static_cast<std::size_t>(nStmt)];
-              sourceError(mm.mathSection.offset, 0, m,
-                          "The variable \"" + db_.mathTokens[static_cast<std::size_t>(tid)].tokenName +
-                              "\" already appears in the earlier active \"$f\" statement \"" +
-                              nm.labelName + "\" on line " + std::to_string(nm.lineNum) +
-                              " in file \"" + nm.fileName + "\".");
-              break;
             }
           }
         }
@@ -1645,7 +1750,7 @@ char Parser::parseProof(StmtId statemNum) {
   }
 
   // Populate active hypothesis lookup map
-  for (StmtId h : meta.optHypList) {
+  for (StmtId h : db_.getOptHypList(statemNum)) {
     wp.hypAndLocMap.emplace(db_.stmtMeta[static_cast<std::size_t>(h)].labelName, h);
   }
   for (StmtId h : db_.reqHypSpan(statemNum)) {
@@ -2131,13 +2236,18 @@ char Parser::parseCompressedProof(StmtId statemNum) {
 
   const std::size_t startProofPos = pos;
 
-  // Populate hypothesis map (required hypotheses flagged negative for error check)
-  for (StmtId h : meta.optHypList) {
-    wp.hypAndLocMap.emplace(db_.stmtMeta[static_cast<std::size_t>(h)].labelName, h);
-  }
   const auto reqHyps = db_.reqHypSpan(statemNum);
-  for (StmtId h : reqHyps) {
-    wp.hypAndLocMap.emplace(db_.stmtMeta[static_cast<std::size_t>(h)].labelName, -1000 - h);
+  const bool useDirectLookup = !db_.hasDuplicateLabels;
+
+  if (!useDirectLookup) {
+    // Populate hypothesis map only when duplicate labels exist.
+    const auto optHyps = db_.getOptHypList(statemNum);
+    for (StmtId h : optHyps) {
+      wp.hypAndLocMap.emplace(db_.stmtMeta[static_cast<std::size_t>(h)].labelName, h);
+    }
+    for (StmtId h : reqHyps) {
+      wp.hypAndLocMap.emplace(db_.stmtMeta[static_cast<std::size_t>(h)].labelName, -1000 - h);
+    }
   }
 
   wp.compressedPfLabelMap.reserve(reqHyps.size() + labelSpans.size() + 64);
@@ -2148,31 +2258,71 @@ char Parser::parseCompressedProof(StmtId statemNum) {
   for (std::size_t i = 0; i < labelSpans.size(); ++i) {
     const TokenSpan& sp = labelSpans[i];
     const std::string_view tv = sec.substr(sp.offset, sp.length);
-    auto hIt = wp.hypAndLocMap.find(tv);
-    if (hIt != wp.hypAndLocMap.end()) {
-      StmtId j = hIt->second;
+    StmtId j = -1;
+    if (useDirectLookup) {
+      j = db_.lookupAnyLabel(tv);
       if (j < 0) {
-        j = -1000 - j;
         if (wp.errorCount == 0) {
           errAt(sp.offset, static_cast<long>(sp.length),
-                "Required hypotheses may not be explicitly declared.");
+                "This token is not the label of an assertion or optional hypothesis.");
         }
         ++wp.errorCount;
-        if (returnFlag < 1) returnFlag = 1;
+        wp.compressedPfLabelMap.push_back(kProofUnknown);
+        if (returnFlag < 2) returnFlag = 2;
+        continue;
       }
-      wp.compressedPfLabelMap.push_back(j);
-      continue;
-    }
-    const StmtId j = db_.lookupLabel(tv);
-    if (j < 0) {
-      if (wp.errorCount == 0) {
-        errAt(sp.offset, static_cast<long>(sp.length),
-              "This token is not the label of an assertion or optional hypothesis.");
+      const char jt = db_.statements[static_cast<std::size_t>(j)].type;
+      if (jt == kStmtF || jt == kStmtE) {
+        if (std::find(reqHyps.begin(), reqHyps.end(), j) != reqHyps.end()) {
+          if (wp.errorCount == 0) {
+            errAt(sp.offset, static_cast<long>(sp.length),
+                  "Required hypotheses may not be explicitly declared.");
+          }
+          ++wp.errorCount;
+          if (returnFlag < 1) returnFlag = 1;
+          wp.compressedPfLabelMap.push_back(j);
+          continue;
+        }
+        if (jt == kStmtF && db_.isStmtActiveAt(j, statemNum)) {
+          wp.compressedPfLabelMap.push_back(j);
+          continue;
+        }
+        if (wp.errorCount == 0) {
+          errAt(sp.offset, static_cast<long>(sp.length),
+                "This token is not the label of an assertion or optional hypothesis.");
+        }
+        ++wp.errorCount;
+        wp.compressedPfLabelMap.push_back(kProofUnknown);
+        if (returnFlag < 2) returnFlag = 2;
+        continue;
       }
-      ++wp.errorCount;
-      wp.compressedPfLabelMap.push_back(kProofUnknown);
-      if (returnFlag < 2) returnFlag = 2;
-      continue;
+    } else {
+      auto hIt = wp.hypAndLocMap.find(tv);
+      if (hIt != wp.hypAndLocMap.end()) {
+        j = hIt->second;
+        if (j < 0) {
+          j = -1000 - j;
+          if (wp.errorCount == 0) {
+            errAt(sp.offset, static_cast<long>(sp.length),
+                  "Required hypotheses may not be explicitly declared.");
+          }
+          ++wp.errorCount;
+          if (returnFlag < 1) returnFlag = 1;
+        }
+        wp.compressedPfLabelMap.push_back(j);
+        continue;
+      }
+      j = db_.lookupLabel(tv);
+      if (j < 0) {
+        if (wp.errorCount == 0) {
+          errAt(sp.offset, static_cast<long>(sp.length),
+                "This token is not the label of an assertion or optional hypothesis.");
+        }
+        ++wp.errorCount;
+        wp.compressedPfLabelMap.push_back(kProofUnknown);
+        if (returnFlag < 2) returnFlag = 2;
+        continue;
+      }
     }
     wp.compressedPfLabelMap.push_back(j);
     if (j >= statemNum) {

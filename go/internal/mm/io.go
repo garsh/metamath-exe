@@ -908,7 +908,6 @@ func (ioCtx *ConsoleIO) ReadFileToString(fileName string, verbose bool) (string,
 	var content []byte
 	if info.Mode().IsRegular() && info.Size() >= 0 {
 		size := info.Size()
-		content = make([]byte, 0, size+1)
 		buf := make([]byte, size)
 		n, rerr := io.ReadFull(f, buf)
 		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {

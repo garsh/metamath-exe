@@ -135,8 +135,6 @@ type StatementMeta struct {
 	LabelSection    SectionSlice
 	MathSection     SectionSlice
 	ProofSection    SectionSlice
-	OptHypList      []StmtId
-	OptVarList      []TokenId
 	OptDisjVarsA    []TokenId
 	OptDisjVarsB    []TokenId
 	OptDisjVarsStmt []StmtId
@@ -268,12 +266,16 @@ type Database struct {
 	DummyVars     TokenId // Count of PA dummy variables declared
 
 	// O(1) lookup maps.
-	AssertionLabelMap map[string]StmtId
-	AllLabelMap       map[string]StmtId
-	MathTokenFirst    map[string]TokenId
-	MathTokenMulti    map[TokenId][]TokenId
-	MaxSymbolLen      int
-	SymbolLenExists   []byte
+	// When !HasDuplicateLabels (all valid DBs), LookupLabel checks AllLabelMap + type.
+	HasDuplicateLabels   bool
+	DupAssertionLabelMap map[string]StmtId
+	AllLabelMap          map[string]StmtId
+	AllFStmts            []StmtId
+	AllVDecls            []VarDeclEntry
+	MathTokenFirst       map[string]TokenId
+	MathTokenMulti       map[TokenId][]TokenId
+	MaxSymbolLen         int
+	SymbolLenExists      []byte
 
 	IncludeCalls []IncludeCall
 	WrkProof     WorkingProof
@@ -324,6 +326,13 @@ type Database struct {
 	maxAssertionReqVars int
 }
 
+// VarDeclEntry tracks a $v declaration for lazy GetOptVarList computation.
+type VarDeclEntry struct {
+	TokenNum       TokenId
+	DeclStmt       StmtId
+	BeginScopeStmt StmtId
+}
+
 // NewDatabase allocates and initializes an empty Database.
 func NewDatabase() *Database {
 	db := &Database{
@@ -353,8 +362,11 @@ func (db *Database) Clear() {
 	db.DummyVarBase = 0
 	db.DummyVars = 0
 
-	db.AssertionLabelMap = make(map[string]StmtId)
+	db.HasDuplicateLabels = false
+	db.DupAssertionLabelMap = make(map[string]StmtId)
 	db.AllLabelMap = make(map[string]StmtId)
+	db.AllFStmts = nil
+	db.AllVDecls = nil
 	db.MathTokenFirst = make(map[string]TokenId)
 	db.MathTokenMulti = make(map[TokenId][]TokenId)
 	db.MaxSymbolLen = 0
@@ -602,7 +614,17 @@ func (db *Database) DeclareDummyVars(numNewVars TokenId) {
 
 // LookupLabel returns the StmtId for a $a or $p statement, or -1.
 func (db *Database) LookupLabel(label string) StmtId {
-	if id, ok := db.AssertionLabelMap[label]; ok {
+	if db.HasDuplicateLabels {
+		if id, ok := db.DupAssertionLabelMap[label]; ok {
+			return id
+		}
+	}
+	id, ok := db.AllLabelMap[label]
+	if !ok {
+		return -1
+	}
+	t := db.Statements[id].Type
+	if t == StmtA || t == StmtP {
 		return id
 	}
 	return -1
@@ -622,8 +644,86 @@ func (db *Database) HasAnyLabel(label string) bool {
 	return ok
 }
 
+// IsStmtActiveAt reports whether statement h is in scope at target.
+func (db *Database) IsStmtActiveAt(h, target StmtId) bool {
+	if h < 1 || h >= target {
+		return false
+	}
+	hs := &db.Statements[h]
+	if hs.Scope == 0 || hs.BeginScopeStmt == 0 {
+		return true
+	}
+	endScope := db.Statements[hs.BeginScopeStmt].EndScopeStmt
+	return endScope == 0 || target < endScope
+}
+
+// IsReqHyp reports whether hyp is in stmt's required hypothesis list.
+func (db *Database) IsReqHyp(stmt, hyp StmtId) bool {
+	return slices.Contains(db.ReqHypSpan(stmt), hyp)
+}
+
+// IsOptHyp reports whether hyp is an optional $f hypothesis of stmt.
+func (db *Database) IsOptHyp(stmt, hyp StmtId) bool {
+	if hyp < 1 || hyp >= stmt {
+		return false
+	}
+	if db.Statements[hyp].Type != StmtF {
+		return false
+	}
+	return db.IsStmtActiveAt(hyp, stmt) && !db.IsReqHyp(stmt, hyp)
+}
+
+// GetOptHypList computes the optional $f hypotheses active at stmt.
+func (db *Database) GetOptHypList(stmt StmtId) []StmtId {
+	if stmt < 1 || stmt > db.NumStatements {
+		return nil
+	}
+	req := db.ReqHypSpan(stmt)
+	var out []StmtId
+	for _, h := range db.AllFStmts {
+		if h >= stmt {
+			break
+		}
+		if !db.IsStmtActiveAt(h, stmt) {
+			continue
+		}
+		if _, found := slices.BinarySearch(req, h); !found {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// GetOptVarList computes the optional variables active at stmt.
+func (db *Database) GetOptVarList(stmt StmtId) []TokenId {
+	if stmt < 1 || stmt > db.NumStatements {
+		return nil
+	}
+	req := db.ReqVarSpan(stmt)
+	var out []TokenId
+	for _, vd := range db.AllVDecls {
+		if vd.DeclStmt >= stmt {
+			break
+		}
+		if vd.BeginScopeStmt != 0 {
+			endScope := db.Statements[vd.BeginScopeStmt].EndScopeStmt
+			if endScope != 0 && stmt >= endScope {
+				continue
+			}
+		}
+		if slices.Contains(req, vd.TokenNum) || slices.Contains(out, vd.TokenNum) {
+			continue
+		}
+		out = append(out, vd.TokenNum)
+	}
+	return out
+}
+
 // MatchesLabelList checks testString against a comma-separated pattern list.
 func (db *Database) MatchesLabelList(testString, pattern string, wildCard, oneCharWildCard byte) bool {
+	if wildCard == '*' && pattern == "*" {
+		return true
+	}
 	if strings.IndexByte(pattern, ',') < 0 {
 		return db.MatchesLabel(testString, pattern, wildCard, oneCharWildCard)
 	}

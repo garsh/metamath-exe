@@ -131,8 +131,6 @@ struct StatementMeta {
   SectionSlice labelSection;
   SectionSlice mathSection;
   SectionSlice proofSection;
-  std::vector<StmtId> optHypList;
-  std::vector<TokenId> optVarList;
   std::vector<TokenId> optDisjVarsA;
   std::vector<TokenId> optDisjVarsB;
   std::vector<StmtId> optDisjVarsStmt;
@@ -271,6 +269,26 @@ class Database {
   StmtId lookupAnyLabel(std::string_view label) const noexcept;  // $a/$p/$e/$f, else -1
   bool hasAnyLabel(std::string_view label) const noexcept;
 
+  // Lazy optional hypothesis / variable queries (avoids eager O(N^2) lists per $p).
+  bool isStmtActiveAt(StmtId h, StmtId target) const noexcept {
+    if (h < 1 || h >= target) return false;
+    const Statement& hs = statements[static_cast<std::size_t>(h)];
+    if (hs.scope == 0 || hs.beginScopeStmt == 0) return true;
+    const StmtId endScope = statements[static_cast<std::size_t>(hs.beginScopeStmt)].endScopeStmt;
+    return endScope == 0 || target < endScope;
+  }
+  bool isReqHyp(StmtId stmt, StmtId hyp) const noexcept {
+    const auto req = reqHypSpan(stmt);
+    return std::find(req.begin(), req.end(), hyp) != req.end();
+  }
+  std::vector<StmtId> getOptHypList(StmtId stmt) const;
+  std::vector<TokenId> getOptVarList(StmtId stmt) const;
+  bool isOptHyp(StmtId stmt, StmtId hyp) const noexcept {
+    if (hyp < 1 || hyp >= stmt) return false;
+    if (statements[static_cast<std::size_t>(hyp)].type != kStmtF) return false;
+    return isStmtActiveAt(hyp, stmt) && !isReqHyp(stmt, hyp);
+  }
+
   // Label matching supporting Metamath's special characters: ~, #, @, =, %, *, ?.
   bool matchesLabel(std::string_view testString, std::string_view pattern,
                     char wildCard = '*', char oneCharWildCard = '?') const;
@@ -366,8 +384,19 @@ struct StmtMatchInfo {
   TokenId dummyVars = 0;       // Count of PA dummy variables declared
 
   // Fast transparent lookup maps.
-  FlatHashMap<std::string, StmtId> assertionLabelMap;
+  // When !hasDuplicateLabels (all valid DBs), lookupLabel checks allLabelMap + type.
+  // dupAssertionLabelMap is populated only if duplicate labels exist.
+  bool hasDuplicateLabels = false;
+  FlatHashMap<std::string, StmtId> dupAssertionLabelMap;
   FlatHashMap<std::string, StmtId> allLabelMap;
+  // Compact global declaration lists powering lazy getOptHypList / getOptVarList.
+  struct VarDeclEntry {
+    TokenId tokenNum = 0;
+    StmtId declStmt = 0;
+    StmtId beginScopeStmt = 0;
+  };
+  std::vector<StmtId> allFStmts;
+  std::vector<VarDeclEntry> allVDecls;
   // Maps tokenName -> list of TokenIds (usually 1 element, multiple if shadowed across scopes).
   // Single-token fast path: store first TokenId in mathTokenFirst, overflow in mathTokenMulti.
   FlatHashMap<std::string, TokenId> mathTokenFirst;

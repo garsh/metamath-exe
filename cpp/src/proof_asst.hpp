@@ -287,6 +287,8 @@ class ProofAssistant {
   bool pfMemoEnabled_ = false;
   StmtId pfMemoStmt_ = 0;
   FlatHashMap<uint64_t, std::vector<PfMemoEntry>> pfMemo_;
+  StmtId pfOptHypsStmt_ = -1;
+  std::vector<StmtId> pfOptHyps_;
 
   // Reusable scratch buffers for non-recursive replaceStatement / checkStmtMatch / proveFloating.
   MathString rsScheme_;

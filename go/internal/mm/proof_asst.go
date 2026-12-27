@@ -171,6 +171,8 @@ type ProofAssistant struct {
 	pfMemoEnabled  bool
 	pfMemoStmt     StmtId
 	pfMemo         map[uint64][]pfMemoEntry
+	pfOptHypsStmt  StmtId
+	pfOptHyps      []StmtId
 
 	// Per-ProofAssistant dummy variable map (avoids mutating db.MathTokens[v].Tmp).
 	varDummyMap []TokenId
@@ -1316,8 +1318,8 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 		if pa.db.ProveStatement < 1 || pa.db.ProveStatement > pa.db.NumStatements {
 			return 0
 		}
-		isHyp := slices.Contains(pa.db.ReqHypSpan(pa.db.ProveStatement), statemNum) ||
-			slices.Contains(pa.db.StmtMeta[pa.db.ProveStatement].OptHypList, statemNum)
+		isHyp := pa.db.IsReqHyp(pa.db.ProveStatement, statemNum) ||
+			pa.db.IsOptHyp(pa.db.ProveStatement, statemNum)
 		if !isHyp {
 			return 0
 		}
@@ -1436,7 +1438,11 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 			return ProofString{h}
 		}
 	}
-	for _, h := range pa.db.StmtMeta[statemNum].OptHypList {
+	if pa.pfOptHypsStmt != statemNum {
+		pa.pfOptHypsStmt = statemNum
+		pa.pfOptHyps = pa.db.GetOptHypList(statemNum)
+	}
+	for _, h := range pa.pfOptHyps {
 		if slices.Equal(mString, pa.db.MathSpan(h)) {
 			return ProofString{h}
 		}

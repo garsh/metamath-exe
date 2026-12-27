@@ -604,10 +604,12 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 			c.io.PrintLongLine("Its mandatory disjoint variable pairs are:  "+dStr.String(), "  ", " ")
 		}
 
-		if stmtType == StmtP && len(meta.OptHypList) > 0 && !texFlag {
-			c.io.PrintLongLine(
-				"Its optional hypotheses are:  "+c.db.CvtRToString(meta.OptHypList, false, 0, c.io),
-				"      ", " ")
+		if stmtType == StmtP && !texFlag {
+			if optHyps := c.db.GetOptHypList(showStmt); len(optHyps) > 0 {
+				c.io.PrintLongLine(
+					"Its optional hypotheses are:  "+c.db.CvtRToString(optHyps, false, 0, c.io),
+					"      ", " ")
+			}
 		}
 
 		if stmtType == StmtP && len(meta.OptDisjVarsA) > 0 && !texFlag {
@@ -659,10 +661,12 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 				rv = "(None)"
 			}
 			c.io.PrintLongLine("The statement and its hypotheses require the variables:  "+rv, "      ", " ")
-			if stmtType == StmtP && len(meta.OptVarList) > 0 {
-				c.io.PrintLongLine(
-					"These additional variables are allowed in its proof:  "+c.db.CvtMToString(meta.OptVarList),
-					"      ", " ")
+			if stmtType == StmtP {
+				if optVars := c.db.GetOptVarList(showStmt); len(optVars) > 0 {
+					c.io.PrintLongLine(
+						"These additional variables are allowed in its proof:  "+c.db.CvtMToString(optVars),
+						"      ", " ")
+				}
 			}
 			c.io.PrintLongLine("The variables it contains are:  "+rv, "      ", " ")
 		}
@@ -874,10 +878,10 @@ func (c *Commands) HtmlDummyVars(showStmt StmtId) string {
 	meta := &c.db.StmtMeta[showStmt]
 	optDVA := meta.OptDisjVarsA
 	optDVB := meta.OptDisjVarsB
-	optHyps := meta.OptHypList
 	if len(optDVA) == 0 {
 		return ""
 	}
+	optHyps := c.db.GetOptHypList(showStmt)
 
 	c.parser.ParseProof(showStmt)
 	pf := c.db.WrkProof.ProofString
@@ -2808,13 +2812,13 @@ func (c *Commands) WriteExtractedSource(extractLabelList, fullOutputFn string, n
 		for _, h := range c.db.ReqHypSpan(stmt) {
 			extractNeeded[h] = 1
 		}
-		for _, h := range meta.OptHypList {
+		for _, h := range c.db.GetOptHypList(stmt) {
 			extractNeeded[h] = 1
 		}
 		for _, v := range c.db.ReqVarSpan(stmt) {
 			extractNeeded[c.db.MathTokens[v].Statement] = 1
 		}
-		for _, v := range meta.OptVarList {
+		for _, v := range c.db.GetOptVarList(stmt) {
 			extractNeeded[c.db.MathTokens[v].Statement] = 1
 		}
 		for _, d := range meta.ReqDisjVarsStmt {
@@ -3973,9 +3977,7 @@ func (c *Commands) GetStatementNum(stmtName string, startStmt, maxStmt StmtId,
 				c.io.Bug(247)
 			}
 			if typ == StmtE || typ == StmtF {
-				req := c.db.ReqHypSpan(maxStmt)
-				opt := c.db.StmtMeta[maxStmt].OptHypList
-				if !slices.Contains(req, stmt) && !slices.Contains(opt, stmt) {
+				if !c.db.IsReqHyp(maxStmt, stmt) && !c.db.IsOptHyp(maxStmt, stmt) {
 					return true
 				}
 			}

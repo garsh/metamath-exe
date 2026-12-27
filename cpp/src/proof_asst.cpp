@@ -1195,21 +1195,8 @@ char ProofAssistant::checkStmtMatch(StmtId statemNum, long step) {
 
   if (type == kStmtE || type == kStmtF) {
     if (db_.proveStatement < 1 || db_.proveStatement > db_.numStatements) return 0;
-    bool isHyp = false;
-    for (StmtId h : db_.reqHypSpan(db_.proveStatement)) {
-      if (h == statemNum) {
-        isHyp = true;
-        break;
-      }
-    }
-    if (!isHyp) {
-      for (StmtId h : db_.stmtMeta[static_cast<std::size_t>(db_.proveStatement)].optHypList) {
-        if (h == statemNum) {
-          isHyp = true;
-          break;
-        }
-      }
-    }
+    bool isHyp = db_.isReqHyp(db_.proveStatement, statemNum) ||
+                 db_.isOptHyp(db_.proveStatement, statemNum);
     if (!isHyp) return 0;
 
     unifier_.unifTrialCount = 1;
@@ -1338,7 +1325,11 @@ ProofString ProofAssistant::proveFloating(std::span<const TokenId> mString,
       return {h};
     }
   }
-  for (StmtId h : db_.stmtMeta[static_cast<std::size_t>(statemNum)].optHypList) {
+  if (pfOptHypsStmt_ != statemNum) {
+    pfOptHypsStmt_ = statemNum;
+    pfOptHyps_ = db_.getOptHypList(statemNum);
+  }
+  for (StmtId h : pfOptHyps_) {
     if (spansEqual(mString, db_.mathSpan(h))) {
       return {h};
     }
