@@ -17,7 +17,7 @@ constexpr int kMaxVersions = 9;
 }  // namespace
 
 ConsoleIO::~ConsoleIO() {
-  std::fflush(stdout);
+  if (!outputToString) std::fflush(stdout);
   if (logFileOpen && logFilePtr != nullptr) {
     std::fclose(logFilePtr);
     logFilePtr = nullptr;

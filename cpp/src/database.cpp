@@ -26,6 +26,7 @@ void Database::clear() {
   reqDisjBPool.clear();
 
   mathTokens.clear();
+  tokenIsVar.clear();
   numMathTokens = 0;
   dummyVarBase = 0;
   dummyVars = 0;

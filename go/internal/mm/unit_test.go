@@ -365,3 +365,44 @@ func TestParallelMinimizeWorkerParity(t *testing.T) {
 		}
 	}
 }
+
+func TestParallelVerifyProofsParity(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	ver := NewVerifier(db, parser, ioCtx)
+	cli := NewCommandLine(db, ioCtx)
+	cmds := NewCommands(db, parser, ver, cli, ioCtx)
+
+	var sb strings.Builder
+	sb.WriteString("$c |- wff $. $v p $. wp $f wff p $. ax $a |- p $.\n")
+	for i := 1; i <= 70; i++ {
+		switch i {
+		case 35:
+			sb.WriteString("inc35 $p |- p $= ( ) ? $.\n")
+		case 50:
+			sb.WriteString("bad50 $p |- p $= ( ) A $.\n")
+		default:
+			sb.WriteString("th" + FormatInt(int64(i)) + " $p |- p $= ( ax ) AB $.\n")
+		}
+	}
+	db.SourceBuf = sb.String()
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+	ioCtx.PrintString.Reset()
+	cmds.VerifyProofs("*", true)
+	out := ioCtx.PrintString.String()
+	if !strings.Contains(out, "inc35") {
+		t.Fatalf("expected incomplete warning for inc35, got: %s", out)
+	}
+	if !strings.Contains(out, "does not match") {
+		t.Fatalf("expected mismatch error for bad50, got: %s", out)
+	}
+}

@@ -1014,8 +1014,13 @@ func (p *Parser) ParseMathDecl() {
 	})
 
 	p.db.SymbolLenExists = make([]byte, p.db.MaxSymbolLen+1)
+	p.db.TokenIsVar = make([]byte, int(p.db.NumMathTokens)+1)
 	for i := TokenId(0); i < p.db.NumMathTokens; i++ {
-		p.db.SymbolLenExists[len(p.db.MathTokens[i].TokenName)] = 1
+		mt := &p.db.MathTokens[i]
+		p.db.SymbolLenExists[len(mt.TokenName)] = 1
+		if mt.TokenType == TokVar {
+			p.db.TokenIsVar[i] = 1
+		}
 	}
 
 	// Check for labels colliding with math tokens.
@@ -2716,6 +2721,160 @@ func (p *Parser) ParseCompressedProof(statemNum StmtId) byte {
 
 	wp.ErrorSeverity = returnFlag
 	return returnFlag
+}
+
+// ParseCompressedProofFast is a read-only zero-span fast path for parallel verification.
+// Returns true iff statemNum has a clean compressed proof (no errors, '?', or obsolete UV).
+func (p *Parser) ParseCompressedProofFast(statemNum StmtId, wp *WorkingProof) bool {
+	if p.db.HasDuplicateLabels {
+		return false
+	}
+	if statemNum < 1 || statemNum > p.db.NumStatements {
+		return false
+	}
+	if p.db.Statements[statemNum].Type != StmtP {
+		return false
+	}
+
+	psec := &p.db.StmtMeta[statemNum].ProofSection
+	sec := psec.View(p.db.SourceBuf)
+	n := len(sec)
+	pos := WhiteSpaceLen(sec)
+	if pos >= n || sec[pos] != '(' {
+		return false
+	}
+	pos++
+
+	wp.NumTokens = 0
+	wp.NumSteps = 0
+	wp.RpnStackPtr = 0
+	wp.ErrorCount = 0
+	wp.ErrorSeverity = 0
+	wp.ProofString = wp.ProofString[:0]
+	wp.CompressedPfLabelMap = wp.CompressedPfLabelMap[:0]
+
+	reqHyps := p.db.ReqHypSpan(statemNum)
+	if cap(wp.CompressedPfLabelMap) < len(reqHyps)+64 {
+		wp.CompressedPfLabelMap = make([]StmtId, len(reqHyps), len(reqHyps)+64)
+	} else {
+		wp.CompressedPfLabelMap = wp.CompressedPfLabelMap[:len(reqHyps)]
+	}
+	copy(wp.CompressedPfLabelMap, reqHyps)
+
+	stmts := p.db.Statements
+	for {
+		if pos < n {
+			pos += WhiteSpaceLen(sec[pos:])
+		}
+		tlen := ProofTokenLen(sec[pos:])
+		if tlen == 0 {
+			return false
+		}
+		if sec[pos] == ')' {
+			pos++
+			break
+		}
+		tv := sec[pos : pos+tlen]
+		pos += tlen
+
+		j := p.db.LookupAnyLabel(tv)
+		if j < 0 {
+			return false
+		}
+		jt := stmts[j].Type
+		if jt == StmtF || jt == StmtE {
+			if slices.Contains(reqHyps, j) {
+				return false
+			}
+			if jt != StmtF || !p.db.IsStmtActiveAt(j, statemNum) {
+				return false
+			}
+		} else if j >= statemNum {
+			return false
+		}
+		wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, j)
+	}
+
+	code := sec[pos:]
+	if strings.Contains(code, "UV") && !strings.Contains(code, "UU") {
+		return false
+	}
+	if cap(wp.ProofString) < len(code)+4 {
+		wp.ProofString = make(ProofString, 0, len(code)+4)
+	}
+
+	labelMapIndex := int64(0)
+	rpnDepth := 0
+	for pos < n {
+		ch := sec[pos]
+		if ch >= 'A' && ch <= 'T' {
+			labelMapIndex = saturatingMulAdd(labelMapIndex, 20, int64(ch-'A'))
+			if labelMapIndex < 0 || labelMapIndex >= int64(len(wp.CompressedPfLabelMap)) {
+				return false
+			}
+			stmt := wp.CompressedPfLabelMap[labelMapIndex]
+			wp.ProofString = append(wp.ProofString, stmt)
+			if stmt < 0 {
+				if stmt > -1000 {
+					return false
+				}
+				rpnDepth++
+			} else {
+				st := &stmts[stmt]
+				if st.Type == StmtA || st.Type == StmtP {
+					numReq := int(st.ReqHypLen)
+					if rpnDepth < numReq {
+						return false
+					}
+					rpnDepth = rpnDepth - numReq + 1
+				} else {
+					rpnDepth++
+				}
+			}
+			labelMapIndex = 0
+		} else if ch >= 'U' && ch <= 'Y' {
+			if labelMapIndex == 0 {
+				labelMapIndex = int64(ch-'U') + 1
+			} else {
+				labelMapIndex = saturatingMulAdd(labelMapIndex, 5, int64(ch-'U')+1)
+				if labelMapIndex == math.MaxInt64 {
+					return false
+				}
+			}
+		} else if ch == 'Z' {
+			if labelMapIndex != 0 || len(wp.ProofString) == 0 {
+				return false
+			}
+			last := wp.ProofString[len(wp.ProofString)-1]
+			if last < 0 {
+				return false
+			}
+			t := stmts[last].Type
+			if t != StmtA && t != StmtP {
+				return false
+			}
+			wp.CompressedPfLabelMap = append(wp.CompressedPfLabelMap, -1000-StmtId(len(wp.ProofString)-1))
+		} else if isAsciiSpace(ch) {
+			// skip
+		} else if ch == '$' {
+			if pos+1 < n && sec[pos+1] == '.' {
+				break
+			} else if pos+1 < n && sec[pos+1] == '(' {
+				pos += WhiteSpaceLen(sec[pos:])
+				continue
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
+		pos++
+	}
+	if labelMapIndex != 0 || len(wp.ProofString) == 0 || rpnDepth != 1 {
+		return false
+	}
+	wp.NumSteps = len(wp.ProofString)
+	return true
 }
 
 func (p *Parser) GetProof(statemNum StmtId, printFlag bool) ProofString {

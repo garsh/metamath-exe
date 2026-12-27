@@ -55,6 +55,9 @@ class Parser {
   // Proof parsing (populates db_.wrkProof).
   char parseProof(StmtId statemNum);
   char parseCompressedProof(StmtId statemNum);
+  // Zero-span read-only compressed proof fast path for parallel verification.
+  // Returns true iff statemNum is a clean compressed proof (no errors, '?', or obsolete UV).
+  bool parseCompressedProofFast(StmtId statemNum, WorkingProof& wp) const;
   ProofString getProof(StmtId statemNum, bool printFlag);
 
   // User math expression parser (supports dummy variables $1, $2, ...).

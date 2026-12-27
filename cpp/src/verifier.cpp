@@ -19,6 +19,7 @@ void Verifier::ensureScratchSize() {
   if (varSubst_.size() < need) {
     varSubst_.resize(need);
     varMark_.resize(need, 0);
+    disjVarSlot_.resize(need, -1);
   }
 }
 
@@ -26,12 +27,60 @@ void Verifier::buildTheoremDisjCache(StmtId theoremStmt) {
   if (cachedDisjStmt_ == theoremStmt) return;
   cachedDisjStmt_ = theoremStmt;
   theoremDisjPairs_.clear();
+  for (TokenId v : disjVarList_) {
+    disjVarSlot_[static_cast<std::size_t>(v)] = -1;
+  }
+  disjVarList_.clear();
+  useDisjBitmatrix_ = false;
 
   const auto reqA = db_.reqDisjASpan(theoremStmt);
   const auto reqB = db_.reqDisjBSpan(theoremStmt);
   const StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(theoremStmt)];
   const std::size_t total = reqA.size() + meta.optDisjVarsA.size();
   if (total == 0) return;
+
+  // Try compact 64-var bitmatrix first (covers virtually all theorems in set.mm).
+  bool fits64 = true;
+  auto ensureSlot = [&](TokenId v) noexcept -> int {
+    int8_t s = disjVarSlot_[static_cast<std::size_t>(v)];
+    if (s >= 0) return s;
+    if (disjVarList_.size() >= 64) {
+      fits64 = false;
+      return -1;
+    }
+    const int ns = static_cast<int>(disjVarList_.size());
+    disjVarSlot_[static_cast<std::size_t>(v)] = static_cast<int8_t>(ns);
+    disjVarList_.push_back(v);
+    disjMask_[ns] = 0;
+    return ns;
+  };
+
+  for (std::size_t i = 0; i < reqA.size() && fits64; ++i) {
+    const int sa = ensureSlot(reqA[i]);
+    const int sb = ensureSlot(reqB[i]);
+    if (fits64) {
+      disjMask_[sa] |= (uint64_t{1} << sb);
+      disjMask_[sb] |= (uint64_t{1} << sa);
+    }
+  }
+  for (std::size_t i = 0; i < meta.optDisjVarsA.size() && fits64; ++i) {
+    const int sa = ensureSlot(meta.optDisjVarsA[i]);
+    const int sb = ensureSlot(meta.optDisjVarsB[i]);
+    if (fits64) {
+      disjMask_[sa] |= (uint64_t{1} << sb);
+      disjMask_[sb] |= (uint64_t{1} << sa);
+    }
+  }
+
+  if (fits64) {
+    useDisjBitmatrix_ = true;
+    return;
+  }
+
+  for (TokenId v : disjVarList_) {
+    disjVarSlot_[static_cast<std::size_t>(v)] = -1;
+  }
+  disjVarList_.clear();
 
   theoremDisjPairs_.reserve(total);
   for (std::size_t i = 0; i < reqA.size(); ++i) {
@@ -46,6 +95,12 @@ void Verifier::buildTheoremDisjCache(StmtId theoremStmt) {
 }
 
 bool Verifier::theoremAllowsDisjoint(TokenId a, TokenId b) const noexcept {
+  if (useDisjBitmatrix_) {
+    const int8_t sa = disjVarSlot_[static_cast<std::size_t>(a)];
+    const int8_t sb = disjVarSlot_[static_cast<std::size_t>(b)];
+    if (sa < 0 || sb < 0) return false;
+    return (disjMask_[sa] & (uint64_t{1} << sb)) != 0;
+  }
   if (theoremDisjPairs_.empty()) return false;
   const uint64_t key = packPair(a, b);
   if (theoremDisjPairs_.size() <= 16) {
@@ -74,7 +129,12 @@ bool Verifier::tryFastAssignVar(StmtId substScheme,
                                 SliceRef& outSlice) {
   const Statement& scheme = db_.statements[static_cast<std::size_t>(substScheme)];
   const auto reqHyps = db_.reqHypSpan(substScheme);
-  const auto mathToks = db_.mathTokens.data();
+  const uint8_t* isVar = db_.tokenIsVar.data();
+  const std::size_t numDeclaredToks = db_.tokenIsVar.size();
+  auto tokIsVar = [&](TokenId t) noexcept -> bool {
+    return static_cast<std::size_t>(t) < numDeclaredToks ? (isVar[static_cast<std::size_t>(t)] != 0)
+                                                         : (db_.mathTokens[static_cast<std::size_t>(t)].tokenType == kTokVar);
+  };
 
   // Pass 1: Bind every variable from its unique 2-token $f hypothesis.
   for (std::size_t j = 0; j < reqHyps.size(); ++j) {
@@ -101,7 +161,7 @@ bool Verifier::tryFastAssignVar(StmtId substScheme,
       const TokenId* ip = slicePtr(inst);
       std::size_t q = 0;
       for (TokenId tok : hSpan) {
-        if (mathToks[static_cast<std::size_t>(tok)].tokenType == kTokCon) {
+        if (!tokIsVar(tok)) {
           if (q >= inst.length || ip[q] != tok) return false;
           ++q;
         } else {
@@ -132,35 +192,65 @@ bool Verifier::tryFastAssignVar(StmtId substScheme,
       if (subA.length == 1 && subB.length == 1) {
         const TokenId a = pA[0];
         const TokenId b = pB[0];
-        if (mathToks[static_cast<std::size_t>(a)].tokenType == kTokCon ||
-            mathToks[static_cast<std::size_t>(b)].tokenType == kTokCon) {
-          continue;
-        }
+        if (!tokIsVar(a) || !tokIsVar(b)) continue;
         if (a == b || !theoremAllowsDisjoint(a, b)) return false;
         continue;
       }
 
-      // General case: collect distinct variables in subA with generation stamp.
-      if (++markGen_ == 0) {
+      if (useDisjBitmatrix_) {
+        uint64_t maskA = 0;
+        for (uint32_t i = 0; i < subA.length; ++i) {
+          const TokenId tok = pA[i];
+          if (!tokIsVar(tok)) continue;
+          const int8_t sa = disjVarSlot_[static_cast<std::size_t>(tok)];
+          if (sa < 0) return false;
+          maskA |= (uint64_t{1} << sa);
+        }
+        if (maskA == 0) continue;
+        uint64_t maskB = 0;
+        for (uint32_t j = 0; j < subB.length; ++j) {
+          const TokenId tok = pB[j];
+          if (!tokIsVar(tok)) continue;
+          const int8_t sb = disjVarSlot_[static_cast<std::size_t>(tok)];
+          if (sb < 0) return false;
+          maskB |= (uint64_t{1} << sb);
+        }
+        if (maskB == 0) continue;
+        if (maskA & maskB) return false;
+        uint64_t m = maskA;
+        while (m != 0) {
+          const int sa = __builtin_ctzll(m);
+          m &= (m - 1);
+          if ((disjMask_[sa] & maskB) != maskB) return false;
+        }
+        continue;
+      }
+
+      // General case: collect distinct variables in subA with generation stamp,
+      // and deduplicate subB with genB = genA + 1.
+      if (markGen_ >= UINT32_MAX - 2u) {
         std::fill(varMark_.begin(), varMark_.end(), 0);
         markGen_ = 1;
       }
+      const uint32_t genA = ++markGen_;
+      const uint32_t genB = ++markGen_;
       aVars_.clear();
       for (uint32_t i = 0; i < subA.length; ++i) {
         const TokenId tok = pA[i];
-        if (mathToks[static_cast<std::size_t>(tok)].tokenType == kTokVar) {
-          if (varMark_[static_cast<std::size_t>(tok)] != markGen_) {
-            varMark_[static_cast<std::size_t>(tok)] = markGen_;
-            aVars_.push_back(tok);
-          }
+        if (tokIsVar(tok) && varMark_[static_cast<std::size_t>(tok)] != genA) {
+          varMark_[static_cast<std::size_t>(tok)] = genA;
+          aVars_.push_back(tok);
         }
       }
       if (aVars_.empty()) continue;
 
       for (uint32_t j = 0; j < subB.length; ++j) {
         const TokenId b = pB[j];
-        if (mathToks[static_cast<std::size_t>(b)].tokenType != kTokVar) continue;
-        if (varMark_[static_cast<std::size_t>(b)] == markGen_) return false;  // common variable
+        if (!tokIsVar(b)) continue;
+        const uint32_t mk = varMark_[static_cast<std::size_t>(b)];
+        if (mk == genA) return false;  // common variable
+        if (mk == genB) continue;      // already checked
+        varMark_[static_cast<std::size_t>(b)] = genB;
         for (TokenId a : aVars_) {
           if (!theoremAllowsDisjoint(a, b)) return false;
         }
@@ -168,27 +258,102 @@ bool Verifier::tryFastAssignVar(StmtId substScheme,
     }
   }
 
-  // Pass 4: Materialize substituted conclusion into tokenArena_.
+  // Pass 4: Pre-compute exact conclusion length, reserve once, and copy tightly.
   const auto conclSpan = db_.mathSpan(substScheme);
-  const std::size_t startOff = tokenArena_.size();
+  std::size_t outLen = 0;
   for (TokenId tok : conclSpan) {
-    if (mathToks[static_cast<std::size_t>(tok)].tokenType == kTokCon) {
-      tokenArena_.push_back(tok);
+    if (!tokIsVar(tok)) {
+      ++outLen;
+    } else {
+      outLen += varSubst_[static_cast<std::size_t>(tok)].length;
+    }
+  }
+  const std::size_t startOff = tokenArena_.size();
+  tokenArena_.reserve(startOff + outLen);
+  for (TokenId tok : conclSpan) {
+    if (!tokIsVar(tok)) {
+      tokenArena_.pushBackNoCheck(tok);
     } else {
       const SliceRef sub = varSubst_[static_cast<std::size_t>(tok)];
       if (sub.length > 0) {
         if (sub.inMathPool) {
-          tokenArena_.appendRaw(db_.mathPool.data() + sub.offset, sub.length);
+          tokenArena_.appendRawNoCheck(db_.mathPool.data() + sub.offset, sub.length);
         } else {
-          tokenArena_.appendSelf(sub.offset, sub.length);
+          tokenArena_.appendSelfNoCheck(sub.offset, sub.length);
         }
       }
     }
   }
   outSlice.offset = static_cast<uint32_t>(startOff);
-  outSlice.length = static_cast<uint32_t>(tokenArena_.size() - startOff);
+  outSlice.length = static_cast<uint32_t>(outLen);
   outSlice.inMathPool = false;
   outSlice.valid = true;
+  return true;
+}
+
+bool Verifier::verifyProofFast(StmtId statemNum, const WorkingProof& wp) {
+  if (db_.statements[static_cast<std::size_t>(statemNum)].type != kStmtP) return false;
+  if (wp.numSteps == 0) return false;
+
+  ensureScratchSize();
+  tokenArena_.clear();
+  if (stepSlices_.size() < wp.numSteps) {
+    stepSlices_.resize(wp.numSteps);
+  }
+  if (rpnSliceStack_.size() < wp.numSteps + 4) {
+    rpnSliceStack_.resize(wp.numSteps + 4);
+  }
+  cachedDisjStmt_ = -1;
+  buildTheoremDisjCache(statemNum);
+
+  const Statement* stmts = db_.statements.data();
+  const StmtId* proof = wp.proofString.data();
+  SliceRef* slices = stepSlices_.data();
+  SliceRef* rpn = rpnSliceStack_.data();
+  std::size_t sp = 0;
+
+  for (std::size_t step = 0; step < wp.numSteps; ++step) {
+    const StmtId stmt = proof[step];
+    if (stmt < 0) {
+      if (stmt <= -1000) {
+        const SliceRef sl = slices[static_cast<std::size_t>(-1000 - stmt)];
+        slices[step] = sl;
+        rpn[sp++] = sl;
+        continue;
+      }
+      return false;  // kProofUnknown or malformed
+    }
+    const Statement& st = stmts[static_cast<std::size_t>(stmt)];
+    if (st.type == kStmtE || st.type == kStmtF) {
+      const SliceRef sl{st.mathOffset, st.mathLen, true, true};
+      slices[step] = sl;
+      rpn[sp++] = sl;
+      continue;
+    }
+    if (st.type != kStmtA && st.type != kStmtP) return false;
+    if (!st.canFastVerify) return false;
+    const std::size_t numReqHyp = st.reqHypLen;
+    if (sp < numReqHyp) return false;
+    const std::size_t base = sp - numReqHyp;
+    SliceRef outSlice{};
+    if (!tryFastAssignVar(stmt, std::span<const SliceRef>(rpn + base, numReqHyp), outSlice)) {
+      return false;
+    }
+    slices[step] = outSlice;
+    rpn[base] = outSlice;
+    sp = base + 1;
+  }
+
+  if (sp != 1) return false;
+  const SliceRef finalSlice = rpn[0];
+  const auto expected = db_.mathSpan(statemNum);
+  if (!finalSlice.valid || finalSlice.length != expected.size()) return false;
+  if (!expected.empty()) {
+    const TokenId* fp = slicePtr(finalSlice);
+    if (std::memcmp(fp, expected.data(), expected.size() * sizeof(TokenId)) != 0) {
+      return false;
+    }
+  }
   return true;
 }
 

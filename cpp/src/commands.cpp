@@ -1,10 +1,13 @@
 #include "commands.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <thread>
 #include <unordered_set>
 
 #include "compress.hpp"
@@ -2662,7 +2665,7 @@ void Commands::eraseSource() {
 }
 
 void Commands::verifyProofs(std::string_view labelMatch, bool verifyFlag) {
-  const std::clock_t clockStart = std::clock();
+  const auto wallStart = std::chrono::steady_clock::now();
   const bool isAll = (labelMatch == "*");
   if (isAll && verifyFlag) {
     io_.print("0 10%%  20%%  30%%  40%%  50%%  60%%  70%%  80%%  90%% 100%%\n");
@@ -2671,6 +2674,52 @@ void Commands::verifyProofs(std::string_view labelMatch, bool verifyFlag) {
   bool errorFound = false;
   std::string emptyProofList;
   const StmtId total = db_.numStatements;
+
+  // Parallel read-only fast path for bulk verification.
+  std::vector<uint8_t> needsReplay;
+  bool usedParallel = false;
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::size_t numWorkers = std::min<std::size_t>(hw > 0 ? hw : 1, 8);
+  if (verifyFlag && !db_.hasDuplicateLabels && numWorkers > 1 && total >= 64) {
+    std::vector<StmtId> pStmts;
+    pStmts.reserve(static_cast<std::size_t>(total) / 4);
+    for (StmtId i = 1; i <= total; ++i) {
+      if (db_.statements[static_cast<std::size_t>(i)].type != kStmtP) continue;
+      if (!isAll && !db_.matchesLabelList(db_.stmtMeta[static_cast<std::size_t>(i)].labelName, labelMatch)) {
+        continue;
+      }
+      pStmts.push_back(i);
+    }
+    if (pStmts.size() >= 64) {
+      usedParallel = true;
+      needsReplay.assign(static_cast<std::size_t>(total) + 1, 1);
+      std::atomic<std::size_t> nextIdx{0};
+      const std::size_t chunk = 64;
+      const std::size_t nW = std::min<std::size_t>(numWorkers, (pStmts.size() + chunk - 1) / chunk);
+      std::vector<std::thread> threads;
+      threads.reserve(nW);
+      for (std::size_t w = 0; w < nW; ++w) {
+        threads.emplace_back([&]() {
+          ConsoleIO dummyIo;
+          dummyIo.outputToString = true;
+          WorkingProof wp;
+          Verifier ver(db_, parser_, dummyIo);
+          for (;;) {
+            const std::size_t start = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= pStmts.size()) break;
+            const std::size_t end = std::min(start + chunk, pStmts.size());
+            for (std::size_t idx = start; idx < end; ++idx) {
+              const StmtId s = pStmts[idx];
+              if (parser_.parseCompressedProofFast(s, wp) && ver.verifyProofFast(s, wp)) {
+                needsReplay[static_cast<std::size_t>(s)] = 0;
+              }
+            }
+          }
+        });
+      }
+      for (std::thread& th : threads) th.join();
+    }
+  }
 
   for (StmtId i = 1; i <= total; ++i) {
     if (isAll && verifyFlag && total > 0) {
@@ -2691,6 +2740,7 @@ void Commands::verifyProofs(std::string_view labelMatch, bool verifyFlag) {
       io_.printRaw(lbl);
       io_.printRaw(" ");
     }
+    if (usedParallel && needsReplay[static_cast<std::size_t>(i)] == 0) continue;
     const char k = parser_.parseProof(i);
     if (k >= 2) errorFound = true;
     if (k < 2 && verifyFlag) {
@@ -2712,7 +2762,7 @@ void Commands::verifyProofs(std::string_view labelMatch, bool verifyFlag) {
   if (emptyProofList.empty() && !errorFound && isAll) {
     if (verifyFlag) {
       const double elapsed =
-          static_cast<double>(std::clock() - clockStart) / CLOCKS_PER_SEC;
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
       io_.print("All proofs in the database were verified in %1.2f s.\n", elapsed);
     } else {
       io_.print("All proofs in the database passed the syntax-only check.\n");

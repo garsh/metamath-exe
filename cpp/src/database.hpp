@@ -379,6 +379,7 @@ struct StmtMatchInfo {
 
   // Math tokens (0-indexed).
   std::vector<MathToken> mathTokens;
+  std::vector<uint8_t> tokenIsVar;  // Dense 1-byte L1-resident cache (1 = kTokVar, 0 = kTokCon)
   TokenId numMathTokens = 0;   // Declared symbols ($c and $v); "$|$" boundary sits at [numMathTokens]
   TokenId dummyVarBase = 0;    // Index of "$|$" directly below PA dummy variables
   TokenId dummyVars = 0;       // Count of PA dummy variables declared

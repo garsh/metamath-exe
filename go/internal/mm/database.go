@@ -261,6 +261,7 @@ type Database struct {
 
 	// Math tokens (0-indexed).
 	MathTokens    []MathToken
+	TokenIsVar    []byte  // Dense 1-byte L1-resident cache (1 = TokVar, 0 = TokCon)
 	NumMathTokens TokenId // Declared symbols ($c and $v); "$|$" boundary sits at [NumMathTokens]
 	DummyVarBase  TokenId // Index of "$|$" directly below PA dummy variables
 	DummyVars     TokenId // Count of PA dummy variables declared
@@ -358,6 +359,7 @@ func (db *Database) Clear() {
 	db.ReqDisjBPool = nil
 
 	db.MathTokens = nil
+	db.TokenIsVar = nil
 	db.NumMathTokens = 0
 	db.DummyVarBase = 0
 	db.DummyVars = 0

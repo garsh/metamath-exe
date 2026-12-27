@@ -75,6 +75,18 @@ class PodBuffer {
     size_ += n;
   }
 
+  void pushBackNoCheck(T v) noexcept { data_[size_++] = v; }
+  void appendRawNoCheck(const T* src, std::size_t n) noexcept {
+    if (n == 0) return;
+    std::memcpy(data_ + size_, src, n * sizeof(T));
+    size_ += n;
+  }
+  void appendSelfNoCheck(std::size_t off, std::size_t n) noexcept {
+    if (n == 0) return;
+    std::memcpy(data_ + size_, data_ + off, n * sizeof(T));
+    size_ += n;
+  }
+
  private:
   T* data_ = nullptr;
   std::size_t size_ = 0;
@@ -117,6 +129,10 @@ class Verifier {
   // Verifies the proof currently loaded in db_.wrkProof for statemNum.
   // Returns: 0 = OK, 1 = incomplete ('?'), 2 = error, 3 = severe error, 4 = not $p.
   char verifyProof(StmtId statemNum, bool populateStepMathStrings = false);
+
+  // Thread-safe fast-path verifier for clean proofs loaded into caller-owned wp.
+  // Returns true iff verified cleanly without needing assignVar fallback or diagnostics.
+  bool verifyProofFast(StmtId statemNum, const WorkingProof& wp);
 
   // Materializes step math strings into db_.wrkProof.stepMathStrings (used by SHOW PROOF).
   void cleanWrkProof();
@@ -165,13 +181,18 @@ class Verifier {
   // Reusable per-proof scratch memory (zero heap allocations across set.mm!).
   PodBuffer<TokenId> tokenArena_;
   std::vector<SliceRef> stepSlices_;
+  std::vector<SliceRef> rpnSliceStack_;
   std::vector<SliceRef> varSubst_;
   std::vector<uint32_t> varMark_;
   std::vector<uint32_t> aVars_;
   uint32_t markGen_ = 1;
 
-  // Reusable theorem $d cache (sorted packed uint64 pairs (min, max)).
+  // Reusable theorem $d cache (bitmatrix for <= 64 distinct $d vars, else sorted pairs).
   StmtId cachedDisjStmt_ = -1;
+  bool useDisjBitmatrix_ = false;
+  uint64_t disjMask_[64]{};
+  std::vector<int8_t> disjVarSlot_;
+  std::vector<TokenId> disjVarList_;
   std::vector<uint64_t> theoremDisjPairs_;
   std::vector<SliceRef> hypInstBuf_;
 

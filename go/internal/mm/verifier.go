@@ -1,6 +1,8 @@
 package mm
 
 import (
+	"math"
+	"math/bits"
 	"slices"
 )
 
@@ -57,11 +59,16 @@ type Verifier struct {
 	// Reusable per-proof pointer-free scratch slices.
 	tokenArena       []TokenId
 	stepSlices       []sliceRef
+	rpnSliceStack    []sliceRef
 	varSubst         []sliceRef
 	varMark          []uint32
 	aVars            []TokenId
 	markGen          uint32
 	cachedDisjStmt   StmtId
+	useDisjBitmatrix bool
+	disjMask         [64]uint64
+	disjVarSlot      []int8
+	disjVarList      []TokenId
 	theoremDisjPairs []uint64
 	hypInstBuf       []sliceRef
 	bigSchemeBuf     MathString
@@ -93,6 +100,10 @@ func (v *Verifier) ensureScratchSize() {
 	if len(v.varSubst) < need {
 		v.varSubst = make([]sliceRef, need)
 		v.varMark = make([]uint32, need)
+		v.disjVarSlot = make([]int8, need)
+		for i := range v.disjVarSlot {
+			v.disjVarSlot[i] = -1
+		}
 	}
 }
 
@@ -102,6 +113,11 @@ func (v *Verifier) buildTheoremDisjCache(theoremStmt StmtId) {
 	}
 	v.cachedDisjStmt = theoremStmt
 	v.theoremDisjPairs = v.theoremDisjPairs[:0]
+	for _, dv := range v.disjVarList {
+		v.disjVarSlot[dv] = -1
+	}
+	v.disjVarList = v.disjVarList[:0]
+	v.useDisjBitmatrix = false
 
 	reqA := v.db.ReqDisjASpan(theoremStmt)
 	reqB := v.db.ReqDisjBSpan(theoremStmt)
@@ -110,6 +126,48 @@ func (v *Verifier) buildTheoremDisjCache(theoremStmt StmtId) {
 	if total == 0 {
 		return
 	}
+
+	fits64 := true
+	ensureSlot := func(tok TokenId) int {
+		s := v.disjVarSlot[tok]
+		if s >= 0 {
+			return int(s)
+		}
+		if len(v.disjVarList) >= 64 {
+			fits64 = false
+			return -1
+		}
+		ns := len(v.disjVarList)
+		v.disjVarSlot[tok] = int8(ns)
+		v.disjVarList = append(v.disjVarList, tok)
+		v.disjMask[ns] = 0
+		return ns
+	}
+	for i := 0; i < len(reqA) && fits64; i++ {
+		sa := ensureSlot(reqA[i])
+		sb := ensureSlot(reqB[i])
+		if fits64 {
+			v.disjMask[sa] |= uint64(1) << uint(sb)
+			v.disjMask[sb] |= uint64(1) << uint(sa)
+		}
+	}
+	for i := 0; i < len(meta.OptDisjVarsA) && fits64; i++ {
+		sa := ensureSlot(meta.OptDisjVarsA[i])
+		sb := ensureSlot(meta.OptDisjVarsB[i])
+		if fits64 {
+			v.disjMask[sa] |= uint64(1) << uint(sb)
+			v.disjMask[sb] |= uint64(1) << uint(sa)
+		}
+	}
+	if fits64 {
+		v.useDisjBitmatrix = true
+		return
+	}
+	for _, dv := range v.disjVarList {
+		v.disjVarSlot[dv] = -1
+	}
+	v.disjVarList = v.disjVarList[:0]
+
 	if cap(v.theoremDisjPairs) < total {
 		v.theoremDisjPairs = make([]uint64, 0, total)
 	}
@@ -125,6 +183,14 @@ func (v *Verifier) buildTheoremDisjCache(theoremStmt StmtId) {
 }
 
 func (v *Verifier) theoremAllowsDisjoint(a, b TokenId) bool {
+	if v.useDisjBitmatrix {
+		sa := v.disjVarSlot[a]
+		sb := v.disjVarSlot[b]
+		if sa < 0 || sb < 0 {
+			return false
+		}
+		return (v.disjMask[sa] & (uint64(1) << uint(sb))) != 0
+	}
 	pairs := v.theoremDisjPairs
 	if len(pairs) == 0 {
 		return false
@@ -157,7 +223,14 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 	db := v.db
 	scheme := &db.Statements[substScheme]
 	reqHyps := db.ReqHypSpan(substScheme)
-	mathToks := db.MathTokens
+	isVar := db.TokenIsVar
+	numDeclared := len(isVar)
+	tokIsVar := func(t TokenId) bool {
+		if int(t) < numDeclared {
+			return isVar[t] != 0
+		}
+		return db.MathTokens[t].TokenType == TokVar
+	}
 	varSubst := v.varSubst
 	mathPool := db.MathPool
 
@@ -201,7 +274,7 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 			ip := v.sliceData(inst)
 			q := 0
 			for _, tok := range hSpan {
-				if mathToks[tok].TokenType == TokCon {
+				if !tokIsVar(tok) {
 					if q >= len(ip) || ip[q] != tok {
 						return sliceRef{}, false
 					}
@@ -239,7 +312,7 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 			if subA.length == 1 && subB.length == 1 {
 				a := pA[0]
 				b := pB[0]
-				if mathToks[a].TokenType == TokCon || mathToks[b].TokenType == TokCon {
+				if !tokIsVar(a) || !tokIsVar(b) {
 					continue
 				}
 				if a == b || !v.theoremAllowsDisjoint(a, b) {
@@ -248,16 +321,61 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 				continue
 			}
 
-			v.markGen++
-			if v.markGen == 0 {
+			if v.useDisjBitmatrix {
+				var maskA uint64
+				for _, tok := range pA {
+					if !tokIsVar(tok) {
+						continue
+					}
+					sa := v.disjVarSlot[tok]
+					if sa < 0 {
+						return sliceRef{}, false
+					}
+					maskA |= uint64(1) << uint(sa)
+				}
+				if maskA == 0 {
+					continue
+				}
+				var maskB uint64
+				for _, tok := range pB {
+					if !tokIsVar(tok) {
+						continue
+					}
+					sb := v.disjVarSlot[tok]
+					if sb < 0 {
+						return sliceRef{}, false
+					}
+					maskB |= uint64(1) << uint(sb)
+				}
+				if maskB == 0 {
+					continue
+				}
+				if maskA&maskB != 0 {
+					return sliceRef{}, false
+				}
+				m := maskA
+				for m != 0 {
+					sa := bits.TrailingZeros64(m)
+					m &= m - 1
+					if v.disjMask[sa]&maskB != maskB {
+						return sliceRef{}, false
+					}
+				}
+				continue
+			}
+
+			if v.markGen >= math.MaxUint32-2 {
 				clear(v.varMark)
 				v.markGen = 1
 			}
-			gen := v.markGen
+			v.markGen++
+			genA := v.markGen
+			v.markGen++
+			genB := v.markGen
 			v.aVars = v.aVars[:0]
 			for _, tok := range pA {
-				if mathToks[tok].TokenType == TokVar && v.varMark[tok] != gen {
-					v.varMark[tok] = gen
+				if tokIsVar(tok) && v.varMark[tok] != genA {
+					v.varMark[tok] = genA
 					v.aVars = append(v.aVars, tok)
 				}
 			}
@@ -265,12 +383,17 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 				continue
 			}
 			for _, b := range pB {
-				if mathToks[b].TokenType != TokVar {
+				if !tokIsVar(b) {
 					continue
 				}
-				if v.varMark[b] == gen {
+				mk := v.varMark[b]
+				if mk == genA {
 					return sliceRef{}, false
 				}
+				if mk == genB {
+					continue
+				}
+				v.varMark[b] = genB
 				for _, a := range v.aVars {
 					if !v.theoremAllowsDisjoint(a, b) {
 						return sliceRef{}, false
@@ -280,32 +403,134 @@ func (v *Verifier) tryFastAssignVar(substScheme StmtId, hypInstances []sliceRef)
 		}
 	}
 
-	// Pass 4: Materialize substituted conclusion into tokenArena.
+	// Pass 4: Pre-compute exact conclusion length, grow arena once, and copy tightly.
 	conclSpan := mathPool[scheme.MathOffset : scheme.MathOffset+scheme.MathLen]
-	startOff := len(v.tokenArena)
+	outLen := 0
 	for _, tok := range conclSpan {
-		if mathToks[tok].TokenType == TokCon {
-			v.tokenArena = append(v.tokenArena, tok)
+		if !tokIsVar(tok) {
+			outLen++
+		} else {
+			outLen += int(varSubst[tok].length)
+		}
+	}
+	startOff := len(v.tokenArena)
+	if cap(v.tokenArena) < startOff+outLen {
+		newCap := cap(v.tokenArena) * 2
+		if newCap < startOff+outLen {
+			newCap = startOff + outLen + 256
+		}
+		grown := make([]TokenId, startOff+outLen, newCap)
+		copy(grown, v.tokenArena)
+		v.tokenArena = grown
+	} else {
+		v.tokenArena = v.tokenArena[:startOff+outLen]
+	}
+	dst := startOff
+	arena := v.tokenArena
+	for _, tok := range conclSpan {
+		if !tokIsVar(tok) {
+			arena[dst] = tok
+			dst++
 		} else {
 			sub := varSubst[tok]
 			if sub.length > 0 {
 				if sub.inMathPool {
-					v.tokenArena = append(v.tokenArena, mathPool[sub.offset:sub.offset+sub.length]...)
+					copy(arena[dst:], mathPool[sub.offset:sub.offset+sub.length])
 				} else {
-					// Append safe against reallocation because sub.offset is read before grow.
-					off := int(sub.offset)
-					end := off + int(sub.length)
-					v.tokenArena = append(v.tokenArena, v.tokenArena[off:end]...)
+					copy(arena[dst:], arena[sub.offset:sub.offset+sub.length])
 				}
+				dst += int(sub.length)
 			}
 		}
 	}
 	return sliceRef{
 		offset:     uint32(startOff),
-		length:     uint32(len(v.tokenArena) - startOff),
+		length:     uint32(outLen),
 		inMathPool: false,
 		valid:      true,
 	}, true
+}
+
+// VerifyProofFast is a thread-safe fast-path verifier for clean proofs loaded into wp.
+// Returns true iff verified cleanly without assignVar fallback or diagnostics.
+func (v *Verifier) VerifyProofFast(statemNum StmtId, wp *WorkingProof) bool {
+	db := v.db
+	if db.Statements[statemNum].Type != StmtP || wp.NumSteps == 0 {
+		return false
+	}
+	v.ensureScratchSize()
+	v.tokenArena = v.tokenArena[:0]
+	if cap(v.stepSlices) < wp.NumSteps {
+		v.stepSlices = make([]sliceRef, wp.NumSteps)
+	} else {
+		v.stepSlices = v.stepSlices[:wp.NumSteps]
+	}
+	if cap(v.rpnSliceStack) < wp.NumSteps+4 {
+		v.rpnSliceStack = make([]sliceRef, wp.NumSteps+4)
+	} else {
+		v.rpnSliceStack = v.rpnSliceStack[:wp.NumSteps+4]
+	}
+	v.cachedDisjStmt = -1
+	v.buildTheoremDisjCache(statemNum)
+
+	statements := db.Statements
+	proof := wp.ProofString
+	stepSlices := v.stepSlices
+	rpn := v.rpnSliceStack
+	sp := 0
+
+	for step := 0; step < wp.NumSteps; step++ {
+		stmt := proof[step]
+		if stmt < 0 {
+			if stmt <= -1000 {
+				sl := stepSlices[-1000-stmt]
+				stepSlices[step] = sl
+				rpn[sp] = sl
+				sp++
+				continue
+			}
+			return false
+		}
+		st := &statements[stmt]
+		if st.Type == StmtE || st.Type == StmtF {
+			sl := sliceRef{offset: st.MathOffset, length: st.MathLen, inMathPool: true, valid: true}
+			stepSlices[step] = sl
+			rpn[sp] = sl
+			sp++
+			continue
+		}
+		if st.Type != StmtA && st.Type != StmtP {
+			return false
+		}
+		if !st.CanFastVerify {
+			return false
+		}
+		numReqHyp := int(st.ReqHypLen)
+		if sp < numReqHyp {
+			return false
+		}
+		base := sp - numReqHyp
+		outSlice, ok := v.tryFastAssignVar(stmt, rpn[base:sp])
+		if !ok {
+			return false
+		}
+		stepSlices[step] = outSlice
+		rpn[base] = outSlice
+		sp = base + 1
+	}
+
+	if sp != 1 {
+		return false
+	}
+	finalSlice := rpn[0]
+	expected := db.MathSpan(statemNum)
+	if !finalSlice.valid || int(finalSlice.length) != len(expected) {
+		return false
+	}
+	if len(expected) > 0 && !slices.Equal(v.sliceData(finalSlice), expected) {
+		return false
+	}
+	return true
 }
 
 func (v *Verifier) VerifyProof(statemNum StmtId, populateStepMathStrings bool) byte {

@@ -991,10 +991,13 @@ void Parser::parseMathDecl() {
   sep.endStatement = db_.numStatements;
   db_.mathTokens.push_back(std::move(sep));
 
-  // Build symbol length existence bitmap
+  // Build symbol length existence bitmap and dense tokenIsVar table.
   db_.symbolLenExists.assign(db_.maxSymbolLen + 1, 0);
+  db_.tokenIsVar.assign(static_cast<std::size_t>(db_.numMathTokens) + 1, 0);
   for (TokenId i = 0; i < db_.numMathTokens; ++i) {
-    db_.symbolLenExists[db_.mathTokens[static_cast<std::size_t>(i)].tokenName.size()] = 1;
+    const MathToken& mt = db_.mathTokens[static_cast<std::size_t>(i)];
+    db_.symbolLenExists[mt.tokenName.size()] = 1;
+    db_.tokenIsVar[static_cast<std::size_t>(i)] = (mt.tokenType == kTokVar) ? 1 : 0;
   }
 
   // Check for labels colliding with math tokens
@@ -2535,6 +2538,130 @@ char Parser::parseCompressedProof(StmtId statemNum) {
 
   wp.errorSeverity = returnFlag;
   return returnFlag;
+}
+
+bool Parser::parseCompressedProofFast(StmtId statemNum, WorkingProof& wp) const {
+  if (db_.hasDuplicateLabels) return false;
+  if (statemNum < 1 || statemNum > db_.numStatements) return false;
+  const Statement& targetSt = db_.statements[static_cast<std::size_t>(statemNum)];
+  if (targetSt.type != kStmtP) return false;
+
+  const SectionSlice& psec = db_.stmtMeta[static_cast<std::size_t>(statemNum)].proofSection;
+  const std::string_view sec = psec.view(db_.sourceBuf);
+  const std::size_t n = sec.size();
+  std::size_t pos = whiteSpaceLen(sec);
+  if (pos >= n || sec[pos] != '(') return false;
+  ++pos;
+
+  wp.numTokens = 0;
+  wp.numSteps = 0;
+  wp.rpnStackPtr = 0;
+  wp.errorCount = 0;
+  wp.errorSeverity = 0;
+  wp.proofString.clear();
+  wp.compressedPfLabelMap.clear();
+
+  const auto reqHyps = db_.reqHypSpan(statemNum);
+  wp.compressedPfLabelMap.reserve(reqHyps.size() + 64);
+  for (StmtId h : reqHyps) wp.compressedPfLabelMap.push_back(h);
+
+  const Statement* stmts = db_.statements.data();
+  while (true) {
+    if (pos < n) pos += whiteSpaceLen(sec.substr(pos));
+    const std::size_t tlen = proofTokenLenInSection(sec, pos);
+    if (tlen == 0) return false;
+    if (sec[pos] == ')') {
+      ++pos;
+      break;
+    }
+    const std::string_view tv = sec.substr(pos, tlen);
+    pos += tlen;
+
+    const StmtId j = db_.lookupAnyLabel(tv);
+    if (j < 0) return false;
+    const char jt = stmts[static_cast<std::size_t>(j)].type;
+    if (jt == kStmtF || jt == kStmtE) {
+      if (std::find(reqHyps.begin(), reqHyps.end(), j) != reqHyps.end()) return false;
+      if (jt != kStmtF || !db_.isStmtActiveAt(j, statemNum)) return false;
+    } else if (j >= statemNum) {
+      return false;
+    }
+    wp.compressedPfLabelMap.push_back(j);
+  }
+
+  const std::string_view code = sec.substr(pos);
+  if (code.find("UV") != std::string_view::npos && code.find("UU") == std::string_view::npos) {
+    return false;
+  }
+
+  wp.proofString.reserve(code.size() + 4);
+  const std::size_t baseMapSize = wp.compressedPfLabelMap.size();
+  (void)baseMapSize;
+  long labelMapIndex = 0;
+  long rpnDepth = 0;
+  bool seenDot = false;
+
+  while (pos < n) {
+    const unsigned char ch = static_cast<unsigned char>(sec[pos]);
+    if (ch >= 'A' && ch <= 'T') {
+      labelMapIndex = saturatingMulAdd(labelMapIndex, 20, ch - 'A');
+      if (labelMapIndex < 0 ||
+          static_cast<std::size_t>(labelMapIndex) >= wp.compressedPfLabelMap.size()) {
+        return false;
+      }
+      const StmtId stmt = wp.compressedPfLabelMap[static_cast<std::size_t>(labelMapIndex)];
+      wp.proofString.push_back(stmt);
+      if (stmt < 0) {
+        if (stmt > -1000) return false;
+        ++rpnDepth;
+      } else {
+        const Statement& st = stmts[static_cast<std::size_t>(stmt)];
+        if (st.type == kStmtA || st.type == kStmtP) {
+          const long numReq = static_cast<long>(st.reqHypLen);
+          if (rpnDepth < numReq) return false;
+          rpnDepth = rpnDepth - numReq + 1;
+        } else {
+          ++rpnDepth;
+        }
+      }
+      labelMapIndex = 0;
+    } else if (ch >= 'U' && ch <= 'Y') {
+      if (labelMapIndex == 0) {
+        labelMapIndex = (ch - 'U') + 1;
+      } else {
+        labelMapIndex = saturatingMulAdd(labelMapIndex, 5, (ch - 'U') + 1);
+        if (labelMapIndex == LONG_MAX) return false;
+      }
+    } else if (ch == 'Z') {
+      if (labelMapIndex != 0 || wp.proofString.empty()) return false;
+      const StmtId last = wp.proofString.back();
+      if (last < 0) return false;
+      const char t = stmts[static_cast<std::size_t>(last)].type;
+      if (t != kStmtA && t != kStmtP) return false;
+      wp.compressedPfLabelMap.push_back(
+          -1000 - static_cast<StmtId>(wp.proofString.size() - 1));
+    } else if (isAsciiSpace(ch)) {
+      // skip
+    } else if (ch == '$') {
+      if (pos + 1 < n && sec[pos + 1] == '.') {
+        seenDot = true;
+        break;
+      } else if (pos + 1 < n && sec[pos + 1] == '(') {
+        pos += whiteSpaceLen(sec.substr(pos));
+        continue;
+      } else {
+        return false;
+      }
+    } else {
+      // Includes '?' (incomplete proof) or invalid characters -> serial fallback.
+      return false;
+    }
+    ++pos;
+  }
+  (void)seenDot;
+  if (labelMapIndex != 0 || wp.proofString.empty() || rpnDepth != 1) return false;
+  wp.numSteps = wp.proofString.size();
+  return true;
 }
 
 ProofString Parser::getProof(StmtId statemNum, bool printFlag) {

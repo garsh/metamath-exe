@@ -5,6 +5,8 @@
 #include <thread>
 #include <vector>
 
+#include "cli.hpp"
+#include "commands.hpp"
 #include "compress.hpp"
 #include "database.hpp"
 #include "fatal.hpp"
@@ -337,6 +339,40 @@ bool test_parallel_minimize_worker_parity() {
   return true;
 }
 
+bool test_parallel_verify_proofs_parity() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Verifier ver(db, parser, io);
+  CommandLine cli(db, io);
+  Commands cmds(db, parser, ver, cli, io);
+
+  std::string src =
+      "$c |- wff $. $v p $. wp $f wff p $. ax $a |- p $.\n";
+  for (int i = 1; i <= 70; ++i) {
+    if (i == 35) {
+      src += "inc" + std::to_string(i) + " $p |- p $= ( ) ? $.\n";
+    } else if (i == 50) {
+      src += "bad" + std::to_string(i) + " $p |- p $= ( ) A $.\n";
+    } else {
+      src += "th" + std::to_string(i) + " $p |- p $= ( ax ) AB $.\n";
+    }
+  }
+  db.sourceBuf = src;
+  bool minZero = false;
+  if (!parser.readRawSource()) return false;
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minZero);
+  io.printString.clear();
+  cmds.verifyProofs("*", true);
+  if (io.printString.find("inc35") == std::string::npos) return false;
+  if (io.printString.find("does not match") == std::string::npos) return false;
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -351,6 +387,7 @@ int main() {
   runTest(test_unifier_basic, "unifier::basic");
   runTest(test_assert_index_and_memo, "pa::assert_index_and_memo");
   runTest(test_parallel_minimize_worker_parity, "pa::parallel_minimize_worker_parity");
+  runTest(test_parallel_verify_proofs_parity, "verify::parallel_verify_proofs_parity");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

@@ -3,9 +3,12 @@ package mm
 import (
 	"bufio"
 	"fmt"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -3253,6 +3256,67 @@ func (c *Commands) VerifyProofs(labelMatch string, verifyFlag bool) {
 	var emptyProofList strings.Builder
 	total := c.db.NumStatements
 
+	// Parallel read-only fast path for bulk verification.
+	var needsReplay []byte
+	usedParallel := false
+	numWorkers := runtime.GOMAXPROCS(0)
+	if numWorkers > 8 {
+		numWorkers = 8
+	}
+	if verifyFlag && !c.db.HasDuplicateLabels && numWorkers > 1 && total >= 64 {
+		pStmts := make([]StmtId, 0, int(total)/4)
+		for i := StmtId(1); i <= total; i++ {
+			if c.db.Statements[i].Type != StmtP {
+				continue
+			}
+			if !isAll && !c.db.MatchesLabelList(c.db.StmtMeta[i].LabelName, labelMatch, '*', '?') {
+				continue
+			}
+			pStmts = append(pStmts, i)
+		}
+		if len(pStmts) >= 64 {
+			usedParallel = true
+			needsReplay = make([]byte, int(total)+1)
+			for i := range needsReplay {
+				needsReplay[i] = 1
+			}
+			const chunk = 64
+			nW := (len(pStmts) + chunk - 1) / chunk
+			if nW > numWorkers {
+				nW = numWorkers
+			}
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for w := 0; w < nW; w++ {
+				go func() {
+					defer wg.Done()
+					dummyIO := NewConsoleIO()
+					dummyIO.OutputToString = true
+					var wp WorkingProof
+					ver := NewVerifier(c.db, c.parser, dummyIO)
+					for {
+						start := int(nextIdx.Add(chunk) - chunk)
+						if start >= len(pStmts) {
+							return
+						}
+						end := start + chunk
+						if end > len(pStmts) {
+							end = len(pStmts)
+						}
+						for idx := start; idx < end; idx++ {
+							s := pStmts[idx]
+							if c.parser.ParseCompressedProofFast(s, &wp) && ver.VerifyProofFast(s, &wp) {
+								needsReplay[s] = 0
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
 	for i := StmtId(1); i <= total; i++ {
 		if isAll && verifyFlag && total > 0 {
 			for lineLen < int((50*int64(i))/int64(total)) {
@@ -3275,6 +3339,9 @@ func (c *Commands) VerifyProofs(labelMatch string, verifyFlag bool) {
 			}
 			c.io.PrintRaw(lbl)
 			c.io.PrintRaw(" ")
+		}
+		if usedParallel && needsReplay[i] == 0 {
+			continue
 		}
 		k := c.parser.ParseProof(i)
 		if k >= 2 {
