@@ -169,6 +169,10 @@ type Parser struct {
 	potentialStatements int
 	previousType        byte
 	dollarDpos          int
+	// scratchA/B are reused by outputStatement so rewrap does not allocate
+	// a fresh buffer for every statement. string() copies before reuse.
+	scratchA []byte
+	scratchB []byte
 }
 
 func NewParser(db *Database, ioCtx *ConsoleIO) *Parser {
@@ -2195,7 +2199,8 @@ func (p *Parser) ParseCompressedProof(statemNum StmtId) byte {
 	}
 	pos++
 
-	var labelSpans []TokenSpan
+	// LabelSpans is reset by ClearForProof and reused so each proof does not
+	// allocate its own TokenSpan buffer.
 	for {
 		if pos < len(sec) {
 			pos += WhiteSpaceLen(sec[pos:])
@@ -2215,9 +2220,10 @@ func (p *Parser) ParseCompressedProof(statemNum StmtId) byte {
 			pos++
 			break
 		}
-		labelSpans = append(labelSpans, TokenSpan{Offset: pos, Length: tlen, IsChangedSection: psec.Changed})
+		wp.LabelSpans = append(wp.LabelSpans, TokenSpan{Offset: pos, Length: tlen, IsChangedSection: psec.Changed})
 		pos += tlen
 	}
+	labelSpans := wp.LabelSpans
 
 	startProofPos := pos
 	for _, h := range meta.OptHypList {
@@ -2829,7 +2835,22 @@ func (p *Parser) RewrapComment(commentIn string) string {
 	return string(b)
 }
 
+func (p *Parser) scratchBuf(slot, n int) []byte {
+	buf := &p.scratchA
+	if slot != 0 {
+		buf = &p.scratchB
+	}
+	if cap(*buf) < n {
+		*buf = make([]byte, 0, n)
+	}
+	return (*buf)[:0]
+}
+
 func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
+	return p.outputStatement(stmt, reformatFlag, true)
+}
+
+func (p *Parser) outputStatement(stmt StmtId, reformatFlag int, wantText bool) string {
 	if stmt == 1 {
 		p.previousType = StmtIllegal
 		p.dollarDpos = 0
@@ -2862,7 +2883,7 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 
 		// Strip trailing spaces before '\n' in linear time.
 		{
-			cleaned := make([]byte, 0, len(labelSection))
+			cleaned := p.scratchBuf(0, len(labelSection))
 			for i := 0; i < len(labelSection); i++ {
 				c := labelSection[i]
 				if c == '\n' {
@@ -2873,7 +2894,7 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 				cleaned = append(cleaned, c)
 			}
 			// Collapse 4+ consecutive newlines to 3.
-			collapsed := make([]byte, 0, len(cleaned))
+			collapsed := p.scratchBuf(1, len(cleaned))
 			nlRun := 0
 			for _, c := range cleaned {
 				if c == '\n' {
@@ -2961,8 +2982,8 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 				if reformatFlag == 2 {
 					comment = p.RewrapComment(comment)
 				}
-				indented := make([]byte, 0, len(comment)+32)
 				padStr := Space(indent + 3)
+				indented := p.scratchBuf(0, len(comment)+len(padStr)*(strings.Count(comment, "\n")+1)+8)
 				for i := 0; i < len(comment); i++ {
 					indented = append(indented, comment[i])
 					if comment[i] == '\n' {
@@ -3001,7 +3022,7 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 				comment += "\n"
 			}
 
-			cleaned := make([]byte, 0, len(comment))
+			cleaned := p.scratchBuf(0, len(comment))
 			for i := 0; i < len(comment); i++ {
 				c := comment[i]
 				if c == '\n' {
@@ -3031,7 +3052,7 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 
 		// Reformat mathSection in linear time.
 		{
-			mclean := make([]byte, 0, len(mathSection))
+			mclean := p.scratchBuf(0, len(mathSection))
 			for i := 0; i < len(mathSection); i++ {
 				c := mathSection[i]
 				if c == '\n' && len(mclean) > 0 && mclean[len(mclean)-1] == '\n' {
@@ -3063,6 +3084,15 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 		p.previousType = st.Type
 	}
 
+	if labelSection != labelSave {
+		meta.LabelSection.SetOwned(labelSection)
+	}
+	if mathSection != mathSave {
+		meta.MathSection.SetOwned(mathSection)
+	}
+	if !wantText {
+		return ""
+	}
 	var sb strings.Builder
 	sb.Grow(len(labelSection) + len(mathSection) + len(proofSection) + 8)
 	sb.WriteString(labelSection)
@@ -3075,13 +3105,6 @@ func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
 			sb.WriteString(proofSection)
 		}
 		sb.WriteString("$.")
-	}
-
-	if labelSection != labelSave {
-		meta.LabelSection.SetOwned(labelSection)
-	}
-	if mathSection != mathSave {
-		meta.MathSection.SetOwned(mathSection)
 	}
 	return sb.String()
 }

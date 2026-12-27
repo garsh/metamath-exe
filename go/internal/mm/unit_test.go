@@ -107,6 +107,15 @@ func TestStrUtilBasic(t *testing.T) {
 	if Edit("  a   b\tc  ", EditDiscardLeadingBlanks|EditDiscardTrailingBlanks|EditReduceBlanks) != "a b c" {
 		t.Fatal("edit reduce failed")
 	}
+	if Edit("a b c", EditDiscardLeadingBlanks|EditDiscardTrailingBlanks|EditReduceBlanks) != "a b c" {
+		t.Fatal("edit reduce unchanged failed")
+	}
+	if Edit("ABC", EditUpperCase) != "ABC" || Edit("AbC", EditUpperCase) != "ABC" {
+		t.Fatal("edit upper unchanged failed")
+	}
+	if Edit("ab\x00CD", EditUpperCase) != "AB" {
+		t.Fatal("edit upper nul failed")
+	}
 	if Edit("abc[x]", EditUpperCase|EditBracketsToParens) != "ABC(X)" {
 		t.Fatal("edit upper/brackets failed")
 	}

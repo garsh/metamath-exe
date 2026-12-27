@@ -1528,6 +1528,7 @@ func (s *session) handleShowUsage() {
 	}
 
 	s.cli.ShowStatement = 0
+	s.cmds.ensureUsageIndex()
 	for i := StmtId(1); i <= s.db.NumStatements; i++ {
 		lbl := s.stmtLabel(i)
 		if lbl == "" {
@@ -1841,6 +1842,7 @@ func (s *session) handleShowOrSaveProof(proofSavedFlag *bool) {
 				}
 				saved = saved[:len(saved)-3]
 				s.db.StmtMeta[outStmt].ProofSection.SetOwned(saved)
+				s.db.InvalidateUsageIndex()
 				if !pipFlag {
 					if !(fastFlag && labelMatch == "*") {
 						s.io.PrintLongLine("The proof of \""+s.stmtLabel(outStmt)+
@@ -2509,6 +2511,7 @@ func (s *session) handleMinimizeWith() {
 	mathboxFlag := s.cli.SwitchPos("INCLUDE_MATHBOXES") != 0
 	overrideFlag := s.cli.SwitchPos("OVERRIDE") != 0 || !s.db.GlobalDiscouragement
 	hasWild := strings.ContainsAny(s.cli.FullArg[1], "*?~%,")
+	matchAll := s.cli.FullArg[1] == "*"
 
 	s.pa.ProofChangedFlag = false
 	s.tex.AssignMathboxInfo()
@@ -2537,6 +2540,7 @@ func (s *session) handleMinimizeWith() {
 	verifyTrialDisjoint := func(compProof string) bool {
 		saved := s.db.StmtMeta[proveStmt].ProofSection
 		s.db.StmtMeta[proveStmt].ProofSection.SetOwned(" " + compProof + " $.")
+		s.db.InvalidateUsageIndex()
 		s.io.OutputToString = true
 		s.io.PrintString.Reset()
 		s.parser.ParseProof(proveStmt)
@@ -2586,7 +2590,7 @@ func (s *session) handleMinimizeWith() {
 				continue
 			}
 			kLbl := s.stmtLabel(k)
-			if !s.db.MatchesLabelList(kLbl, s.cli.FullArg[1], '*', '?') {
+			if !matchAll && !s.db.MatchesLabelList(kLbl, s.cli.FullArg[1], '*', '?') {
 				continue
 			}
 			if exceptPos != 0 && s.db.MatchesLabelList(kLbl, s.cli.FullArg[exceptPos+1], '*', '?') {
@@ -2603,10 +2607,16 @@ func (s *session) handleMinimizeWith() {
 			}
 
 			m := len(s.pa.Pip.Proof)
-			beforePf := slices.Clone(s.pa.Pip.Proof)
-			s.pa.MinimizeProof(k, proveStmt, mayGrow)
+			// MAY_GROW can replace a subproof with different steps of the same
+			// length, so only that path needs the before-image. The default path
+			// commits a replacement only when the subproof gets shorter.
+			var beforePf ProofString
+			if mayGrow {
+				beforePf = slices.Clone(s.pa.Pip.Proof)
+			}
+			changed := s.pa.MinimizeProof(k, proveStmt, mayGrow)
 			n := len(s.pa.Pip.Proof)
-			if slices.Equal(s.pa.Pip.Proof, beforePf) {
+			if !changed || (mayGrow && slices.Equal(s.pa.Pip.Proof, beforePf)) {
 				continue
 			}
 
@@ -2621,6 +2631,7 @@ func (s *session) handleMinimizeWith() {
 				baseComp := CompressProof(s.db, SquishProof(s.db, saveRevert.Proof, s.io), proveStmt, false, s.io)
 				saved := s.db.StmtMeta[proveStmt].ProofSection
 				s.db.StmtMeta[proveStmt].ProofSection.SetOwned(" " + baseComp + " $.")
+				s.db.InvalidateUsageIndex()
 				traceProofFlags = make([]byte, s.db.NumStatements+1)
 				s.cmds.TraceProofWork(proveStmt, true, "", traceProofFlags, &dummyUnproved)
 				s.db.StmtMeta[proveStmt].ProofSection = saved

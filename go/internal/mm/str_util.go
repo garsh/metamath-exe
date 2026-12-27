@@ -78,6 +78,59 @@ func Right(s string, n int) string {
 	return s[n-1:]
 }
 
+// editReturnsInput reports whether Edit(sin, control) would return sin unchanged.
+// Only the flag combinations that dominate verify markup are handled; every
+// other combination falls through to the allocating path.
+func editReturnsInput(sin string, control int) (string, bool) {
+	const trim = EditDiscardLeadingBlanks | EditDiscardTrailingBlanks
+	const trimReduce = trim | EditReduceBlanks
+	switch control {
+	case EditUpperCase, trim, trimReduce:
+	default:
+		return "", false
+	}
+	n := len(sin)
+	for i := 0; i < n; i++ {
+		if sin[i] == 0 {
+			return "", false
+		}
+	}
+	if control == EditUpperCase {
+		for i := 0; i < n; i++ {
+			if sin[i] >= 'a' && sin[i] <= 'z' {
+				return "", false
+			}
+		}
+		return sin, true
+	}
+	i := 0
+	for i < n && (sin[i] == ' ' || sin[i] == '\t') {
+		i++
+	}
+	j := n
+	for j > i && (sin[j-1] == ' ' || sin[j-1] == '\t') {
+		j--
+	}
+	if control == trimReduce {
+		prevBlank := false
+		for k := i; k < j; k++ {
+			c := sin[k]
+			if c == ' ' || c == '\t' {
+				if prevBlank || c == '\t' {
+					return "", false
+				}
+				prevBlank = true
+			} else {
+				prevBlank = false
+			}
+		}
+	}
+	if i == 0 && j == n {
+		return sin, true
+	}
+	return "", false
+}
+
 // Edit applies VMS-BASIC edit() transformations matching mmvstr.c / str_util.cpp.
 // Operates strictly on raw bytes.
 func Edit(sin string, control int) string {
@@ -100,6 +153,9 @@ func Edit(sin string, control int) string {
 	// Fast zero-alloc check for common DiscardCR on CR-free lines.
 	if control == EditDiscardCR && strings.IndexByte(sin, '\r') < 0 && strings.IndexByte(sin, 0) < 0 {
 		return sin
+	}
+	if unchanged, ok := editReturnsInput(sin, control); ok {
+		return unchanged
 	}
 
 	out := make([]byte, 0, len(sin))

@@ -758,6 +758,7 @@ func (c *Commands) TypeStatement(showStmt StmtId, briefFlag, commentOnlyFlag, te
 					pfStr := c.db.CvtRToString(pf, false, 0, c.io)
 					savedProofSec := mutMeta.ProofSection
 					mutMeta.ProofSection.SetOwned(pfStr)
+					c.db.InvalidateUsageIndex()
 
 					c.TypeProof(showStmt, false, 0, 0, 0, false, true, false, false, false,
 						true, 0, false, true, true)
@@ -2506,8 +2507,114 @@ func (c *Commands) countStepsRec(statemNum StmtId, essentialFlag bool, st *count
 	return stepCount
 }
 
+// ensureUsageIndex parses each proof once and records direct statement
+// references. Later TraceUsage calls answer from that index until a stored
+// proof changes or the database is cleared.
+func (c *Commands) ensureUsageIndex() {
+	db := c.db
+	if db.usageIndexReady {
+		return
+	}
+	n := int(db.NumStatements)
+	users := make([][]StmtId, n+1)
+	mark := make([]uint32, n+1)
+	gen := uint32(1)
+	for stmt := StmtId(1); stmt <= db.NumStatements; stmt++ {
+		if db.Statements[stmt].Type != StmtP {
+			continue
+		}
+		var proof []StmtId
+		if c.parser.ParseProof(stmt) > 1 {
+			// Same as the unindexed scan: a severe error contributes no references.
+			proof = nil
+		} else {
+			proof = db.WrkProof.ProofString
+		}
+		gen++
+		if gen == 0 {
+			clear(mark)
+			gen = 1
+		}
+		for _, s := range proof {
+			// Only an earlier real statement can be reported. The forward scan
+			// starts at the target and walks later proofs, so a future or local
+			// reference (negative id) must not create an edge.
+			if s < 1 || int(s) > n || s >= stmt {
+				continue
+			}
+			if mark[s] == gen {
+				continue
+			}
+			mark[s] = gen
+			users[s] = append(users[s], stmt)
+		}
+	}
+	db.usageDirect = users
+	db.usageIndexReady = true
+}
+
+// traceUsageIndexed answers TraceUsage from usageDirect.
+func (c *Commands) traceUsageIndexed(statemNum StmtId, recursiveFlag bool, cutoffStmt StmtId) []byte {
+	n := c.db.NumStatements
+	if cutoffStmt == 0 || cutoffStmt > n {
+		cutoffStmt = n
+	}
+	used := make([]byte, n+1)
+	users := c.db.usageDirect
+	if statemNum < 1 || int(statemNum) >= len(users) {
+		return used
+	}
+	if !recursiveFlag {
+		anyUsed := false
+		for _, s := range users[statemNum] {
+			if s > cutoffStmt {
+				break
+			}
+			used[s] = 1
+			anyUsed = true
+		}
+		if anyUsed {
+			used[0] = 1
+		}
+		return used
+	}
+	// Edges point from a referenced statement to a later proof, which is the
+	// same reachability as the forward scan that marks a proof when any step
+	// is already used.
+	seen := make([]byte, n+1)
+	queue := make([]StmtId, 0, 16)
+	seen[statemNum] = 1
+	queue = append(queue, statemNum)
+	anyUsed := false
+	for qi := 0; qi < len(queue); qi++ {
+		u := queue[qi]
+		if int(u) >= len(users) {
+			continue
+		}
+		for _, s := range users[u] {
+			if s > cutoffStmt {
+				break
+			}
+			if seen[s] != 0 {
+				continue
+			}
+			seen[s] = 1
+			used[s] = 1
+			anyUsed = true
+			queue = append(queue, s)
+		}
+	}
+	if anyUsed {
+		used[0] = 1
+	}
+	return used
+}
+
 // TraceUsage returns a slice sized NumStatements+1 where [0]=1 if any use, [stmt]=1 if stmt uses statemNum.
 func (c *Commands) TraceUsage(statemNum StmtId, recursiveFlag bool, cutoffStmt StmtId) []byte {
+	if c.db.usageIndexReady {
+		return c.traceUsageIndexed(statemNum, recursiveFlag, cutoffStmt)
+	}
 	stType := c.db.Statements[statemNum].Type
 	notEFRec := stType != StmtE && stType != StmtF && !recursiveFlag
 	targetLabel := c.db.StmtMeta[statemNum].LabelName
@@ -2597,7 +2704,7 @@ func (c *Commands) WriteSource(reformatFlag byte, splitFlag, noVersioningFlag, k
 	}
 	if reformatFlag > 0 {
 		for i := StmtId(1); i <= c.db.NumStatements+1; i++ {
-			_ = c.parser.OutputStatement(i, int(reformatFlag))
+			_ = c.parser.outputStatement(i, int(reformatFlag), false)
 		}
 	}
 	buffer := c.parser.WriteSourceToBuffer()

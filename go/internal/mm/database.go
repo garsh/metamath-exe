@@ -184,6 +184,7 @@ type WorkingProof struct {
 	ErrorSeverity        byte // 0=OK, 1=unknown('?'), 2=error, 3=severe, 4=not $p
 	TokenSpans           []TokenSpan
 	StepSpans            []TokenSpan
+	LabelSpans           []TokenSpan // reused across compressed proofs
 	LocalLabelFlag       []bool
 	ProofString          ProofString
 	RpnStack             []int
@@ -202,6 +203,7 @@ func (w *WorkingProof) ClearForProof() {
 	w.ErrorSeverity = 0
 	w.TokenSpans = w.TokenSpans[:0]
 	w.StepSpans = w.StepSpans[:0]
+	w.LabelSpans = w.LabelSpans[:0]
 	w.LocalLabelFlag = w.LocalLabelFlag[:0]
 	w.ProofString = w.ProofString[:0]
 	w.RpnStack = w.RpnStack[:0]
@@ -223,6 +225,7 @@ func (w *WorkingProof) ReleaseAll() {
 	w.ErrorSeverity = 0
 	w.TokenSpans = nil
 	w.StepSpans = nil
+	w.LabelSpans = nil
 	w.LocalLabelFlag = nil
 	w.ProofString = nil
 	w.RpnStack = nil
@@ -290,6 +293,15 @@ type Database struct {
 	shortenDateList    []string
 	mostRecentDateList []string
 	contribErrList     []byte
+	// Last normalized contribution description, so a second GetContrib on the
+	// same statement does not rebuild it.
+	contribNormStmt StmtId
+	contribNorm     string
+
+	// usageDirect[stmt] lists later $p statements whose proof directly
+	// references stmt, in ascending order. Built once per read database.
+	usageDirect     [][]StmtId
+	usageIndexReady bool
 }
 
 // NewDatabase allocates and initializes an empty Database.
@@ -347,6 +359,16 @@ func (db *Database) Clear() {
 	db.shortenDateList = nil
 	db.mostRecentDateList = nil
 	db.contribErrList = nil
+	db.contribNormStmt = 0
+	db.contribNorm = ""
+	db.InvalidateUsageIndex()
+}
+
+// InvalidateUsageIndex drops the show-usage reference cache.
+// Call it when a stored proof changes; Clear does this too.
+func (db *Database) InvalidateUsageIndex() {
+	db.usageDirect = nil
+	db.usageIndexReady = false
 }
 
 // ResetMarkupCache invalidates cached discouragement flags.
@@ -979,6 +1001,8 @@ func (db *Database) GetContrib(stmtNum StmtId, mode byte, ioCtx *ConsoleIO) stri
 		db.shortenDateList = nil
 		db.mostRecentDateList = nil
 		db.contribErrList = nil
+		db.contribNormStmt = 0
+		db.contribNorm = ""
 		return ""
 	}
 	if !db.contribCacheInit {
@@ -998,21 +1022,32 @@ func (db *Database) GetContrib(stmtNum StmtId, mode byte, ioCtx *ConsoleIO) stri
 	}
 	if mode == GcResetStmt {
 		db.contribErrList[stmtNum] = 0
+		if db.contribNormStmt == stmtNum {
+			db.contribNormStmt = 0
+			db.contribNorm = ""
+		}
 		return ""
 	}
 	needCheck := mode == GcErrorCheckSilent || mode == GcErrorCheckPrint
 	if db.contribErrList[stmtNum] == 0 || needCheck {
-		descr := db.GetDescription(stmtNum)
-		if strings.IndexByte(descr, '\n') >= 0 {
-			b := []byte(descr)
-			for i := range b {
-				if b[i] == '\n' {
-					b[i] = ' '
+		var descr string
+		if db.contribNormStmt == stmtNum {
+			descr = db.contribNorm
+		} else {
+			descr = db.GetDescription(stmtNum)
+			if strings.IndexByte(descr, '\n') >= 0 {
+				b := []byte(descr)
+				for i := range b {
+					if b[i] == '\n' {
+						b[i] = ' '
+					}
 				}
+				descr = string(b)
 			}
-			descr = string(b)
+			descr = Edit(descr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+			db.contribNorm = descr
+			db.contribNormStmt = stmtNum
 		}
-		descr = Edit(descr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
 
 		extractField := func(tag string, last bool) (who, dt string, tagPos int, bad bool) {
 			if last {

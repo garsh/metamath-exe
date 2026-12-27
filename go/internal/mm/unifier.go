@@ -130,6 +130,12 @@ type Unifier struct {
 	schBBuf  MathString
 	substBuf MathString
 	tmpBuf   MathString
+
+	// bracketClass[token] is a small opcode for the bracket-matching heuristic.
+	// Rebuilt when the math-token table grows (dummy variables).
+	bracketClass []byte
+	unkMark      []uint32
+	unkMarkGen   uint32
 }
 
 func NewUnifier(db *Database, ioCtx *ConsoleIO) *Unifier {
@@ -150,56 +156,120 @@ func (u *Unifier) ResetDatabaseCache() {
 	u.oneConst = nil
 	u.bracketMatchInit = false
 	u.bracketMatchOn = true
+	u.bracketClass = nil
+	u.unkMark = nil
+	u.unkMarkGen = 1
+}
+
+// Bracket opcodes for the matching heuristic.
+const (
+	brOpenParen    byte = 1
+	brCloseParen   byte = 2
+	brOpenBrace    byte = 3
+	brCloseBrace   byte = 4
+	brOpenBracket  byte = 5
+	brCloseBracket byte = 6
+	brOpenAngle    byte = 7
+	brCloseAngle   byte = 8
+	brOpenUnder    byte = 9
+	brCloseUnder   byte = 10
+)
+
+func bracketClassOf(name string) byte {
+	if len(name) == 1 {
+		switch name[0] {
+		case '(':
+			return brOpenParen
+		case ')':
+			return brCloseParen
+		case '{':
+			return brOpenBrace
+		case '}':
+			return brCloseBrace
+		case '[':
+			return brOpenBracket
+		case ']':
+			return brCloseBracket
+		}
+		return 0
+	}
+	if len(name) == 2 {
+		if name[0] == '<' && name[1] == '.' {
+			return brOpenAngle
+		}
+		if name[0] == '>' && name[1] == '.' {
+			return brCloseAngle
+		}
+		if name[0] == '[' && name[1] == '_' {
+			return brOpenUnder
+		}
+		if name[0] == ']' && name[1] == '_' {
+			return brCloseUnder
+		}
+	}
+	return 0
+}
+
+func (u *Unifier) ensureBracketClass() {
+	toks := u.db.MathTokens
+	// Names are immutable once assigned, so a table of this length stays valid.
+	if len(u.bracketClass) == len(toks) && u.bracketClass != nil {
+		return
+	}
+	if cap(u.bracketClass) < len(toks) {
+		u.bracketClass = make([]byte, len(toks))
+	} else {
+		u.bracketClass = u.bracketClass[:len(toks)]
+	}
+	for i := range toks {
+		u.bracketClass[i] = bracketClassOf(toks[i].TokenName)
+	}
 }
 
 func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
+	u.ensureBracketClass()
+	cls := u.bracketClass
 	var pCount, bCount, kCount, tCount, uCount int
 	var pBad, bBad, kBad, tBad, uBad bool
-	mathToks := u.db.MathTokens
 	for _, tok := range m {
-		if tok < 0 || int(tok) >= len(mathToks) {
+		if tok < 0 || int(tok) >= len(cls) {
 			continue
 		}
-		s := mathToks[tok].TokenName
-		if len(s) == 1 {
-			switch s[0] {
-			case '(':
-				pCount++
-			case ')':
-				pCount--
-				if pCount < 0 {
-					pBad = true
-				}
-			case '{':
-				bCount++
-			case '}':
-				bCount--
-				if bCount < 0 {
-					bBad = true
-				}
-			case '[':
-				kCount++
-			case ']':
-				kCount--
-				if kCount < 0 {
-					kBad = true
-				}
+		switch cls[tok] {
+		case brOpenParen:
+			pCount++
+		case brCloseParen:
+			pCount--
+			if pCount < 0 {
+				pBad = true
 			}
-		} else if len(s) == 2 {
-			if s[0] == '<' && s[1] == '.' {
-				tCount++
-			} else if s[0] == '>' && s[1] == '.' {
-				tCount--
-				if tCount < 0 {
-					tBad = true
-				}
-			} else if s[0] == '[' && s[1] == '_' {
-				uCount++
-			} else if s[0] == ']' && s[1] == '_' {
-				uCount--
-				if uCount < 0 {
-					uBad = true
-				}
+		case brOpenBrace:
+			bCount++
+		case brCloseBrace:
+			bCount--
+			if bCount < 0 {
+				bBad = true
+			}
+		case brOpenBracket:
+			kCount++
+		case brCloseBracket:
+			kCount--
+			if kCount < 0 {
+				kBad = true
+			}
+		case brOpenAngle:
+			tCount++
+		case brCloseAngle:
+			tCount--
+			if tCount < 0 {
+				tBad = true
+			}
+		case brOpenUnder:
+			uCount++
+		case brCloseUnder:
+			uCount--
+			if uCount < 0 {
+				uBad = true
 			}
 		}
 	}
@@ -331,8 +401,21 @@ func (u *Unifier) Unify(schemeA, schemeB []TokenId, state *UnifyState, reEntry b
 
 	if !reEntry {
 		state.Clear()
+		// First-seen order must match the previous linear scan.
+		if len(u.unkMark) < nToks {
+			u.unkMark = make([]uint32, nToks)
+			u.unkMarkGen = 1
+		}
+		u.unkMarkGen++
+		if u.unkMarkGen == 0 {
+			clear(u.unkMark)
+			u.unkMarkGen = 1
+		}
+		gen := u.unkMarkGen
+		unkMark := u.unkMark
 		addUnk := func(t TokenId) {
-			if t > sep && !slices.Contains(state.UnkVars, t) {
+			if t > sep && int(t) < len(unkMark) && unkMark[t] != gen {
+				unkMark[t] = gen
 				state.UnkVars = append(state.UnkVars, t)
 			}
 		}

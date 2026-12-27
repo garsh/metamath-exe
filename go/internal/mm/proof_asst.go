@@ -127,6 +127,8 @@ type ProofAssistant struct {
 	qmfGen             uint32
 	newVarMark         []uint32
 	newVarGen          uint32
+	// schemeBuf is reused by CheckStmtMatch for dummy-variable remaps.
+	schemeBuf MathString
 }
 
 func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
@@ -159,6 +161,7 @@ func (pa *ProofAssistant) ResetAll() {
 	pa.qmfGen = 1
 	pa.newVarMark = nil
 	pa.newVarGen = 1
+	pa.schemeBuf = nil
 }
 
 func (pa *ProofAssistant) lacksDummyVarMapping(stmtNum StmtId) bool {
@@ -203,6 +206,19 @@ func (pa *ProofAssistant) applyDummyMap(tokens MathString) {
 			tokens[i] = pa.db.MathTokens[sym].Tmp
 		}
 	}
+}
+
+// mappedScheme copies mString into a reusable buffer and applies the current
+// required-variable dummy map. The returned slice is valid until the next call.
+func (pa *ProofAssistant) mappedScheme(stmt StmtId, mString []TokenId) MathString {
+	if cap(pa.schemeBuf) < len(mString) {
+		pa.schemeBuf = make(MathString, len(mString))
+	}
+	pa.schemeBuf = pa.schemeBuf[:len(mString)]
+	copy(pa.schemeBuf, mString)
+	pa.mapReqVarsToDummyVars(stmt, len(pa.db.ReqVarSpan(stmt)))
+	pa.applyDummyMap(pa.schemeBuf)
+	return pa.schemeBuf
 }
 
 func (pa *ProofAssistant) DeclareDummyVars(numNewVars TokenId) {
@@ -1017,9 +1033,13 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 		if pa.lacksDummyVarMapping(statemNum) {
 			return 0
 		}
-		scheme := slices.Clone(mString)
-		pa.mapReqVarsToDummyVars(statemNum, len(pa.db.ReqVarSpan(statemNum)))
-		pa.applyDummyMap(scheme)
+		// Constant-set reject: a candidate conclusion that contains a constant
+		// absent from the step target cannot unify. Endpoint checks above already
+		// ran; QuickMatchFilter repeats them and adds the set test.
+		if (t == StmtA || t == StmtP) && pa.QuickMatchFilter(statemNum, target, false) == 0 {
+			return 0
+		}
+		scheme := pa.mappedScheme(statemNum, mString)
 		pa.unifier.UnifTrialCount = 1
 		targetFlag = pa.unifier.UnifyH(target, scheme, &stateVector, false)
 		if len(pa.Pip.User[step]) > 0 {
@@ -1342,11 +1362,14 @@ func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, 
 	return 1
 }
 
-func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) {
+// MinimizeProof tries to shorten the in-progress proof by replacing subproofs
+// with repStatemNum. It reports whether the proof was modified.
+func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) bool {
 	startingPlen := 0
 	if allowGrowthFlag {
 		startingPlen = len(pa.Pip.Proof)
 	}
+	changed := false
 	numMathToks := pa.db.NumMathTokens
 	for {
 		plen := len(pa.Pip.Proof)
@@ -1378,6 +1401,7 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 				pa.AddSubProof(newSub, insertStep)
 				pa.AssignKnownSteps(insertStep, len(newSub))
 				foundFlag = true
+				changed = true
 				break
 			}
 		}
@@ -1389,6 +1413,7 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 			break
 		}
 	}
+	return changed
 }
 
 func (pa *ProofAssistant) InitStep(step int) {
