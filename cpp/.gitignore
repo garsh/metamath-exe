@@ -6,3 +6,5 @@ metamath-cpp-test
 metamath-cpp-san
 *.o
 *.d
+compile_commands.json
+.cache/

@@ -27,7 +27,7 @@ SAN_OBJS  := $(patsubst src/%.cpp,$(BUILD_SAN)/%.o,$(LIB_SRCS) $(MAIN_SRC))
 
 DEPFLAGS = -MMD -MP
 
-.PHONY: all test san clean
+.PHONY: all test san clean compdb
 
 all: $(TARGET_REL)
 
@@ -59,6 +59,9 @@ $(BUILD_TEST)/unit_tests.o: $(TEST_SRC)
 $(BUILD_SAN)/%.o: src/%.cpp
 	@mkdir -p $(BUILD_SAN)
 	$(CXX) $(CXXFLAGS_SAN) $(DEPFLAGS) -Isrc -c -o $@ $<
+
+compdb:
+	bear -- $(MAKE) -B all test
 
 clean:
 	rm -rf $(BUILD_REL) $(BUILD_TEST) $(BUILD_SAN) $(TARGET_REL) $(TARGET_TEST) $(TARGET_SAN)
