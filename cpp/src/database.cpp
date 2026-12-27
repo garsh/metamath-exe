@@ -1033,39 +1033,62 @@ long knapsack01Into(long items, const long* size, const long* worth, long maxSiz
   itemIncluded.assign(static_cast<std::size_t>(items), 0);
   if (items <= 0 || maxSize <= 0) return 0;
 
-  // Compact DP table matching mmdata.c knapsack01(), reusing scratch buffers.
-  const std::size_t W = static_cast<std::size_t>(maxSize) + 1;
-  const std::size_t N = static_cast<std::size_t>(items) + 1;
-  const std::size_t total = N * W;
-  dpBuf.assign(total, 0);
-  keepBuf.assign(total, 0);
-
-  for (std::size_t i = 1; i < N; ++i) {
-    const long sz = size[i - 1];
-    const long val = worth[i - 1];
-    const std::size_t row = i * W;
-    const std::size_t prev = (i - 1) * W;
-    for (std::size_t w = 0; w < W; ++w) {
-      long best = dpBuf[prev + w];
-      if (sz >= 0 && static_cast<std::size_t>(sz) <= w) {
-        const long cand = dpBuf[prev + w - static_cast<std::size_t>(sz)] + val;
-        if (cand > best) {
-          best = cand;
-          keepBuf[row + w] = 1;
-        }
-      }
-      dpBuf[row + w] = best;
+  // Filter to active items (worth > 0 && 0 <= size <= maxSize).
+  std::size_t activeCount = 0;
+  long sumSz = 0;
+  long sumWorth = 0;
+  for (long i = 0; i < items; ++i) {
+    if (worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize) {
+      ++activeCount;
+      sumSz += size[i];
+      sumWorth += worth[i];
     }
+  }
+  if (activeCount == 0) return 0;
+  if (sumSz <= maxSize) {
+    for (long i = 0; i < items; ++i) {
+      if (worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize) {
+        itemIncluded[static_cast<std::size_t>(i)] = 1;
+      }
+    }
+    return sumWorth;
+  }
+
+  // 1D rolling dp[W] with keep matrix sized only to activeCount * W.
+  // Keep tie-breaking identical to mmdata.c knapsack01 (strictly greater '>' while scanning ascending i).
+  const std::size_t W = static_cast<std::size_t>(maxSize) + 1;
+  dpBuf.assign(W, 0);
+  keepBuf.assign(activeCount * W, 0);
+
+  std::vector<long> activeIdx;
+  activeIdx.reserve(activeCount);
+  std::size_t rowIdx = 0;
+  for (long i = 0; i < items; ++i) {
+    if (!(worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize)) continue;
+    activeIdx.push_back(i);
+    const std::size_t sz = static_cast<std::size_t>(size[i]);
+    const long val = worth[i];
+    uint8_t* krow = keepBuf.data() + rowIdx * W;
+    for (std::size_t w = static_cast<std::size_t>(maxSize); w >= sz; --w) {
+      const long cand = dpBuf[w - sz] + val;
+      if (cand > dpBuf[w]) {
+        dpBuf[w] = cand;
+        krow[w] = 1;
+      }
+      if (w == sz) break;
+    }
+    ++rowIdx;
   }
 
   std::size_t w = static_cast<std::size_t>(maxSize);
-  for (std::size_t i = static_cast<std::size_t>(items); i >= 1; --i) {
-    if (keepBuf[i * W + w]) {
-      itemIncluded[i - 1] = 1;
-      w -= static_cast<std::size_t>(size[i - 1]);
+  for (std::size_t ai = activeCount; ai-- > 0;) {
+    if (keepBuf[ai * W + w]) {
+      const long origIdx = activeIdx[ai];
+      itemIncluded[static_cast<std::size_t>(origIdx)] = 1;
+      w -= static_cast<std::size_t>(size[origIdx]);
     }
   }
-  return dpBuf[static_cast<std::size_t>(items) * W + static_cast<std::size_t>(maxSize)];
+  return dpBuf[static_cast<std::size_t>(maxSize)];
 }
 
 long knapsack01(long items, const long* size, const long* worth, long maxSize,

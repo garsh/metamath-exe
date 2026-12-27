@@ -1604,55 +1604,73 @@ func knapsack01Into(items int, size, worth []int, maxSize int, dp []int, keep []
 	if items <= 0 || maxSize <= 0 {
 		return 0, dp, keep, included
 	}
-	wLen := maxSize + 1
-	nLen := items + 1
-	total := nLen * wLen
-	if cap(dp) < total {
-		dp = make([]int, total)
-	} else {
-		dp = dp[:total]
-		clear(dp[:wLen])
+
+	activeCount := 0
+	sumSz := 0
+	sumWorth := 0
+	for i := 0; i < items; i++ {
+		if worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize {
+			activeCount++
+			sumSz += size[i]
+			sumWorth += worth[i]
+		}
 	}
-	if cap(keep) < total {
-		keep = make([]byte, total)
+	if activeCount == 0 {
+		return 0, dp, keep, included
+	}
+	if sumSz <= maxSize {
+		for i := 0; i < items; i++ {
+			if worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize {
+				included[i] = true
+			}
+		}
+		return sumWorth, dp, keep, included
+	}
+
+	wLen := maxSize + 1
+	if cap(dp) < wLen {
+		dp = make([]int, wLen)
 	} else {
-		keep = keep[:total]
+		dp = dp[:wLen]
+		clear(dp)
+	}
+	totalKeep := activeCount * wLen
+	if cap(keep) < totalKeep {
+		keep = make([]byte, totalKeep)
+	} else {
+		keep = keep[:totalKeep]
 		clear(keep)
 	}
 
-	for i := 1; i < nLen; i++ {
-		sz := size[i-1]
-		val := worth[i-1]
-		row := i * wLen
-		prev := (i - 1) * wLen
-		if sz < 0 {
-			copy(dp[row:row+wLen], dp[prev:prev+wLen])
+	activeIdx := make([]int, 0, activeCount)
+	rowIdx := 0
+	for i := 0; i < items; i++ {
+		if !(worth[i] > 0 && size[i] >= 0 && size[i] <= maxSize) {
 			continue
 		}
-		if sz > maxSize {
-			copy(dp[row:row+wLen], dp[prev:prev+wLen])
-			continue
-		}
-		copy(dp[row:row+sz], dp[prev:prev+sz])
-		for w := sz; w < wLen; w++ {
-			best := dp[prev+w]
-			cand := dp[prev+w-sz] + val
-			if cand > best {
-				best = cand
-				keep[row+w] = 1
+		activeIdx = append(activeIdx, i)
+		sz := size[i]
+		val := worth[i]
+		kbase := rowIdx * wLen
+		for w := maxSize; w >= sz; w-- {
+			cand := dp[w-sz] + val
+			if cand > dp[w] {
+				dp[w] = cand
+				keep[kbase+w] = 1
 			}
-			dp[row+w] = best
 		}
+		rowIdx++
 	}
 
 	w := maxSize
-	for i := items; i >= 1; i-- {
-		if keep[i*wLen+w] != 0 {
-			included[i-1] = true
-			w -= size[i-1]
+	for ai := activeCount - 1; ai >= 0; ai-- {
+		if keep[ai*wLen+w] != 0 {
+			orig := activeIdx[ai]
+			included[orig] = true
+			w -= size[orig]
 		}
 	}
-	return dp[items*wLen+maxSize], dp, keep, included
+	return dp[maxSize], dp, keep, included
 }
 
 // Knapsack01 solves the 0/1 knapsack problem matching mmdata.c / database.cpp.

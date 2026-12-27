@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cstring>
+#include <thread>
 
 #include "fatal.hpp"
 
@@ -2778,44 +2780,58 @@ MathString Parser::parseMathTokens(std::string_view userText, StmtId statemNum) 
 }
 
 std::string Parser::rewrapComment(std::string_view commentIn) {
-  std::string comment(commentIn);
+  std::string comment;
+  comment.reserve(commentIn.size() + 64);
 
-  // Surround backquotes with space (except `` escapes and _ / - after closing `)
+  // Pass 1: Surround backquotes with space (except `` escapes and _ / - after closing `).
   bool mathmode = false;
-  for (std::size_t i = 2; i < comment.size(); ++i) {
-    if (comment[i] == '`') {
+  comment.append(commentIn.data(), std::min<std::size_t>(2, commentIn.size()));
+  for (std::size_t i = 2; i < commentIn.size(); ++i) {
+    const char c = commentIn[i];
+    if (c == '`') {
       mathmode = !mathmode;
-      if ((i > 0 && comment[i - 1] == '`') || (i + 1 < comment.size() && comment[i + 1] == '`')) {
+      const bool adjTick =
+          (i > 0 && commentIn[i - 1] == '`') || (i + 1 < commentIn.size() && commentIn[i + 1] == '`');
+      if (adjTick) {
+        comment.push_back('`');
         continue;
       }
-      if (i + 1 < comment.size() && comment[i + 1] != ' ' && comment[i + 1] != '\n') {
-        if (mathmode || (comment[i + 1] != '_' && comment[i + 1] != '-')) {
-          comment.insert(i + 1, 1, ' ');
+      if (!comment.empty() && comment.back() != ' ') comment.push_back(' ');
+      comment.push_back('`');
+      if (i + 1 < commentIn.size() && commentIn[i + 1] != ' ' && commentIn[i + 1] != '\n') {
+        if (mathmode || (commentIn[i + 1] != '_' && commentIn[i + 1] != '-')) {
+          comment.push_back(' ');
         }
       }
-      if (i > 0 && comment[i - 1] != ' ') {
-        comment.insert(i, 1, ' ');
-        ++i;
-      }
+    } else {
+      comment.push_back(c);
     }
   }
 
-  // Surround ~ with space when comment has no math symbols
+  // Pass 2: Surround ~ with space when comment has no math symbols.
   if (comment.find('`', 1) == std::string::npos) {
+    std::string tmp;
+    tmp.reserve(comment.size() + 16);
+    tmp.append(comment.data(), std::min<std::size_t>(2, comment.size()));
     for (std::size_t i = 2; i < comment.size(); ++i) {
-      if (comment[i] == '~') {
-        if ((i > 0 && comment[i - 1] == '~') || (i + 1 < comment.size() && comment[i + 1] == '~')) {
+      const char c = comment[i];
+      if (c == '~') {
+        const bool adjTilde =
+            (i > 0 && comment[i - 1] == '~') || (i + 1 < comment.size() && comment[i + 1] == '~');
+        if (adjTilde) {
+          tmp.push_back('~');
           continue;
         }
+        if (!tmp.empty() && tmp.back() != ' ') tmp.push_back(' ');
+        tmp.push_back('~');
         if (i + 1 < comment.size() && comment[i + 1] != ' ') {
-          comment.insert(i + 1, 1, ' ');
+          tmp.push_back(' ');
         }
-        if (i > 0 && comment[i - 1] != ' ') {
-          comment.insert(i, 1, ' ');
-          ++i;
-        }
+      } else {
+        tmp.push_back(c);
       }
     }
+    comment.swap(tmp);
   }
 
   // Single newlines -> space
@@ -2827,14 +2843,19 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
   comment = edit(comment, EditFlags::kReduceBlanks);
 
   // Strip trailing spaces and blank lines before $)
-  while (comment.size() >= 4) {
+  if (comment.size() >= 4) {
     if (comment[comment.size() - 3] != ' ') {
       io_.bug(1730);
-      break;
+    } else {
+      std::size_t end = comment.size() - 3;
+      while (end > 0 && (comment[end - 1] == ' ' || comment[end - 1] == '\n')) --end;
+      if (end < comment.size() - 3) {
+        const char tail[3] = {comment[comment.size() - 3], comment[comment.size() - 2],
+                              comment[comment.size() - 1]};
+        comment.resize(end);
+        comment.append(tail, 3);
+      }
     }
-    const char prev = comment[comment.size() - 4];
-    if (prev != ' ' && prev != '\n') break;
-    comment.erase(comment.size() - 4, 1);
   }
 
   // Append period if comment ends with lowercase letter
@@ -2849,10 +2870,10 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
     if (mathmode && comment[i] == ' ') comment[i] = kAscii4;
   }
 
-  if (db_.proofDiscouragedMarkup.empty()) {
-    db_.proofDiscouragedMarkup = kProofDiscouragedMarkup;
-    db_.usageDiscouragedMarkup = kUsageDiscouragedMarkup;
-  }
+  const std::string_view pMarkup =
+      db_.proofDiscouragedMarkup.empty() ? kProofDiscouragedMarkup : std::string_view(db_.proofDiscouragedMarkup);
+  const std::string_view uMarkup =
+      db_.usageDiscouragedMarkup.empty() ? kUsageDiscouragedMarkup : std::string_view(db_.usageDiscouragedMarkup);
   auto protectMarkup = [&](std::string_view tag) {
     const std::size_t p = comment.find(tag);
     if (p != std::string::npos) {
@@ -2861,30 +2882,35 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
       }
     }
   };
-  protectMarkup(db_.proofDiscouragedMarkup);
-  protectMarkup(db_.usageDiscouragedMarkup);
+  protectMarkup(pMarkup);
+  protectMarkup(uMarkup);
 
-  // Double spaces after end of sentence / colon
-  for (char pchar : {'.', '?', '!', ':'}) {
-    std::size_t pos = 2;
-    while (pos < comment.size()) {
-      const std::size_t hit = comment.find(pchar, pos);
-      if (hit == std::string::npos) break;
-      pos = hit + 1;
-      if (pchar == '.' && hit >= 1 && comment[hit - 1] >= 'A' && comment[hit - 1] <= 'Z') {
-        continue;
-      }
-      std::size_t sp = hit + 1;
-      if (sp < comment.size() && kSentenceEndPunct.find(comment[sp]) != std::string_view::npos) {
-        ++sp;
-      }
-      if (sp < comment.size() && comment[sp] == ' ' && sp + 1 < comment.size()) {
-        const char next = comment[sp + 1];
-        if ((next >= 'A' && next <= 'Z') || kOpeningPunct.find(next) != std::string_view::npos) {
-          comment.insert(sp + 1, 1, ' ');
+  // Linear pass: double spaces after end of sentence / colon.
+  {
+    std::string tmp;
+    tmp.reserve(comment.size() + 16);
+    const std::size_t n = comment.size();
+    for (std::size_t i = 0; i < n; ++i) {
+      const char c = comment[i];
+      tmp.push_back(c);
+      if (i >= 2 && (c == '.' || c == '?' || c == '!' || c == ':')) {
+        if (c == '.' && comment[i - 1] >= 'A' && comment[i - 1] <= 'Z') continue;
+        std::size_t sp = i + 1;
+        if (sp < n && kSentenceEndPunct.find(comment[sp]) != std::string_view::npos) {
+          tmp.push_back(comment[sp]);
+          ++sp;
+          ++i;
+        }
+        if (sp < n && comment[sp] == ' ' && sp + 1 < n) {
+          const char next = comment[sp + 1];
+          if ((next >= 'A' && next <= 'Z') || kOpeningPunct.find(next) != std::string_view::npos) {
+            tmp.append(2, ' ');
+            i = sp;
+          }
         }
       }
     }
+    comment.swap(tmp);
   }
 
   std::string tmpl(comment.size(), ' ');
@@ -2912,7 +2938,8 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
   return comment;
 }
 
-std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText) {
+std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText,
+                                    std::string* prewrappedComment) {
   if (stmt == 1) {
     previousType_ = kStmtIllegal;
     dollarDpos_ = 0;
@@ -3036,35 +3063,39 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText
       const bool nowrapHtml = (comment.find("<HTML>") != std::string::npos);
       if (!nowrapHtml) {
         labelSection = labelSection.substr(0, static_cast<std::size_t>(pos));
-        if (reformatFlag == 2) {
-          comment = rewrapComment(comment);
-        }
-        // Indent continuation lines inside comment
-        tmpBuf.clear();
-        tmpBuf.reserve(comment.size() + 32);
-        for (std::size_t i = 0; i < comment.size(); ++i) {
-          tmpBuf.push_back(comment[i]);
-          if (comment[i] == '\n') {
-            std::size_t k = i + 1;
-            while (k < comment.size() && comment[k] == ' ') ++k;
-            if (k < comment.size() && comment[k] != '\n') {
-              tmpBuf.append(static_cast<std::size_t>(indent + 3), ' ');
-            }
-            i = k - 1;
+        if (prewrappedComment && !prewrappedComment->empty()) {
+          comment = std::move(*prewrappedComment);
+        } else {
+          if (reformatFlag == 2) {
+            comment = rewrapComment(comment);
           }
-        }
-        comment.swap(tmpBuf);
+          // Indent continuation lines inside comment
+          tmpBuf.clear();
+          tmpBuf.reserve(comment.size() + 32);
+          for (std::size_t i = 0; i < comment.size(); ++i) {
+            tmpBuf.push_back(comment[i]);
+            if (comment[i] == '\n') {
+              std::size_t k = i + 1;
+              while (k < comment.size() && comment[k] == ' ') ++k;
+              if (k < comment.size() && comment[k] != '\n') {
+                tmpBuf.append(static_cast<std::size_t>(indent + 3), ' ');
+              }
+              i = k - 1;
+            }
+          }
+          comment.swap(tmpBuf);
 
-        if (io_.outputToString) io_.bug(1726);
-        io_.outputToString = true;
-        io_.printString.clear();
-        io_.printLongLine(space(indent) + comment, space(indent + 3), " ");
-        comment = std::move(io_.printString);
-        io_.printString.clear();
-        io_.outputToString = false;
+          if (io_.outputToString) io_.bug(1726);
+          io_.outputToString = true;
+          io_.printString.clear();
+          io_.printLongLine(space(indent) + comment, space(indent + 3), " ");
+          comment = std::move(io_.printString);
+          io_.printString.clear();
+          io_.outputToString = false;
 
-        for (std::size_t i = 2; i + 2 < comment.size(); ++i) {
-          if (comment[i] == kAscii4) comment[i] = ' ';
+          for (std::size_t i = 2; i + 2 < comment.size(); ++i) {
+            if (comment[i] == kAscii4) comment[i] = ' ';
+          }
         }
       } else {
         comment.push_back('\n');
@@ -3150,6 +3181,142 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText
   if (labelSection != labelSave) meta.labelSection.setOwned(labelSection);
   if (mathSection != mathSave) meta.mathSection.setOwned(mathSection);
   return out;
+}
+
+void Parser::reformatAll(int reformatFlag) {
+  if (reformatFlag <= 0) return;
+  const StmtId total = db_.numStatements;
+  std::vector<std::string> prewrapped;
+  if (reformatFlag == 2) {
+    if (db_.proofDiscouragedMarkup.empty()) {
+      db_.proofDiscouragedMarkup = kProofDiscouragedMarkup;
+      db_.usageDiscouragedMarkup = kUsageDiscouragedMarkup;
+    }
+    std::vector<StmtId> apStmts;
+    apStmts.reserve(static_cast<std::size_t>(total) / 4);
+    for (StmtId i = 1; i <= total; ++i) {
+      const char t = db_.statements[static_cast<std::size_t>(i)].type;
+      if (t == kStmtA || t == kStmtP) apStmts.push_back(i);
+    }
+    const unsigned hc = std::thread::hardware_concurrency();
+    const std::size_t numWorkers =
+        std::max<std::size_t>(1, std::min<std::size_t>(hc ? hc : 1, 8));
+    if (numWorkers > 1 && apStmts.size() >= 128) {
+      prewrapped.resize(static_cast<std::size_t>(total) + 2);
+      std::atomic<std::size_t> nextIdx{0};
+      const std::size_t chunk = 128;
+      const std::size_t nW =
+          std::min<std::size_t>(numWorkers, (apStmts.size() + chunk - 1) / chunk);
+      std::vector<std::thread> threads;
+      threads.reserve(nW);
+      for (std::size_t w = 0; w < nW; ++w) {
+        threads.emplace_back([&]() {
+          ConsoleIO tmpIo;
+          tmpIo.screenWidth = io_.screenWidth;
+          tmpIo.outputToString = true;
+          Parser tmpParser(db_, tmpIo);
+          std::string labelBuf;
+          std::string tmpBuf;
+          for (;;) {
+            const std::size_t beg = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+            if (beg >= apStmts.size()) break;
+            const std::size_t fin = std::min(beg + chunk, apStmts.size());
+            for (std::size_t idx = beg; idx < fin; ++idx) {
+              const StmtId stmt = apStmts[idx];
+              const Statement& st = db_.statements[static_cast<std::size_t>(stmt)];
+              const StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(stmt)];
+              const long indent = 2 + 2 * st.scope;
+              std::string_view lv = meta.labelSection.view(db_.sourceBuf);
+              if (lv.find('\t') != std::string_view::npos) {
+                labelBuf = edit(lv, EditFlags::kUntab);
+              } else {
+                labelBuf.assign(lv.data(), lv.size());
+              }
+              tmpBuf.clear();
+              tmpBuf.reserve(labelBuf.size());
+              int nlRun = 0;
+              for (char c : labelBuf) {
+                if (c == '\n') {
+                  while (!tmpBuf.empty() && tmpBuf.back() == ' ') tmpBuf.pop_back();
+                  if (++nlRun <= 3) tmpBuf.push_back(c);
+                } else {
+                  nlRun = 0;
+                  tmpBuf.push_back(c);
+                }
+              }
+              labelBuf.swap(tmpBuf);
+              const long cStart = rinstr(labelBuf, "$(");
+              const long cEnd = rinstr(labelBuf, "$)") + 1;
+              if (cEnd < cStart) continue;  // let serial path report bug(1725)
+              std::string comment = (cStart != 0)
+                                        ? seg(labelBuf, cStart, cEnd)
+                                        : "$( PLEASE PUT DESCRIPTION HERE. $)";
+              if (comment.find("<HTML>") != std::string::npos) continue;
+              comment = tmpParser.rewrapComment(comment);
+              tmpBuf.clear();
+              tmpBuf.reserve(comment.size() + 32);
+              for (std::size_t i = 0; i < comment.size(); ++i) {
+                tmpBuf.push_back(comment[i]);
+                if (comment[i] == '\n') {
+                  std::size_t k = i + 1;
+                  while (k < comment.size() && comment[k] == ' ') ++k;
+                  if (k < comment.size() && comment[k] != '\n') {
+                    tmpBuf.append(static_cast<std::size_t>(indent + 3), ' ');
+                  }
+                  i = k - 1;
+                }
+              }
+              comment.swap(tmpBuf);
+              tmpIo.printString.clear();
+              tmpIo.printLongLine(space(indent) + comment, space(indent + 3), " ");
+              comment = std::move(tmpIo.printString);
+              tmpIo.printString.clear();
+              for (std::size_t i = 2; i + 2 < comment.size(); ++i) {
+                if (comment[i] == kAscii4) comment[i] = ' ';
+              }
+              prewrapped[static_cast<std::size_t>(stmt)] = std::move(comment);
+            }
+          }
+        });
+      }
+      for (std::thread& th : threads) th.join();
+    }
+  }
+
+  for (StmtId i = 1; i <= total + 1; ++i) {
+    std::string* pw =
+        (!prewrapped.empty() && !prewrapped[static_cast<std::size_t>(i)].empty())
+            ? &prewrapped[static_cast<std::size_t>(i)]
+            : nullptr;
+    (void)outputStatement(i, reformatFlag, false, pw);
+  }
+}
+
+bool Parser::writeSourceToFile(std::FILE* fp) const {
+  bool sawInclude = (db_.includeCalls.size() > 1);
+  const std::string_view src = db_.sourceBuf;
+  for (StmtId stmt = 1; stmt <= db_.numStatements + 1; ++stmt) {
+    const Statement& st = db_.statements[static_cast<std::size_t>(stmt)];
+    const StatementMeta& m = db_.stmtMeta[static_cast<std::size_t>(stmt)];
+    const std::string_view lv = m.labelSection.view(src);
+    if (!lv.empty()) {
+      if (!sawInclude && lv.find("$[") != std::string_view::npos) sawInclude = true;
+      std::fwrite(lv.data(), 1, lv.size(), fp);
+    }
+    if (st.type == kStmtIllegal) continue;
+    const char hdr[2] = {'$', st.type};
+    std::fwrite(hdr, 1, 2, fp);
+    if (st.type == kStmtLb || st.type == kStmtRb) continue;
+    const std::string_view mv = m.mathSection.view(src);
+    if (!mv.empty()) std::fwrite(mv.data(), 1, mv.size(), fp);
+    if (st.type == kStmtP) {
+      std::fwrite("$=", 1, 2, fp);
+      const std::string_view pv = m.proofSection.view(src);
+      if (!pv.empty()) std::fwrite(pv.data(), 1, pv.size(), fp);
+    }
+    std::fwrite("$.", 1, 2, fp);
+  }
+  return sawInclude;
 }
 
 std::string Parser::writeSourceToBuffer() const {

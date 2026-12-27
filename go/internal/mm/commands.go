@@ -3,6 +3,7 @@ package mm
 import (
 	"bufio"
 	"fmt"
+	"math/big"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2353,47 +2354,99 @@ type countStepsState struct {
 }
 
 // CountSteps counts actual and fully expanded steps in statemNum's proof.
-func (c *Commands) CountSteps(statemNum StmtId, essentialFlag bool) float64 {
-	n := int(c.db.NumStatements) + 1
-	st := countStepsState{
-		stmtCount:     make([]float64, n),
-		stmtBigCount:  make([]string, n),
-		stmtNodeCount: make([]float64, n),
-		stmtDist:      make([]int, n),
-		stmtMaxPath:   make([]StmtId, n),
-		stmtAveDist:   make([]float64, n),
-		stmtProofLen:  make([]int, n),
-		stmtUsage:     make([]int, n),
-	}
-	return c.countStepsRec(statemNum, essentialFlag, &st, 0)
+type countChildEdge struct {
+	childP StmtId
+	count  uint32
 }
 
-func (c *Commands) countStepsRec(statemNum StmtId, essentialFlag bool, st *countStepsState, depth int) float64 {
-	stepCount := 0.0
-	stepBigCount := "0"
-	stepNodeCount := 0.0
-	stepDistSum := 0.0
-	essentialPlen := 0
+// CountStepsCache memoizes intrinsic per-node step counts and longest paths across
+// repeated CountStepsCached queries (e.g. SHOW TRACE_BACK * / COUNT_STEPS).
+type CountStepsCache struct {
+	initialized   bool
+	essentialFlag bool
+	computed      []byte
+	proofLen      []int
+	dist          []int
+	maxPath       []StmtId
+	hasUnknown    []byte
+	reqHypSub     []int
+	count         []float64
+	bigCount      []*big.Int
+	directP       [][]countChildEdge
+	seenGen       []uint32
+	subUsage      []uint32
+	gen           uint32
+	visitedSubs   []StmtId
+	bfsQueue      []StmtId
+}
 
-	st.stmtDist[statemNum] = -2
+func (c *Commands) CountSteps(statemNum StmtId, essentialFlag bool) float64 {
+	var cache CountStepsCache
+	return c.CountStepsCached(statemNum, essentialFlag, &cache)
+}
 
-	if c.db.Statements[statemNum].Type != StmtP {
-		stepCount = 1.0
-		stepBigCount = "1"
-		stepNodeCount = 0.0
-		st.stmtDist[statemNum] = 0
-	} else {
+func (c *Commands) CountStepsCached(statemNum StmtId, essentialFlag bool, cache *CountStepsCache) float64 {
+	if !cache.initialized || cache.essentialFlag != essentialFlag {
+		n := int(c.db.NumStatements) + 1
+		cache.initialized = true
+		cache.essentialFlag = essentialFlag
+		cache.computed = make([]byte, n)
+		cache.proofLen = make([]int, n)
+		cache.dist = make([]int, n)
+		cache.maxPath = make([]StmtId, n)
+		cache.hasUnknown = make([]byte, n)
+		cache.reqHypSub = make([]int, n)
+		cache.count = make([]float64, n)
+		cache.bigCount = make([]*big.Int, n)
+		cache.directP = make([][]countChildEdge, n)
+		cache.seenGen = make([]uint32, n)
+		cache.subUsage = make([]uint32, n)
+		cache.gen = 0
+	}
+
+	var oneBig = big.NewInt(1)
+	var ensureNode func(u StmtId)
+	ensureNode = func(u StmtId) {
+		if cache.computed[u] != 0 {
+			return
+		}
+		cache.computed[u] = 1
+		if c.db.Statements[u].Type != StmtP {
+			cache.count[u] = 1.0
+			cache.bigCount[u] = oneBig
+			cache.dist[u] = 0
+			cache.maxPath[u] = 0
+			cache.proofLen[u] = 0
+			return
+		}
+
+		rhs := 0
+		for _, h := range c.db.ReqHypSpan(u) {
+			if !essentialFlag || c.db.Statements[h].Type == StmtE {
+				rhs++
+			}
+		}
+		cache.reqHypSub[u] = rhs
+
 		var proof ProofString
-		if c.parser.ParseProof(statemNum) > 1 {
+		if c.parser.ParseProof(u) > 1 {
 			proof = ProofString{ProofUnknown}
 		} else {
-			proof = make(ProofString, len(c.db.WrkProof.ProofString))
-			copy(proof, c.db.WrkProof.ProofString)
+			proof = slices.Clone(c.db.WrkProof.ProofString)
 		}
 		var essentialFlags []byte
 		if essentialFlag {
 			essentialFlags = c.db.GetEssential(proof, c.io)
 		}
+
+		stepCount := 0.0
+		bigC := new(big.Int)
+		tmpSub := new(big.Int)
+		maxD := -2
+		maxP := StmtId(0)
+		essentialPlen := 0
+		unk := false
+		var pKids []StmtId
 
 		for step, s := range proof {
 			if essentialFlag && essentialFlags[step] == 0 {
@@ -2404,112 +2457,145 @@ func (c *Commands) countStepsRec(statemNum StmtId, essentialFlag bool, st *count
 				if s <= -1000 {
 					continue
 				}
-				st.unprovedFlag = true
+				unk = true
 				stepCount += 1.0
-				stepBigCount = BigAdd(stepBigCount, "1")
-				stepNodeCount += 1.0
-				stepDistSum += 1.0
+				bigC.Add(bigC, oneBig)
 			} else {
-				if st.stmtCount[s] == 0.0 {
-					stepCount += c.countStepsRec(s, essentialFlag, st, depth+1)
-				} else {
-					stepCount += st.stmtCount[s]
-				}
-				stepBigCount = BigAdd(stepBigCount, st.stmtBigCount[s])
+				ensureNode(s)
+				stepCount += cache.count[s]
+				bigC.Add(bigC, cache.bigCount[s])
 				if c.db.Statements[s].Type == StmtP {
-					for _, h := range c.db.ReqHypSpan(s) {
-						if !essentialFlag || c.db.Statements[h].Type == StmtE {
-							stepCount -= 1.0
-							stepBigCount = BigSub(stepBigCount, "1")
-						}
+					rsub := cache.reqHypSub[s]
+					stepCount -= float64(rsub)
+					if rsub > 0 {
+						tmpSub.SetInt64(int64(rsub))
+						bigC.Sub(bigC, tmpSub)
 					}
+					pKids = append(pKids, s)
 				}
-				st.stmtUsage[s]++
-				if st.stmtDist[statemNum] < st.stmtDist[s]+1 {
-					st.stmtDist[statemNum] = st.stmtDist[s] + 1
-					st.stmtMaxPath[statemNum] = s
-				}
-				stepNodeCount += st.stmtNodeCount[s]
-				stepDistSum += st.stmtAveDist[s] + 1.0
-			}
-		}
-	}
-
-	st.stmtCount[statemNum] = stepCount
-	if st.stmtBigCount[statemNum] != "" {
-		c.io.Bug(264)
-	}
-	st.stmtBigCount[statemNum] = stepBigCount
-	st.stmtNodeCount[statemNum] = stepNodeCount + 1.0
-	if essentialPlen > 0 {
-		st.stmtAveDist[statemNum] = stepDistSum / float64(essentialPlen)
-	} else {
-		st.stmtAveDist[statemNum] = 0.0
-	}
-	st.stmtProofLen[statemNum] = essentialPlen
-
-	if depth == 0 {
-		if st.unprovedFlag {
-			stepCount = 0.0
-		}
-		actualSteps := st.stmtProofLen[statemNum]
-		actualSubTheorems := 0
-		actualSteps2 := actualSteps
-		actualSubTheorems2 := 0
-		for i := StmtId(1); i < statemNum; i++ {
-			if c.db.Statements[i].Type == StmtP && st.stmtCount[i] != 0.0 {
-				actualSteps += st.stmtProofLen[i]
-				actualSubTheorems++
-				if st.stmtUsage[i] > 1 {
-					actualSubTheorems2++
-					actualSteps2 += st.stmtProofLen[i]
-				} else {
-					actualSteps2 += st.stmtProofLen[i] - 1
-					for _, h := range c.db.ReqHypSpan(i) {
-						if !essentialFlag || c.db.Statements[h].Type == StmtE {
-							actualSteps2--
-						}
-					}
+				if maxD < cache.dist[s]+1 {
+					maxD = cache.dist[s] + 1
+					maxP = s
 				}
 			}
 		}
 
-		var pathStr strings.Builder
-		cur := statemNum
-		for i := st.stmtDist[statemNum]; i >= 0; i-- {
-			if st.stmtDist[cur] != i {
-				c.io.Bug(214)
+		if len(pKids) > 0 {
+			slices.Sort(pKids)
+			edges := make([]countChildEdge, 0, len(pKids))
+			for i := 0; i < len(pKids); {
+				kid := pKids[i]
+				cnt := uint32(1)
+				for i+int(cnt) < len(pKids) && pKids[i+int(cnt)] == kid {
+					cnt++
+				}
+				edges = append(edges, countChildEdge{childP: kid, count: cnt})
+				i += int(cnt)
 			}
-			pathStr.WriteString(" <- ")
-			pathStr.WriteString(c.db.StmtMeta[cur].LabelName)
-			cur = st.stmtMaxPath[cur]
-		}
-		longestPath := ""
-		if pathStr.Len() > 4 {
-			longestPath = pathStr.String()[4:]
+			cache.directP[u] = edges
 		}
 
-		approx := ""
-		if len(stepBigCount) >= 6 {
-			lead := (5.0 + Val(stepBigCount[:3])) / 100.0
-			approx = " =~ " + Left(FormatNum(lead), 3) + " x 10^" + intStr(len(stepBigCount)-1)
+		cache.count[u] = stepCount
+		cache.bigCount[u] = bigC
+		cache.dist[u] = maxD
+		cache.maxPath[u] = maxP
+		cache.proofLen[u] = essentialPlen
+		if unk {
+			cache.hasUnknown[u] = 1
 		}
-
-		c.io.PrintLongLine(
-			"The statement's actual proof has "+intStr(st.stmtProofLen[statemNum])+
-				" steps.  Backtracking, a total of "+intStr(actualSubTheorems)+
-				" different subtheorems are used.  The statement and subtheorems have a total of "+
-				intStr(actualSteps)+
-				" actual steps.  If subtheorems used only once were eliminated, "+
-				"there would be a total of "+intStr(actualSubTheorems2)+
-				" subtheorems, and the statement and subtheorems would have a total of "+
-				intStr(actualSteps2)+" steps.  The proof would have "+
-				stepBigCount+approx+
-				" steps if fully expanded back to axiom references.  "+
-				"The maximum path length is "+intStr(st.stmtDist[statemNum])+
-				".  A longest path is:  "+longestPath+" .",
-			"", " ")
 	}
+
+	ensureNode(statemNum)
+
+	cache.gen++
+	if cache.gen == 0 {
+		clear(cache.seenGen)
+		cache.gen = 1
+	}
+	gen := cache.gen
+	cache.visitedSubs = cache.visitedSubs[:0]
+	cache.bfsQueue = cache.bfsQueue[:0]
+	cache.seenGen[statemNum] = gen
+	cache.bfsQueue = append(cache.bfsQueue, statemNum)
+	unproved := cache.hasUnknown[statemNum] != 0
+	for qi := 0; qi < len(cache.bfsQueue); qi++ {
+		u := cache.bfsQueue[qi]
+		for _, e := range cache.directP[u] {
+			if cache.seenGen[e.childP] != gen {
+				cache.seenGen[e.childP] = gen
+				cache.subUsage[e.childP] = e.count
+				cache.visitedSubs = append(cache.visitedSubs, e.childP)
+				cache.bfsQueue = append(cache.bfsQueue, e.childP)
+				if cache.hasUnknown[e.childP] != 0 {
+					unproved = true
+				}
+			} else {
+				cache.subUsage[e.childP] += e.count
+			}
+		}
+	}
+
+	stepCount := cache.count[statemNum]
+	if unproved {
+		stepCount = 0.0
+	}
+	actualSteps := cache.proofLen[statemNum]
+	actualSubTheorems := 0
+	actualSteps2 := actualSteps
+	actualSubTheorems2 := 0
+	for _, i := range cache.visitedSubs {
+		if i >= statemNum || cache.count[i] == 0.0 {
+			continue
+		}
+		actualSteps += cache.proofLen[i]
+		actualSubTheorems++
+		if cache.subUsage[i] > 1 {
+			actualSubTheorems2++
+			actualSteps2 += cache.proofLen[i]
+		} else {
+			actualSteps2 += cache.proofLen[i] - 1 - cache.reqHypSub[i]
+		}
+	}
+
+	var pathStr strings.Builder
+	cur := statemNum
+	for i := cache.dist[statemNum]; i >= 0; i-- {
+		if cache.dist[cur] != i {
+			c.io.Bug(214)
+		}
+		pathStr.WriteString(" <- ")
+		pathStr.WriteString(c.db.StmtMeta[cur].LabelName)
+		cur = cache.maxPath[cur]
+	}
+	longestPath := ""
+	if pathStr.Len() > 4 {
+		longestPath = pathStr.String()[4:]
+	}
+
+	stepBigCount := ""
+	if cache.bigCount[statemNum].Sign() > 0 {
+		stepBigCount = cache.bigCount[statemNum].String()
+	}
+	approx := ""
+	if len(stepBigCount) >= 6 {
+		lead := (5.0 + Val(stepBigCount[:3])) / 100.0
+		approx = " =~ " + Left(FormatNum(lead), 3) + " x 10^" + intStr(len(stepBigCount)-1)
+	}
+
+	c.io.PrintLongLine(
+		"The statement's actual proof has "+intStr(cache.proofLen[statemNum])+
+			" steps.  Backtracking, a total of "+intStr(actualSubTheorems)+
+			" different subtheorems are used.  The statement and subtheorems have a total of "+
+			intStr(actualSteps)+
+			" actual steps.  If subtheorems used only once were eliminated, "+
+			"there would be a total of "+intStr(actualSubTheorems2)+
+			" subtheorems, and the statement and subtheorems would have a total of "+
+			intStr(actualSteps2)+" steps.  The proof would have "+
+			stepBigCount+approx+
+			" steps if fully expanded back to axiom references.  "+
+			"The maximum path length is "+intStr(cache.dist[statemNum])+
+			".  A longest path is:  "+longestPath+" .",
+		"", " ")
 
 	return stepCount
 }
@@ -2800,12 +2886,10 @@ func (c *Commands) WriteSource(reformatFlag byte, splitFlag, noVersioningFlag, k
 		return
 	}
 	if reformatFlag > 0 {
-		for i := StmtId(1); i <= c.db.NumStatements+1; i++ {
-			_ = c.parser.outputStatement(i, int(reformatFlag), false)
-		}
+		c.parser.ReformatAll(int(reformatFlag))
 	}
-	buffer := c.parser.WriteSourceToBuffer()
 	if splitFlag {
+		buffer := c.parser.WriteSourceToBuffer()
 		for i := 1; i < len(c.db.IncludeCalls); i++ {
 			if !c.db.IncludeCalls[i].PushOrPop && c.io.OutputFn == c.db.IncludeCalls[i].IncludedFn {
 				c.io.Print("?The output was not written because the main output file name is\n")
@@ -2820,11 +2904,12 @@ func (c *Commands) WriteSource(reformatFlag byte, splitFlag, noVersioningFlag, k
 		if f == nil {
 			c.io.Print("?Error trying to write \"%s\".\n", fullOutputFn)
 		} else {
-			bw := bufio.NewWriterSize(f, 64*1024)
-			_, _ = bw.WriteString(buffer)
+			bw := bufio.NewWriterSize(f, 256*1024)
+			sawInclude := c.parser.WriteSourceToWriter(bw)
 			_ = bw.Flush()
 			_ = f.Close()
-			if !keepSplitsFlag {
+			if !keepSplitsFlag && sawInclude {
+				buffer := c.parser.WriteSourceToBuffer()
 				c.parser.DeleteSplits(buffer, c.cli.RootDirectory, noVersioningFlag)
 			}
 		}
@@ -4665,17 +4750,133 @@ func (c *Commands) ShowSource(labelMatch string) {
 // SearchStatements searches statements (math expressions or comments) matching matchStr.
 func (c *Commands) SearchStatements(labelMatch, matchStr string, includeAll, joinFlag, commentsFlag bool) {
 	var pattern string
+	useTokFast := false
+	tokHasWild := false
+	// Sentinels: -1 = any sequence ($ / $*), >= 0 = token equivalence class id
+	var tokPat []int16
+	var tokToClass []int16
 	if commentsFlag {
 		pattern = Edit(matchStr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks|EditUpperCase)
 	} else {
-		pattern = doubleSpaces(Edit(matchStr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks))
-		pattern = strings.ReplaceAll(pattern, "$?", "\x03")
-		pattern = strings.ReplaceAll(pattern, "?", "\x03")
-		pattern = strings.ReplaceAll(pattern, " $* ", "\x02")
-		pattern = strings.ReplaceAll(pattern, "$*", "\x02")
-		pattern = strings.ReplaceAll(pattern, " $ ", "\x02")
-		pattern = strings.ReplaceAll(pattern, "$", "\x02")
-		pattern = "\x02 " + pattern + " \x02"
+		trimmed := Edit(matchStr, EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+		if !joinFlag && trimmed != "" {
+			useTokFast = true
+			nameToClass := make(map[string]int16)
+			p := 0
+			for p < len(trimmed) {
+				spRel := strings.IndexByte(trimmed[p:], ' ')
+				var tok string
+				if spRel < 0 {
+					tok = trimmed[p:]
+				} else {
+					tok = trimmed[p : p+spRel]
+				}
+				if tok == "$" || tok == "$*" {
+					tokPat = append(tokPat, -1)
+					tokHasWild = true
+				} else if strings.IndexAny(tok, "$?") >= 0 {
+					useTokFast = false
+					break
+				} else {
+					cid, ok := nameToClass[tok]
+					if !ok {
+						if len(nameToClass) >= 30000 {
+							useTokFast = false
+							break
+						}
+						cid = int16(len(nameToClass))
+						nameToClass[tok] = cid
+					}
+					tokPat = append(tokPat, cid)
+				}
+				if spRel < 0 {
+					break
+				}
+				p += spRel + 1
+			}
+			if useTokFast && len(tokPat) > 0 && len(nameToClass) > 0 {
+				tokToClass = make([]int16, c.db.NumMathTokens)
+				for i := range tokToClass {
+					tokToClass[i] = -2
+				}
+				foundClass := make([]bool, len(nameToClass))
+				for tid := TokenId(0); tid < c.db.NumMathTokens; tid++ {
+					if cid, ok := nameToClass[c.db.MathTokens[tid].TokenName]; ok {
+						tokToClass[tid] = cid
+						foundClass[cid] = true
+					}
+				}
+				for _, f := range foundClass {
+					if !f {
+						return
+					}
+				}
+			} else {
+				useTokFast = false
+			}
+		}
+		if !useTokFast {
+			pattern = doubleSpaces(trimmed)
+			pattern = strings.ReplaceAll(pattern, "$?", "\x03")
+			pattern = strings.ReplaceAll(pattern, "?", "\x03")
+			pattern = strings.ReplaceAll(pattern, " $* ", "\x02")
+			pattern = strings.ReplaceAll(pattern, "$*", "\x02")
+			pattern = strings.ReplaceAll(pattern, " $ ", "\x02")
+			pattern = strings.ReplaceAll(pattern, "$", "\x02")
+			pattern = "\x02 " + pattern + " \x02"
+		}
+	}
+
+	matchTokSpan := func(span []TokenId) bool {
+		plen := len(tokPat)
+		slen := len(span)
+		if !tokHasWild {
+			if slen < plen {
+				return false
+			}
+			limit := slen - plen
+			p0 := tokPat[0]
+			for i := 0; i <= limit; i++ {
+				if tokToClass[span[i]] == p0 {
+					ok := true
+					for j := 1; j < plen; j++ {
+						if tokToClass[span[i+j]] != tokPat[j] {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		si, pi := 0, 0
+		starPi, starSi := 0, 0
+		for si < slen {
+			if pi == plen {
+				return true
+			}
+			if tokPat[pi] == -1 {
+				pi++
+				starPi = pi
+				starSi = si
+			} else if tokToClass[span[si]] == tokPat[pi] {
+				pi++
+				si++
+			} else if starPi <= plen {
+				pi = starPi
+				starSi++
+				si = starSi
+			} else {
+				return false
+			}
+		}
+		for pi < plen && tokPat[pi] == -1 {
+			pi++
+		}
+		return pi == plen
 	}
 
 	var doubled strings.Builder
@@ -4733,6 +4934,13 @@ func (c *Commands) SearchStatements(labelMatch, matchStr string, includeAll, joi
 				snippet = "..." + clean[start:start+length] + "..."
 			}
 			c.io.Print("%d %s $%c \"%s\"\n", i, lbl, t, snippet)
+		} else if useTokFast {
+			span := c.db.MathSpan(i)
+			if !matchTokSpan(span) {
+				continue
+			}
+			out := stmtStr(i) + " " + lbl + " $" + string(t) + " " + c.db.CvtMToString(span)
+			c.io.PrintLongLine(out, "    ", " ")
 		} else {
 			work := c.db.CvtMToString(c.db.MathSpan(i))
 			joined := false

@@ -12,25 +12,46 @@ ProofString squishProof(const Database& db, std::span<const StmtId> proof, Conso
   ProofString newProof(proof.begin(), proof.end());
   ProofString dummyProof(proof.begin(), proof.end());
   std::size_t dummyStep = 0;
+  std::vector<std::size_t> subLenStack;
+  subLenStack.reserve(proof.size());
 
   for (std::size_t step = 0; step < newProof.size(); ++step) {
-    const long subLen = db.getSubproofLen(dummyProof, static_cast<long>(dummyStep), io);
-    if (subLen <= 1) {
+    const StmtId curTok = dummyProof[dummyStep];
+    std::size_t slen = 1;
+    if (curTok > 0) {
+      const char t = db.statements[static_cast<std::size_t>(curTok)].type;
+      if (t == kStmtA || t == kStmtP) {
+        const std::size_t nHyps = db.reqHypSpan(curTok).size();
+        if (subLenStack.size() >= nHyps) {
+          for (std::size_t h = 0; h < nHyps; ++h) {
+            slen += subLenStack.back();
+            subLenStack.pop_back();
+          }
+        } else {
+          slen = static_cast<std::size_t>(
+              db.getSubproofLen(dummyProof, static_cast<long>(dummyStep), io));
+        }
+      }
+    }
+    subLenStack.push_back(slen);
+    if (slen <= 1) {
       ++dummyStep;
       continue;
     }
-    const std::size_t slen = static_cast<std::size_t>(subLen);
     const std::size_t subStart = dummyStep + 1 - slen;
     const StmtId* pat = dummyProof.data() + subStart;
+    const StmtId pat0 = pat[0];
+    const StmtId patLast = pat[slen - 1];
 
     bool found = false;
     std::size_t searchPos = step + 1;
     while (searchPos + slen <= newProof.size()) {
-      // Find next occurrence of pat[0..slen) in newProof[searchPos..]
+      // Check root token (patLast) first — much rarer than pat[0].
       bool matched = false;
       std::size_t hit = searchPos;
-      for (; hit + slen <= newProof.size(); ++hit) {
-        if (newProof[hit] == pat[0] &&
+      const std::size_t limit = newProof.size() - slen;
+      for (; hit <= limit; ++hit) {
+        if (newProof[hit + slen - 1] == patLast && newProof[hit] == pat0 &&
             std::memcmp(newProof.data() + hit, pat, slen * sizeof(StmtId)) == 0) {
           matched = true;
           break;
@@ -46,6 +67,7 @@ ProofString squishProof(const Database& db, std::span<const StmtId> proof, Conso
     }
 
     if (found) {
+      subLenStack.back() = 1;
       dummyStep = subStart;
       dummyProof.resize(dummyStep);
       dummyProof.push_back(-1000 - static_cast<StmtId>(step));
@@ -62,7 +84,63 @@ ProofString squishProof(const Database& db, std::span<const StmtId> proof, Conso
 }
 
 ProofString unsquishProof(const Database& db, std::span<const StmtId> proof, ConsoleIO& io) {
-  ProofString out(proof.begin(), proof.end());
+  // Fast O(output_len) single forward pass when all local refs point backward (ref < step).
+  const std::size_t n = proof.size();
+  std::vector<std::size_t> outStart(n, 0);
+  std::vector<std::size_t> outEnd(n, 0);
+  std::vector<std::size_t> spanStack;
+  spanStack.reserve(n);
+  ProofString out;
+  out.reserve(n * 2);
+  bool fastOk = true;
+  for (std::size_t step = 0; step < n; ++step) {
+    const StmtId val = proof[step];
+    if (val <= -1000) {
+      const long ref = -1000 - val;
+      if (ref < 0 || static_cast<std::size_t>(ref) >= step) {
+        fastOk = false;
+        break;
+      }
+      const std::size_t rs = outStart[static_cast<std::size_t>(ref)];
+      const std::size_t re = outEnd[static_cast<std::size_t>(ref)];
+      const std::size_t copyStart = out.size();
+      const std::size_t copyLen = re - rs;
+      out.resize(copyStart + copyLen);
+      std::memcpy(out.data() + copyStart, out.data() + rs, copyLen * sizeof(StmtId));
+      spanStack.push_back(copyStart);
+      outStart[step] = copyStart;
+      outEnd[step] = copyStart + copyLen;
+    } else if (val > 0) {
+      const std::size_t curPos = out.size();
+      const char t = db.statements[static_cast<std::size_t>(val)].type;
+      std::size_t subStart = curPos;
+      if (t == kStmtA || t == kStmtP) {
+        const std::size_t nHyps = db.reqHypSpan(val).size();
+        if (spanStack.size() < nHyps) {
+          fastOk = false;
+          break;
+        }
+        if (nHyps > 0) {
+          subStart = spanStack[spanStack.size() - nHyps];
+          spanStack.resize(spanStack.size() - nHyps);
+        }
+      }
+      out.push_back(val);
+      spanStack.push_back(subStart);
+      outStart[step] = subStart;
+      outEnd[step] = curPos + 1;
+    } else {
+      const std::size_t curPos = out.size();
+      out.push_back(val);
+      spanStack.push_back(curPos);
+      outStart[step] = curPos;
+      outEnd[step] = curPos + 1;
+    }
+  }
+  if (fastOk) return out;
+
+  // Fallback backward expansion for malformed forward references.
+  out.assign(proof.begin(), proof.end());
   for (long step = static_cast<long>(out.size()) - 1; step >= 0; --step) {
     const StmtId val = out[static_cast<std::size_t>(step)];
     if (val > -1000) continue;
@@ -71,7 +149,6 @@ ProofString unsquishProof(const Database& db, std::span<const StmtId> proof, Con
     const std::size_t subStart = static_cast<std::size_t>(ref + 1 - subLen);
     const std::size_t uStep = static_cast<std::size_t>(step);
     if (ref < step) {
-      // Shift tail right once and copy subproof directly in place.
       const std::size_t oldSize = out.size();
       out.resize(oldSize + static_cast<std::size_t>(subLen - 1));
       if (uStep + 1 < oldSize) {

@@ -1511,6 +1511,7 @@ func (s *session) handleShowTraceBack() {
 	}
 
 	s.cli.ShowStatement = 0
+	var countCache CountStepsCache
 	for i := StmtId(1); i <= s.db.NumStatements; i++ {
 		if s.db.Statements[i].Type != StmtP {
 			continue
@@ -1522,7 +1523,7 @@ func (s *session) handleShowTraceBack() {
 		if treeFlag {
 			s.cmds.TraceProofTree(i, essentialFlag, endIndent)
 		} else if countStepsFlag {
-			s.cmds.CountSteps(i, essentialFlag)
+			s.cmds.CountStepsCached(i, essentialFlag, &countCache)
 		} else if s.cmds.TraceProof(i, essentialFlag, axiomFlag, matchList, traceToList,
 			false, true) == -1 {
 			break
@@ -1545,6 +1546,16 @@ func (s *session) handleShowUsage() {
 
 	s.cli.ShowStatement = 0
 	s.cmds.ensureUsageIndex()
+	allUsers := s.db.usageDirect
+	var seenGen []uint32
+	var curGen uint32
+	var bfsQueue []StmtId
+	var matchedUsers []StmtId
+	if recursiveFlag {
+		seenGen = make([]uint32, s.db.NumStatements+1)
+		bfsQueue = make([]StmtId, 0, 64)
+		matchedUsers = make([]StmtId, 0, 64)
+	}
 	for i := StmtId(1); i <= s.db.NumStatements; i++ {
 		lbl := s.stmtLabel(i)
 		if lbl == "" {
@@ -1559,15 +1570,42 @@ func (s *session) handleShowUsage() {
 		}
 		s.cli.ShowStatement = i
 
-		used := s.cmds.TraceUsage(i, recursiveFlag, 0)
-		k := 0
-		if len(used) > 0 && used[0] != 0 {
-			for j := i + 1; j <= s.db.NumStatements; j++ {
-				if used[j] != 0 {
-					k++
-				}
+		var usersView []StmtId
+		if !recursiveFlag {
+			if int(i) < len(allUsers) {
+				usersView = allUsers[i]
 			}
+		} else {
+			matchedUsers = matchedUsers[:0]
+			if int(i) < len(allUsers) {
+				curGen++
+				if curGen == 0 {
+					clear(seenGen)
+					curGen = 1
+				}
+				bfsQueue = bfsQueue[:0]
+				seenGen[i] = curGen
+				bfsQueue = append(bfsQueue, i)
+				for qi := 0; qi < len(bfsQueue); qi++ {
+					u := bfsQueue[qi]
+					if int(u) >= len(allUsers) {
+						continue
+					}
+					for _, st := range allUsers[u] {
+						if seenGen[st] == curGen {
+							continue
+						}
+						seenGen[st] = curGen
+						matchedUsers = append(matchedUsers, st)
+						bfsQueue = append(bfsQueue, st)
+					}
+				}
+				slices.Sort(matchedUsers)
+			}
+			usersView = matchedUsers
 		}
+
+		k := len(usersView)
 		if k == 0 {
 			s.io.PrintLongLine("Statement \""+lbl+
 				"\" is not referenced in the proof of any statement.",
@@ -1584,10 +1622,7 @@ func (s *session) handleShowUsage() {
 			}
 			s.io.PrintLongLine("Statement \""+lbl+phrase+tail, "", " ")
 			line := " "
-			for j := i + 1; j <= s.db.NumStatements; j++ {
-				if used[j] == 0 {
-					continue
-				}
+			for _, j := range usersView {
 				jLbl := s.stmtLabel(j)
 				if len(line)+1+len(jLbl) > s.io.ScreenWidth {
 					s.io.Print("%s\n", line)

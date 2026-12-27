@@ -1,10 +1,15 @@
 package mm
 
 import (
+	"bufio"
+	"bytes"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -3000,47 +3005,67 @@ func (p *Parser) ParseMathTokens(userText string, statemNum StmtId) MathString {
 }
 
 func (p *Parser) RewrapComment(commentIn string) string {
-	b := []byte(commentIn)
-	insertByte := func(idx int, c byte) {
-		b = append(b, 0)
-		copy(b[idx+1:], b[idx:])
-		b[idx] = c
+	// Pass 1: Surround backquotes with space (except `` escapes and _ / - after closing `).
+	out := make([]byte, 0, len(commentIn)+64)
+	n0 := len(commentIn)
+	if n0 > 2 {
+		out = append(out, commentIn[:2]...)
+	} else {
+		out = append(out, commentIn...)
 	}
-
 	mathmode := false
-	for i := 2; i < len(b); i++ {
-		if b[i] == '`' {
+	for i := 2; i < n0; i++ {
+		c := commentIn[i]
+		if c == '`' {
 			mathmode = !mathmode
-			if (i > 0 && b[i-1] == '`') || (i+1 < len(b) && b[i+1] == '`') {
+			adjTick := (i > 0 && commentIn[i-1] == '`') || (i+1 < n0 && commentIn[i+1] == '`')
+			if adjTick {
+				out = append(out, '`')
 				continue
 			}
-			if i+1 < len(b) && b[i+1] != ' ' && b[i+1] != '\n' {
-				if mathmode || (b[i+1] != '_' && b[i+1] != '-') {
-					insertByte(i+1, ' ')
+			if len(out) > 0 && out[len(out)-1] != ' ' {
+				out = append(out, ' ')
+			}
+			out = append(out, '`')
+			if i+1 < n0 && commentIn[i+1] != ' ' && commentIn[i+1] != '\n' {
+				if mathmode || (commentIn[i+1] != '_' && commentIn[i+1] != '-') {
+					out = append(out, ' ')
 				}
 			}
-			if i > 0 && b[i-1] != ' ' {
-				insertByte(i, ' ')
-				i++
-			}
+		} else {
+			out = append(out, c)
 		}
 	}
+	b := out
 
-	if !slices.Contains(b[1:], '`') {
+	// Pass 2: Surround ~ with space when comment has no math symbols.
+	if len(b) > 1 && !slices.Contains(b[1:], '`') {
+		tmp := make([]byte, 0, len(b)+16)
+		if len(b) > 2 {
+			tmp = append(tmp, b[:2]...)
+		} else {
+			tmp = append(tmp, b...)
+		}
 		for i := 2; i < len(b); i++ {
-			if b[i] == '~' {
-				if (i > 0 && b[i-1] == '~') || (i+1 < len(b) && b[i+1] == '~') {
+			c := b[i]
+			if c == '~' {
+				adjTilde := (i > 0 && b[i-1] == '~') || (i+1 < len(b) && b[i+1] == '~')
+				if adjTilde {
+					tmp = append(tmp, '~')
 					continue
 				}
+				if len(tmp) > 0 && tmp[len(tmp)-1] != ' ' {
+					tmp = append(tmp, ' ')
+				}
+				tmp = append(tmp, '~')
 				if i+1 < len(b) && b[i+1] != ' ' {
-					insertByte(i+1, ' ')
+					tmp = append(tmp, ' ')
 				}
-				if i > 0 && b[i-1] != ' ' {
-					insertByte(i, ' ')
-					i++
-				}
+			} else {
+				tmp = append(tmp, c)
 			}
 		}
+		b = tmp
 	}
 
 	for i := 2; i+2 < len(b); i++ {
@@ -3051,20 +3076,25 @@ func (p *Parser) RewrapComment(commentIn string) string {
 	comment := Edit(string(b), EditReduceBlanks)
 	b = []byte(comment)
 
-	for len(b) >= 4 {
+	if len(b) >= 4 {
 		if b[len(b)-3] != ' ' {
 			p.io.Bug(1730)
-			break
+		} else {
+			end := len(b) - 3
+			for end > 0 && (b[end-1] == ' ' || b[end-1] == '\n') {
+				end--
+			}
+			if end < len(b)-3 {
+				t0, t1, t2 := b[len(b)-3], b[len(b)-2], b[len(b)-1]
+				b = append(b[:end], t0, t1, t2)
+			}
 		}
-		prev := b[len(b)-4]
-		if prev != ' ' && prev != '\n' {
-			break
-		}
-		b = append(b[:len(b)-4], b[len(b)-3:]...)
 	}
 
 	if len(b) >= 4 && b[len(b)-4] >= 'a' && b[len(b)-4] <= 'z' {
-		insertByte(len(b)-3, '.')
+		b = append(b, 0)
+		copy(b[len(b)-3:], b[len(b)-4:len(b)-1])
+		b[len(b)-4] = '.'
 	}
 
 	mathmode = false
@@ -3077,13 +3107,19 @@ func (p *Parser) RewrapComment(commentIn string) string {
 		}
 	}
 
-	if p.db.ProofDiscouragedMarkup == "" {
-		p.db.ProofDiscouragedMarkup = ProofDiscouragedMarkup
-		p.db.UsageDiscouragedMarkup = UsageDiscouragedMarkup
+	pMarkup := p.db.ProofDiscouragedMarkup
+	if pMarkup == "" {
+		pMarkup = ProofDiscouragedMarkup
 	}
-	protectMarkup := func(tag string) {
-		s := string(b)
-		if idx := strings.Index(s, tag); idx >= 0 {
+	uMarkup := p.db.UsageDiscouragedMarkup
+	if uMarkup == "" {
+		uMarkup = UsageDiscouragedMarkup
+	}
+	protectMarkup := func(tag []byte) {
+		if len(tag) == 0 {
+			return
+		}
+		if idx := bytes.Index(b, tag); idx >= 0 {
 			for j := idx + 1; j < idx+len(tag)-1; j++ {
 				if b[j] == ' ' {
 					b[j] = ascii4
@@ -3091,37 +3127,36 @@ func (p *Parser) RewrapComment(commentIn string) string {
 			}
 		}
 	}
-	protectMarkup(p.db.ProofDiscouragedMarkup)
-	protectMarkup(p.db.UsageDiscouragedMarkup)
+	protectMarkup([]byte(pMarkup))
+	protectMarkup([]byte(uMarkup))
 
-	for _, pchar := range []byte{'.', '?', '!', ':'} {
-		pos := 2
-		for pos < len(b) {
-			hit := -1
-			for k := pos; k < len(b); k++ {
-				if b[k] == pchar {
-					hit = k
-					break
+	// Linear pass: double spaces after end of sentence / colon.
+	{
+		tmp := make([]byte, 0, len(b)+16)
+		n := len(b)
+		for i := 0; i < n; i++ {
+			c := b[i]
+			tmp = append(tmp, c)
+			if i >= 2 && (c == '.' || c == '?' || c == '!' || c == ':') {
+				if c == '.' && b[i-1] >= 'A' && b[i-1] <= 'Z' {
+					continue
 				}
-			}
-			if hit < 0 {
-				break
-			}
-			pos = hit + 1
-			if pchar == '.' && hit >= 1 && b[hit-1] >= 'A' && b[hit-1] <= 'Z' {
-				continue
-			}
-			sp := hit + 1
-			if sp < len(b) && strings.IndexByte(sentenceEndPunct, b[sp]) >= 0 {
-				sp++
-			}
-			if sp < len(b) && b[sp] == ' ' && sp+1 < len(b) {
-				next := b[sp+1]
-				if (next >= 'A' && next <= 'Z') || strings.IndexByte(openingPunct, next) >= 0 {
-					insertByte(sp+1, ' ')
+				sp := i + 1
+				if sp < n && strings.IndexByte(sentenceEndPunct, b[sp]) >= 0 {
+					tmp = append(tmp, b[sp])
+					sp++
+					i++
+				}
+				if sp < n && b[sp] == ' ' && sp+1 < n {
+					next := b[sp+1]
+					if (next >= 'A' && next <= 'Z') || strings.IndexByte(openingPunct, next) >= 0 {
+						tmp = append(tmp, ' ', ' ')
+						i = sp
+					}
 				}
 			}
 		}
+		b = tmp
 	}
 
 	tmpl := make([]byte, len(b))
@@ -3166,10 +3201,10 @@ func (p *Parser) scratchBuf(slot, n int) []byte {
 }
 
 func (p *Parser) OutputStatement(stmt StmtId, reformatFlag int) string {
-	return p.outputStatement(stmt, reformatFlag, true)
+	return p.outputStatement(stmt, reformatFlag, true, "")
 }
 
-func (p *Parser) outputStatement(stmt StmtId, reformatFlag int, wantText bool) string {
+func (p *Parser) outputStatement(stmt StmtId, reformatFlag int, wantText bool, prewrappedComment string) string {
 	if stmt == 1 {
 		p.previousType = StmtIllegal
 		p.dollarDpos = 0
@@ -3298,44 +3333,48 @@ func (p *Parser) outputStatement(stmt StmtId, reformatFlag int, wantText bool) s
 			nowrapHtml := strings.Contains(comment, "<HTML>")
 			if !nowrapHtml {
 				labelSection = labelSection[:pos]
-				if reformatFlag == 2 {
-					comment = p.RewrapComment(comment)
-				}
-				padStr := Space(indent + 3)
-				indented := p.scratchBuf(0, len(comment)+len(padStr)*(strings.Count(comment, "\n")+1)+8)
-				for i := 0; i < len(comment); i++ {
-					indented = append(indented, comment[i])
-					if comment[i] == '\n' {
-						k := i + 1
-						for k < len(comment) && comment[k] == ' ' {
-							k++
-						}
-						if k < len(comment) && comment[k] != '\n' {
-							indented = append(indented, padStr...)
-						}
-						i = k - 1
+				if prewrappedComment != "" {
+					comment = prewrappedComment
+				} else {
+					if reformatFlag == 2 {
+						comment = p.RewrapComment(comment)
 					}
-				}
-				comment = string(indented)
-
-				if p.io.OutputToString {
-					p.io.Bug(1726)
-				}
-				p.io.OutputToString = true
-				p.io.PrintString.Reset()
-				p.io.PrintLongLine(Space(indent)+comment, padStr, " ")
-				comment = p.io.PrintString.String()
-				p.io.PrintString.Reset()
-				p.io.OutputToString = false
-
-				if len(comment) >= 5 && strings.IndexByte(comment[2:len(comment)-2], ascii4) >= 0 {
-					cb := []byte(comment)
-					for i := 2; i+2 < len(cb); i++ {
-						if cb[i] == ascii4 {
-							cb[i] = ' '
+					padStr := Space(indent + 3)
+					indented := p.scratchBuf(0, len(comment)+len(padStr)*(strings.Count(comment, "\n")+1)+8)
+					for i := 0; i < len(comment); i++ {
+						indented = append(indented, comment[i])
+						if comment[i] == '\n' {
+							k := i + 1
+							for k < len(comment) && comment[k] == ' ' {
+								k++
+							}
+							if k < len(comment) && comment[k] != '\n' {
+								indented = append(indented, padStr...)
+							}
+							i = k - 1
 						}
 					}
-					comment = string(cb)
+					comment = string(indented)
+
+					if p.io.OutputToString {
+						p.io.Bug(1726)
+					}
+					p.io.OutputToString = true
+					p.io.PrintString.Reset()
+					p.io.PrintLongLine(Space(indent)+comment, padStr, " ")
+					comment = p.io.PrintString.String()
+					p.io.PrintString.Reset()
+					p.io.OutputToString = false
+
+					if len(comment) >= 5 && strings.IndexByte(comment[2:len(comment)-2], ascii4) >= 0 {
+						cb := []byte(comment)
+						for i := 2; i+2 < len(cb); i++ {
+							if cb[i] == ascii4 {
+								cb[i] = ' '
+							}
+						}
+						comment = string(cb)
+					}
 				}
 			} else {
 				comment += "\n"
@@ -3426,6 +3465,175 @@ func (p *Parser) outputStatement(stmt StmtId, reformatFlag int, wantText bool) s
 		sb.WriteString("$.")
 	}
 	return sb.String()
+}
+
+func (p *Parser) ReformatAll(reformatFlag int) {
+	if reformatFlag <= 0 {
+		return
+	}
+	total := p.db.NumStatements
+	var prewrapped []string
+	if reformatFlag == 2 {
+		if p.db.ProofDiscouragedMarkup == "" {
+			p.db.ProofDiscouragedMarkup = ProofDiscouragedMarkup
+			p.db.UsageDiscouragedMarkup = UsageDiscouragedMarkup
+		}
+		apStmts := make([]StmtId, 0, int(total)/4)
+		for i := StmtId(1); i <= total; i++ {
+			t := p.db.Statements[i].Type
+			if t == StmtA || t == StmtP {
+				apStmts = append(apStmts, i)
+			}
+		}
+		numWorkers := runtime.GOMAXPROCS(0)
+		if numWorkers > 8 {
+			numWorkers = 8
+		}
+		if numWorkers > 1 && len(apStmts) >= 128 {
+			prewrapped = make([]string, total+2)
+			var nextIdx atomic.Int64
+			const chunk = 128
+			nW := (len(apStmts) + chunk - 1) / chunk
+			if nW > numWorkers {
+				nW = numWorkers
+			}
+			var wg sync.WaitGroup
+			wg.Add(nW)
+			for w := 0; w < nW; w++ {
+				go func() {
+					defer wg.Done()
+					tmpIo := &ConsoleIO{
+						ScreenWidth:    p.io.ScreenWidth,
+						OutputToString: true,
+					}
+					tmpParser := NewParser(p.db, tmpIo)
+					for {
+						beg := int(nextIdx.Add(chunk) - chunk)
+						if beg >= len(apStmts) {
+							break
+						}
+						fin := beg + chunk
+						if fin > len(apStmts) {
+							fin = len(apStmts)
+						}
+						for idx := beg; idx < fin; idx++ {
+							stmt := apStmts[idx]
+							st := &p.db.Statements[stmt]
+							meta := &p.db.StmtMeta[stmt]
+							indent := 2 + 2*int(st.Scope)
+							lv := meta.LabelSection.View(p.db.SourceBuf)
+							if strings.IndexByte(lv, '\t') >= 0 {
+								lv = Edit(lv, EditUntab)
+							}
+							cleaned := tmpParser.scratchBuf(0, len(lv))
+							nlRun := 0
+							for i := 0; i < len(lv); i++ {
+								c := lv[i]
+								if c == '\n' {
+									for len(cleaned) > 0 && cleaned[len(cleaned)-1] == ' ' {
+										cleaned = cleaned[:len(cleaned)-1]
+									}
+									nlRun++
+									if nlRun <= 3 {
+										cleaned = append(cleaned, c)
+									}
+								} else {
+									nlRun = 0
+									cleaned = append(cleaned, c)
+								}
+							}
+							ls := string(cleaned)
+							cStart := Rinstr(ls, "$(")
+							cEnd := Rinstr(ls, "$)") + 1
+							if cEnd < cStart {
+								continue
+							}
+							comment := "$( PLEASE PUT DESCRIPTION HERE. $)"
+							if cStart != 0 {
+								comment = Seg(ls, cStart, cEnd)
+							}
+							if strings.Contains(comment, "<HTML>") {
+								continue
+							}
+							comment = tmpParser.RewrapComment(comment)
+							padStr := Space(indent + 3)
+							indented := tmpParser.scratchBuf(1, len(comment)+len(padStr)*(strings.Count(comment, "\n")+1)+8)
+							for i := 0; i < len(comment); i++ {
+								indented = append(indented, comment[i])
+								if comment[i] == '\n' {
+									k := i + 1
+									for k < len(comment) && comment[k] == ' ' {
+										k++
+									}
+									if k < len(comment) && comment[k] != '\n' {
+										indented = append(indented, padStr...)
+									}
+									i = k - 1
+								}
+							}
+							tmpIo.PrintString.Reset()
+							tmpIo.PrintLongLine(Space(indent)+string(indented), padStr, " ")
+							comment = tmpIo.PrintString.String()
+							tmpIo.PrintString.Reset()
+							if len(comment) >= 5 && strings.IndexByte(comment[2:len(comment)-2], ascii4) >= 0 {
+								cb := []byte(comment)
+								for i := 2; i+2 < len(cb); i++ {
+									if cb[i] == ascii4 {
+										cb[i] = ' '
+									}
+								}
+								comment = string(cb)
+							}
+							prewrapped[stmt] = comment
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+	for i := StmtId(1); i <= total+1; i++ {
+		pw := ""
+		if len(prewrapped) > 0 {
+			pw = prewrapped[i]
+		}
+		_ = p.outputStatement(i, reformatFlag, false, pw)
+	}
+}
+
+func (p *Parser) WriteSourceToWriter(w *bufio.Writer) bool {
+	sawInclude := len(p.db.IncludeCalls) > 1
+	src := p.db.SourceBuf
+	for stmt := StmtId(1); stmt <= p.db.NumStatements+1; stmt++ {
+		st := &p.db.Statements[stmt]
+		m := &p.db.StmtMeta[stmt]
+		lv := m.LabelSection.View(src)
+		if lv != "" {
+			if !sawInclude && strings.Contains(lv, "$[") {
+				sawInclude = true
+			}
+			_, _ = w.WriteString(lv)
+		}
+		if st.Type == StmtIllegal {
+			continue
+		}
+		_ = w.WriteByte('$')
+		_ = w.WriteByte(st.Type)
+		if st.Type == StmtLb || st.Type == StmtRb {
+			continue
+		}
+		if mv := m.MathSection.View(src); mv != "" {
+			_, _ = w.WriteString(mv)
+		}
+		if st.Type == StmtP {
+			_, _ = w.WriteString("$=")
+			if pv := m.ProofSection.View(src); pv != "" {
+				_, _ = w.WriteString(pv)
+			}
+		}
+		_, _ = w.WriteString("$.")
+	}
+	return sawInclude
 }
 
 func (p *Parser) WriteSourceToBuffer() string {

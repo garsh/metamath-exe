@@ -10,25 +10,43 @@ func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
 	newProof := slices.Clone(proof)
 	dummyProof := slices.Clone(proof)
 	dummyStep := 0
+	subLenStack := make([]int, 0, len(proof))
 
 	for step := 0; step < len(newProof); step++ {
-		subLen := db.GetSubproofLen(dummyProof, dummyStep, ioCtx)
+		curTok := dummyProof[dummyStep]
+		subLen := 1
+		if curTok > 0 {
+			t := db.Statements[curTok].Type
+			if t == StmtA || t == StmtP {
+				nHyps := len(db.ReqHypSpan(curTok))
+				if len(subLenStack) >= nHyps {
+					for h := 0; h < nHyps; h++ {
+						subLen += subLenStack[len(subLenStack)-1]
+						subLenStack = subLenStack[:len(subLenStack)-1]
+					}
+				} else {
+					subLen = db.GetSubproofLen(dummyProof, dummyStep, ioCtx)
+				}
+			}
+		}
+		subLenStack = append(subLenStack, subLen)
 		if subLen <= 1 {
 			dummyStep++
 			continue
 		}
 		subStart := dummyStep + 1 - subLen
 		pat := dummyProof[subStart : subStart+subLen]
+		pat0 := pat[0]
+		patLast := pat[subLen-1]
 
 		found := false
 		searchPos := step + 1
 		for searchPos+subLen <= len(newProof) {
 			matched := false
 			hit := searchPos
-			pat0 := pat[0]
 			limit := len(newProof) - subLen
 			for ; hit <= limit; hit++ {
-				if newProof[hit] == pat0 && slices.Equal(newProof[hit:hit+subLen], pat) {
+				if newProof[hit+subLen-1] == patLast && newProof[hit] == pat0 && slices.Equal(newProof[hit:hit+subLen], pat) {
 					matched = true
 					break
 				}
@@ -43,6 +61,7 @@ func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
 		}
 
 		if found {
+			subLenStack[len(subLenStack)-1] = 1
 			dummyStep = subStart
 			dummyProof = dummyProof[:dummyStep]
 			dummyProof = append(dummyProof, -1000-StmtId(step))
@@ -57,7 +76,60 @@ func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
 
 // UnsquishProof expands local label references back to full RPN form.
 func UnsquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
-	out := slices.Clone(proof)
+	// Fast O(output_len) single forward pass when all local refs point backward (ref < step).
+	n := len(proof)
+	outStart := make([]int, n)
+	outEnd := make([]int, n)
+	spanStack := make([]int, 0, n)
+	out := make(ProofString, 0, n*2)
+	fastOk := true
+	for step := 0; step < n; step++ {
+		val := proof[step]
+		if val <= -1000 {
+			ref := int(-1000 - val)
+			if ref < 0 || ref >= step {
+				fastOk = false
+				break
+			}
+			rs := outStart[ref]
+			re := outEnd[ref]
+			copyStart := len(out)
+			out = append(out, out[rs:re]...)
+			spanStack = append(spanStack, copyStart)
+			outStart[step] = copyStart
+			outEnd[step] = len(out)
+		} else if val > 0 {
+			curPos := len(out)
+			subStart := curPos
+			t := db.Statements[val].Type
+			if t == StmtA || t == StmtP {
+				nHyps := len(db.ReqHypSpan(val))
+				if len(spanStack) < nHyps {
+					fastOk = false
+					break
+				}
+				if nHyps > 0 {
+					subStart = spanStack[len(spanStack)-nHyps]
+					spanStack = spanStack[:len(spanStack)-nHyps]
+				}
+			}
+			out = append(out, val)
+			spanStack = append(spanStack, subStart)
+			outStart[step] = subStart
+			outEnd[step] = curPos + 1
+		} else {
+			curPos := len(out)
+			out = append(out, val)
+			spanStack = append(spanStack, curPos)
+			outStart[step] = curPos
+			outEnd[step] = curPos + 1
+		}
+	}
+	if fastOk {
+		return out
+	}
+
+	out = slices.Clone(proof)
 	for step := len(out) - 1; step >= 0; step-- {
 		val := out[step]
 		if val > -1000 {
@@ -126,8 +198,12 @@ func CompressProof(db *Database, proof []StmtId, statemNum StmtId, oldCompressio
 	reqHyps := db.ReqHypSpan(statemNum)
 	numReqHyp := len(reqHyps)
 
-	labelList := make([]StmtId, 0, numReqHyp+plen)
-	seen := make(map[StmtId]struct{}, numReqHyp+plen)
+	seenCap := plen
+	if seenCap > 128 {
+		seenCap = 128
+	}
+	labelList := make([]StmtId, 0, numReqHyp+seenCap)
+	seen := make(map[StmtId]struct{}, numReqHyp+seenCap)
 	for _, h := range reqHyps {
 		labelList = append(labelList, h)
 		seen[h] = struct{}{}

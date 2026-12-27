@@ -1973,38 +1973,109 @@ void Commands::traceProofTreeRec(StmtId statemNum, bool essentialFlag, long endI
 }
 
 double Commands::countSteps(StmtId statemNum, bool essentialFlag) {
-  const std::size_t n = static_cast<std::size_t>(db_.numStatements) + 1;
-  CountStepsState st;
-  st.stmtCount.assign(n, 0.0);
-  st.stmtBigCount.resize(n);
-  st.stmtNodeCount.assign(n, 0.0);
-  st.stmtDist.assign(n, 0);
-  st.stmtMaxPath.assign(n, 0);
-  st.stmtAveDist.assign(n, 0.0);
-  st.stmtProofLen.assign(n, 0);
-  st.stmtUsage.assign(n, 0);
-  return countStepsRec(statemNum, essentialFlag, st, 0);
+  CountStepsCache cache;
+  return countStepsCached(statemNum, essentialFlag, cache);
 }
 
-double Commands::countStepsRec(StmtId statemNum, bool essentialFlag,
-                               CountStepsState& st, int depth) {
-  double stepCount = 0.0;
-  std::string stepBigCount = "0";
-  double stepNodeCount = 0.0;
-  double stepDistSum = 0.0;
-  long essentialPlen = 0;
+double Commands::countStepsCached(StmtId statemNum, bool essentialFlag,
+                                  CountStepsCache& cache) {
+  constexpr uint32_t kBase = 1000000000u;
+  auto addLimbs = [&](std::vector<uint32_t>& dst, const std::vector<uint32_t>& src) {
+    if (src.empty()) return;
+    if (dst.size() < src.size()) dst.resize(src.size(), 0);
+    uint64_t carry = 0;
+    for (std::size_t i = 0; i < src.size() || carry != 0; ++i) {
+      if (i == dst.size()) dst.push_back(0);
+      uint64_t sum = carry + dst[i] + (i < src.size() ? src[i] : 0u);
+      if (sum >= kBase) {
+        dst[i] = static_cast<uint32_t>(sum - kBase);
+        carry = 1;
+      } else {
+        dst[i] = static_cast<uint32_t>(sum);
+        carry = 0;
+      }
+    }
+  };
+  auto addOne = [&](std::vector<uint32_t>& dst) {
+    uint64_t carry = 1;
+    for (std::size_t i = 0; carry != 0; ++i) {
+      if (i == dst.size()) dst.push_back(0);
+      uint64_t sum = dst[i] + carry;
+      if (sum >= kBase) {
+        dst[i] = static_cast<uint32_t>(sum - kBase);
+        carry = 1;
+      } else {
+        dst[i] = static_cast<uint32_t>(sum);
+        carry = 0;
+      }
+    }
+  };
+  auto subU64 = [&](std::vector<uint32_t>& dst, uint64_t v) {
+    uint64_t borrow = v;
+    for (std::size_t i = 0; i < dst.size() && borrow != 0; ++i) {
+      const uint64_t sub = borrow % kBase;
+      borrow /= kBase;
+      if (dst[i] >= sub) {
+        dst[i] -= static_cast<uint32_t>(sub);
+      } else {
+        dst[i] = static_cast<uint32_t>(dst[i] + kBase - sub);
+        ++borrow;
+      }
+    }
+    while (!dst.empty() && dst.back() == 0) dst.pop_back();
+  };
+  auto limbsToDec = [&](const std::vector<uint32_t>& limbs) -> std::string {
+    if (limbs.empty()) return "";
+    std::string out;
+    out.reserve(limbs.size() * 9);
+    out += std::to_string(limbs.back());
+    char buf[16];
+    for (std::size_t i = limbs.size() - 1; i-- > 0;) {
+      std::snprintf(buf, sizeof(buf), "%09u", limbs[i]);
+      out.append(buf, 9);
+    }
+    return out;
+  };
 
-  const auto idx = static_cast<std::size_t>(statemNum);
-  st.stmtDist[idx] = -2;
+  if (!cache.initialized || cache.essentialFlag != essentialFlag) {
+    const std::size_t n = static_cast<std::size_t>(db_.numStatements) + 1;
+    cache.initialized = true;
+    cache.essentialFlag = essentialFlag;
+    cache.computed.assign(n, 0);
+    cache.proofLen.assign(n, 0);
+    cache.dist.assign(n, 0);
+    cache.maxPath.assign(n, 0);
+    cache.hasUnknown.assign(n, 0);
+    cache.reqHypSub.assign(n, 0);
+    cache.count.assign(n, 0.0);
+    cache.bigCount.assign(n, {});
+    cache.directP.assign(n, {});
+    cache.seenGen.assign(n, 0);
+    cache.subUsage.assign(n, 0);
+    cache.gen = 0;
+  }
 
-  if (db_.statements[idx].type != kStmtP) {
-    stepCount = 1.0;
-    stepBigCount = "1";
-    stepNodeCount = 0.0;
-    st.stmtDist[idx] = 0;
-  } else {
+  std::function<void(StmtId)> ensureNode = [&](StmtId u) {
+    const std::size_t idx = static_cast<std::size_t>(u);
+    if (cache.computed[idx]) return;
+    cache.computed[idx] = 1;
+    if (db_.statements[idx].type != kStmtP) {
+      cache.count[idx] = 1.0;
+      cache.bigCount[idx] = {1u};
+      cache.dist[idx] = 0;
+      cache.maxPath[idx] = 0;
+      cache.proofLen[idx] = 0;
+      return;
+    }
+
+    uint32_t rhs = 0;
+    for (StmtId h : db_.reqHypSpan(u)) {
+      if (!essentialFlag || db_.statements[static_cast<std::size_t>(h)].type == kStmtE) ++rhs;
+    }
+    cache.reqHypSub[idx] = rhs;
+
     ProofString proof;
-    if (parser_.parseProof(statemNum) > 1) {
+    if (parser_.parseProof(u) > 1) {
       proof.push_back(kProofUnknown);
     } else {
       proof = db_.wrkProof.proofString;
@@ -2012,107 +2083,142 @@ double Commands::countStepsRec(StmtId statemNum, bool essentialFlag,
     const std::vector<char> essentialFlags =
         essentialFlag ? db_.getEssential(proof, io_) : std::vector<char>();
 
+    double stepCount = 0.0;
+    std::vector<uint32_t> bigC;
+    long maxD = -2;
+    StmtId maxP = 0;
+    long essentialPlen = 0;
+    bool unk = false;
+    std::vector<StmtId> pKids;
+    pKids.reserve(proof.size());
+
     for (std::size_t step = 0; step < proof.size(); ++step) {
       if (essentialFlag && !essentialFlags[step]) continue;
       ++essentialPlen;
       const StmtId s = proof[step];
       if (s < 0) {
         if (s <= -1000) continue;
-        st.unprovedFlag = true;
+        unk = true;
         stepCount += 1.0;
-        stepBigCount = bigAdd(stepBigCount, "1");
-        stepNodeCount += 1.0;
-        stepDistSum += 1.0;
+        addOne(bigC);
       } else {
-        const auto sIdx = static_cast<std::size_t>(s);
-        if (st.stmtCount[sIdx] == 0.0) {
-          stepCount += countStepsRec(s, essentialFlag, st, depth + 1);
-        } else {
-          stepCount += st.stmtCount[sIdx];
-        }
-        stepBigCount = bigAdd(stepBigCount, st.stmtBigCount[sIdx]);
+        const std::size_t sIdx = static_cast<std::size_t>(s);
+        ensureNode(s);
+        stepCount += cache.count[sIdx];
+        addLimbs(bigC, cache.bigCount[sIdx]);
         if (db_.statements[sIdx].type == kStmtP) {
-          for (StmtId h : db_.reqHypSpan(s)) {
-            if (!essentialFlag || db_.statements[static_cast<std::size_t>(h)].type == kStmtE) {
-              stepCount -= 1.0;
-              stepBigCount = bigSub(stepBigCount, "1");
-            }
-          }
+          stepCount -= static_cast<double>(cache.reqHypSub[sIdx]);
+          subU64(bigC, cache.reqHypSub[sIdx]);
+          pKids.push_back(s);
         }
-        ++st.stmtUsage[sIdx];
-        if (st.stmtDist[idx] < st.stmtDist[sIdx] + 1) {
-          st.stmtDist[idx] = st.stmtDist[sIdx] + 1;
-          st.stmtMaxPath[idx] = s;
-        }
-        stepNodeCount += st.stmtNodeCount[sIdx];
-        stepDistSum += st.stmtAveDist[sIdx] + 1.0;
-      }
-    }
-  }
-
-  st.stmtCount[idx] = stepCount;
-  if (!st.stmtBigCount[idx].empty()) io_.bug(264);
-  st.stmtBigCount[idx] = stepBigCount;
-  st.stmtNodeCount[idx] = stepNodeCount + 1.0;
-  st.stmtAveDist[idx] = essentialPlen > 0 ? (stepDistSum / static_cast<double>(essentialPlen)) : 0.0;
-  st.stmtProofLen[idx] = essentialPlen;
-
-  if (depth == 0) {
-    if (st.unprovedFlag) stepCount = 0.0;
-    long actualSteps = st.stmtProofLen[idx];
-    long actualSubTheorems = 0;
-    long actualSteps2 = actualSteps;
-    long actualSubTheorems2 = 0;
-    for (StmtId i = 1; i < statemNum; ++i) {
-      const auto iIdx = static_cast<std::size_t>(i);
-      if (db_.statements[iIdx].type == kStmtP && st.stmtCount[iIdx] != 0.0) {
-        actualSteps += st.stmtProofLen[iIdx];
-        ++actualSubTheorems;
-        if (st.stmtUsage[iIdx] > 1) {
-          ++actualSubTheorems2;
-          actualSteps2 += st.stmtProofLen[iIdx];
-        } else {
-          actualSteps2 += st.stmtProofLen[iIdx] - 1;
-          for (StmtId h : db_.reqHypSpan(i)) {
-            if (!essentialFlag || db_.statements[static_cast<std::size_t>(h)].type == kStmtE) {
-              --actualSteps2;
-            }
-          }
+        if (maxD < cache.dist[sIdx] + 1) {
+          maxD = cache.dist[sIdx] + 1;
+          maxP = s;
         }
       }
     }
 
-    std::string pathStr;
-    StmtId cur = statemNum;
-    for (long i = st.stmtDist[idx]; i >= 0; --i) {
-      if (st.stmtDist[static_cast<std::size_t>(cur)] != i) io_.bug(214);
-      pathStr += " <- " + db_.stmtMeta[static_cast<std::size_t>(cur)].labelName;
-      cur = st.stmtMaxPath[static_cast<std::size_t>(cur)];
+    // Aggregate direct $p child counts in ascending StmtId order.
+    if (!pKids.empty()) {
+      std::sort(pKids.begin(), pKids.end());
+      auto& out = cache.directP[idx];
+      out.reserve(pKids.size());
+      for (std::size_t i = 0; i < pKids.size();) {
+        const StmtId kid = pKids[i];
+        uint32_t cnt = 1;
+        while (i + cnt < pKids.size() && pKids[i + cnt] == kid) ++cnt;
+        out.emplace_back(kid, cnt);
+        i += cnt;
+      }
     }
 
-    std::string approx;
-    if (stepBigCount.size() >= 6) {
-      const double lead = (5.0 + val(std::string_view(stepBigCount).substr(0, 3))) / 100.0;
-      approx = " =~ " + left(formatDoubleAsC(lead), 3) + " x 10^" +
-               std::to_string(stepBigCount.size() - 1);
-    }
+    cache.count[idx] = stepCount;
+    cache.bigCount[idx] = std::move(bigC);
+    cache.dist[idx] = maxD;
+    cache.maxPath[idx] = maxP;
+    cache.proofLen[idx] = essentialPlen;
+    cache.hasUnknown[idx] = unk ? 1 : 0;
+  };
 
-    io_.printLongLine(
-        "The statement's actual proof has " + std::to_string(st.stmtProofLen[idx]) +
-            " steps.  Backtracking, a total of " + std::to_string(actualSubTheorems) +
-            " different subtheorems are used.  The statement and subtheorems have a total of " +
-            std::to_string(actualSteps) +
-            " actual steps.  If subtheorems used only once were eliminated, "
-            "there would be a total of " + std::to_string(actualSubTheorems2) +
-            " subtheorems, and the statement and subtheorems would have a total of " +
-            std::to_string(actualSteps2) + " steps.  The proof would have " +
-            stepBigCount + approx +
-            " steps if fully expanded back to axiom references.  "
-            "The maximum path length is " + std::to_string(st.stmtDist[idx]) +
-            ".  A longest path is:  " + (pathStr.size() > 4 ? pathStr.substr(4) : std::string()) +
-            " .",
-        "", " ");
+  ensureNode(statemNum);
+  const std::size_t rIdx = static_cast<std::size_t>(statemNum);
+
+  if (++cache.gen == 0) {
+    std::fill(cache.seenGen.begin(), cache.seenGen.end(), 0);
+    cache.gen = 1;
   }
+  const uint32_t gen = cache.gen;
+  cache.visitedSubs.clear();
+  cache.bfsQueue.clear();
+  cache.seenGen[rIdx] = gen;
+  cache.bfsQueue.push_back(statemNum);
+  bool unproved = (cache.hasUnknown[rIdx] != 0);
+  for (std::size_t qi = 0; qi < cache.bfsQueue.size(); ++qi) {
+    const StmtId u = cache.bfsQueue[qi];
+    for (const auto& [childP, cnt] : cache.directP[static_cast<std::size_t>(u)]) {
+      const std::size_t cIdx = static_cast<std::size_t>(childP);
+      if (cache.seenGen[cIdx] != gen) {
+        cache.seenGen[cIdx] = gen;
+        cache.subUsage[cIdx] = cnt;
+        cache.visitedSubs.push_back(childP);
+        cache.bfsQueue.push_back(childP);
+        if (cache.hasUnknown[cIdx]) unproved = true;
+      } else {
+        cache.subUsage[cIdx] += cnt;
+      }
+    }
+  }
+
+  double stepCount = unproved ? 0.0 : cache.count[rIdx];
+  long actualSteps = cache.proofLen[rIdx];
+  long actualSubTheorems = 0;
+  long actualSteps2 = actualSteps;
+  long actualSubTheorems2 = 0;
+  for (StmtId i : cache.visitedSubs) {
+    if (i >= statemNum) continue;
+    const std::size_t iIdx = static_cast<std::size_t>(i);
+    if (cache.count[iIdx] == 0.0) continue;
+    actualSteps += cache.proofLen[iIdx];
+    ++actualSubTheorems;
+    if (cache.subUsage[iIdx] > 1) {
+      ++actualSubTheorems2;
+      actualSteps2 += cache.proofLen[iIdx];
+    } else {
+      actualSteps2 += cache.proofLen[iIdx] - 1 - static_cast<long>(cache.reqHypSub[iIdx]);
+    }
+  }
+
+  std::string pathStr;
+  StmtId cur = statemNum;
+  for (long i = cache.dist[rIdx]; i >= 0; --i) {
+    if (cache.dist[static_cast<std::size_t>(cur)] != i) io_.bug(214);
+    pathStr += " <- " + db_.stmtMeta[static_cast<std::size_t>(cur)].labelName;
+    cur = cache.maxPath[static_cast<std::size_t>(cur)];
+  }
+
+  const std::string stepBigCount = limbsToDec(cache.bigCount[rIdx]);
+  std::string approx;
+  if (stepBigCount.size() >= 6) {
+    const double lead = (5.0 + val(std::string_view(stepBigCount).substr(0, 3))) / 100.0;
+    approx = " =~ " + left(formatDoubleAsC(lead), 3) + " x 10^" +
+             std::to_string(stepBigCount.size() - 1);
+  }
+
+  io_.printLongLine(
+      "The statement's actual proof has " + std::to_string(cache.proofLen[rIdx]) +
+          " steps.  Backtracking, a total of " + std::to_string(actualSubTheorems) +
+          " different subtheorems are used.  The statement and subtheorems have a total of " +
+          std::to_string(actualSteps) +
+          " actual steps.  If subtheorems used only once were eliminated, "
+          "there would be a total of " + std::to_string(actualSubTheorems2) +
+          " subtheorems, and the statement and subtheorems would have a total of " +
+          std::to_string(actualSteps2) + " steps.  The proof would have " +
+          stepBigCount + approx +
+          " steps if fully expanded back to axiom references.  "
+          "The maximum path length is " + std::to_string(cache.dist[rIdx]) +
+          ".  A longest path is:  " + (pathStr.size() > 4 ? pathStr.substr(4) : std::string()) +
+          " .",
+      "", " ");
 
   return stepCount;
 }
@@ -2341,12 +2447,10 @@ void Commands::writeSource(char reformatFlag, bool splitFlag, bool noVersioningF
     return;
   }
   if (reformatFlag > 0) {
-    for (StmtId i = 1; i <= db_.numStatements + 1; ++i) {
-      (void)parser_.outputStatement(i, reformatFlag, false);
-    }
+    parser_.reformatAll(reformatFlag);
   }
-  std::string buffer = parser_.writeSourceToBuffer();
   if (splitFlag) {
+    std::string buffer = parser_.writeSourceToBuffer();
     for (std::size_t i = 1; i < db_.includeCalls.size(); ++i) {
       if (!db_.includeCalls[i].pushOrPop && io_.outputFn == db_.includeCalls[i].includedFn) {
         io_.print("?The output was not written because the main output file name is\n");
@@ -2361,9 +2465,12 @@ void Commands::writeSource(char reformatFlag, bool splitFlag, bool noVersioningF
     if (!fp) {
       io_.print("?Error trying to write \"%s\".\n", fullOutputFn.c_str());
     } else {
-      std::fwrite(buffer.data(), 1, buffer.size(), fp);
+      std::vector<char> ioBuf(256 * 1024);
+      std::setvbuf(fp, ioBuf.data(), _IOFBF, ioBuf.size());
+      const bool sawInclude = parser_.writeSourceToFile(fp);
       std::fclose(fp);
-      if (!keepSplitsFlag) {
+      if (!keepSplitsFlag && sawInclude) {
+        std::string buffer = parser_.writeSourceToBuffer();
         parser_.deleteSplits(buffer, cli_.rootDirectory, noVersioningFlag);
       }
     }
@@ -3901,20 +4008,125 @@ void Commands::showSource(std::string_view labelMatch) {
 void Commands::searchStatements(std::string_view labelMatch, std::string_view matchStr,
                                 bool includeAll, bool joinFlag, bool commentsFlag) {
   std::string pattern;
+  bool useTokFast = false;
+  bool tokHasWild = false;
+  // Special sentinels: -1 = any sequence ($ / $*), >= 0 = token equivalence class id
+  std::vector<int16_t> tokPat;
+  std::vector<int16_t> tokToClass;
   if (commentsFlag) {
     pattern = edit(matchStr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
                                  EditFlags::kDiscardTrailingBlanks | EditFlags::kUpperCase);
   } else {
-    pattern = doubleSpaces(edit(matchStr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
-                                              EditFlags::kDiscardTrailingBlanks));
-    replaceAll(pattern, "$?", "\3");
-    replaceAll(pattern, "?", "\3");
-    replaceAll(pattern, " $* ", "\2");
-    replaceAll(pattern, "$*", "\2");
-    replaceAll(pattern, " $ ", "\2");
-    replaceAll(pattern, "$", "\2");
-    pattern = "\2 " + pattern + " \2";
+    const std::string trimmed = edit(matchStr, EditFlags::kDiscardLeadingBlanks |
+                                                   EditFlags::kReduceBlanks |
+                                                   EditFlags::kDiscardTrailingBlanks);
+    if (!joinFlag && !trimmed.empty()) {
+      useTokFast = true;
+      FlatHashMap<std::string_view, int16_t> nameToClass;
+      std::size_t p = 0;
+      while (p < trimmed.size()) {
+        const std::size_t sp = trimmed.find(' ', p);
+        const std::string_view tok =
+            (sp == std::string::npos) ? std::string_view(trimmed).substr(p)
+                                      : std::string_view(trimmed).substr(p, sp - p);
+        if (tok == "$" || tok == "$*") {
+          tokPat.push_back(-1);
+          tokHasWild = true;
+        } else if (tok.find_first_of("$?") != std::string_view::npos) {
+          useTokFast = false;
+          break;
+        } else {
+          auto it = nameToClass.find(tok);
+          int16_t cid = 0;
+          if (it == nameToClass.end()) {
+            cid = static_cast<int16_t>(nameToClass.size());
+            if (cid >= 30000) {
+              useTokFast = false;
+              break;
+            }
+            nameToClass.emplace(tok, cid);
+          } else {
+            cid = it->second;
+          }
+          tokPat.push_back(cid);
+        }
+        if (sp == std::string::npos) break;
+        p = sp + 1;
+      }
+      if (useTokFast && !tokPat.empty() && !nameToClass.empty()) {
+        tokToClass.assign(static_cast<std::size_t>(db_.numMathTokens), -2);
+        std::vector<uint8_t> foundClass(nameToClass.size(), 0);
+        for (TokenId tid = 0; tid < db_.numMathTokens; ++tid) {
+          const auto it =
+              nameToClass.find(db_.mathTokens[static_cast<std::size_t>(tid)].tokenName);
+          if (it != nameToClass.end()) {
+            tokToClass[static_cast<std::size_t>(tid)] = it->second;
+            foundClass[static_cast<std::size_t>(it->second)] = 1;
+          }
+        }
+        for (uint8_t f : foundClass) {
+          if (!f) {
+            // Token never declared in database; impossible to match any math string.
+            return;
+          }
+        }
+      } else {
+        useTokFast = false;
+      }
+    }
+    if (!useTokFast) {
+      pattern = doubleSpaces(trimmed);
+      replaceAll(pattern, "$?", "\3");
+      replaceAll(pattern, "?", "\3");
+      replaceAll(pattern, " $* ", "\2");
+      replaceAll(pattern, "$*", "\2");
+      replaceAll(pattern, " $ ", "\2");
+      replaceAll(pattern, "$", "\2");
+      pattern = "\2 " + pattern + " \2";
+    }
   }
+
+  auto matchTokSpan = [&](std::span<const TokenId> span) -> bool {
+    const std::size_t plen = tokPat.size();
+    const std::size_t slen = span.size();
+    if (!tokHasWild) {
+      if (slen < plen) return false;
+      const std::size_t limit = slen - plen;
+      const int16_t p0 = tokPat[0];
+      for (std::size_t i = 0; i <= limit; ++i) {
+        if (tokToClass[static_cast<std::size_t>(span[i])] == p0) {
+          bool ok = true;
+          for (std::size_t j = 1; j < plen; ++j) {
+            if (tokToClass[static_cast<std::size_t>(span[i + j])] != tokPat[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return true;
+        }
+      }
+      return false;
+    }
+    std::size_t si = 0, pi = 0;
+    std::size_t starPi = 0, starSi = 0;
+    while (si < slen) {
+      if (pi == plen) return true;
+      if (tokPat[pi] == -1) {
+        starPi = ++pi;
+        starSi = si;
+      } else if (tokToClass[static_cast<std::size_t>(span[si])] == tokPat[pi]) {
+        ++pi;
+        ++si;
+      } else if (starPi <= plen) {
+        pi = starPi;
+        si = ++starSi;
+      } else {
+        return false;
+      }
+    }
+    while (pi < plen && tokPat[pi] == -1) ++pi;
+    return pi == plen;
+  };
 
   std::string work;
   std::string doubled;
@@ -3956,6 +4168,14 @@ void Commands::searchStatements(std::string_view labelMatch, std::string_view ma
                                        static_cast<std::size_t>(len)) + "...";
       }
       io_.print("%ld %s $%c \"%s\"\n", static_cast<long>(i), lbl.c_str(), t, snippet.c_str());
+    } else if (useTokFast) {
+      const auto span = db_.mathSpan(i);
+      if (!matchTokSpan(span)) continue;
+      std::string out = std::to_string(i) + " " + lbl + " $";
+      out.push_back(t);
+      out.push_back(' ');
+      out += db_.cvtMToString(span);
+      io_.printLongLine(out, "    ", " ");
     } else {
       work = db_.cvtMToString(db_.mathSpan(i));
       bool joined = false;

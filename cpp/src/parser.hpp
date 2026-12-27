@@ -75,9 +75,12 @@ class Parser {
   std::string shortDumpRPNStack(std::string_view changedBuf = {}) const;
 
   // Source output & file splitting.
-  std::string outputStatement(StmtId stmt, int reformatFlag, bool wantText = true);
+  std::string outputStatement(StmtId stmt, int reformatFlag, bool wantText = true,
+                              std::string* prewrappedComment = nullptr);
+  void reformatAll(int reformatFlag);
   std::string rewrapComment(std::string_view comment);
   std::string writeSourceToBuffer() const;
+  bool writeSourceToFile(std::FILE* fp) const;  // returns true if "$[" seen in output
   void writeSplitSource(std::string& fileBuf, const std::string& fileName,
                         const std::string& rootDir, const std::string& outputFn,
                         bool noVersioning, bool noDelete);

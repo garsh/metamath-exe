@@ -142,7 +142,26 @@ class Commands {
                       std::vector<uint8_t>& statementUsedFlags,
                       std::vector<StmtId>& unprovedList);
   void traceProofTree(StmtId statemNum, bool essentialFlag, long endIndent);
+  struct CountStepsCache {
+    bool initialized = false;
+    bool essentialFlag = false;
+    std::vector<uint8_t> computed;
+    std::vector<long> proofLen;
+    std::vector<long> dist;
+    std::vector<StmtId> maxPath;
+    std::vector<uint8_t> hasUnknown;
+    std::vector<uint32_t> reqHypSub;
+    std::vector<double> count;
+    std::vector<std::vector<uint32_t>> bigCount;  // base 1e9 limbs, LSB first
+    std::vector<std::vector<std::pair<StmtId, uint32_t>>> directP;
+    std::vector<uint32_t> seenGen;
+    std::vector<uint32_t> subUsage;
+    uint32_t gen = 0;
+    std::vector<StmtId> visitedSubs;
+    std::vector<StmtId> bfsQueue;
+  };
   double countSteps(StmtId statemNum, bool essentialFlag);
+  double countStepsCached(StmtId statemNum, bool essentialFlag, CountStepsCache& cache);
   // Returns vector sized numStatements+1: [0] = 1 if any use, [stmt] = 1 if stmt uses statemNum.
   std::vector<uint8_t> traceUsage(StmtId statemNum, bool recursiveFlag,
                                   StmtId cutoffStmt);

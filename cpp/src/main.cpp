@@ -1350,6 +1350,7 @@ class Session {
     }
 
     cli_.showStatement = 0;
+    Commands::CountStepsCache countCache;
     for (StmtId i = 1; i <= db_.numStatements; ++i) {
       if (db_.statements[static_cast<std::size_t>(i)].type != kStmtP) continue;
       if (!db_.matchesLabelList(stmtLabel(i), cli_.fullArg[2])) continue;
@@ -1357,7 +1358,7 @@ class Session {
       if (treeFlag) {
         cmds_.traceProofTree(i, essentialFlag, endIndent);
       } else if (countStepsFlag) {
-        cmds_.countSteps(i, essentialFlag);
+        cmds_.countStepsCached(i, essentialFlag, countCache);
       } else if (cmds_.traceProof(i, essentialFlag, axiomFlag, matchList, traceToList,
                                   false, true) == -1) {
         break;
@@ -1378,6 +1379,16 @@ class Session {
 
     cli_.showStatement = 0;
     cmds_.ensureUsageIndex();
+    const auto& allUsers = db_.usageDirect();
+    std::vector<uint32_t> seenGen;
+    uint32_t curGen = 0;
+    std::vector<StmtId> bfsQueue;
+    std::vector<StmtId> matchedUsers;
+    if (recursiveFlag) {
+      seenGen.assign(static_cast<std::size_t>(db_.numStatements) + 1, 0);
+      bfsQueue.reserve(64);
+      matchedUsers.reserve(64);
+    }
     for (StmtId i = 1; i <= db_.numStatements; ++i) {
       const std::string& lbl = stmtLabel(i);
       if (lbl.empty()) continue;
@@ -1386,13 +1397,37 @@ class Session {
       if (!db_.matchesLabelList(lbl, cli_.fullArg[2])) continue;
       cli_.showStatement = i;
 
-      const std::vector<uint8_t> used = cmds_.traceUsage(i, recursiveFlag, 0);
-      long k = 0;
-      if (used[0]) {
-        for (StmtId j = i + 1; j <= db_.numStatements; ++j) {
-          if (used[static_cast<std::size_t>(j)]) ++k;
+      std::span<const StmtId> usersView;
+      if (!recursiveFlag) {
+        if (static_cast<std::size_t>(i) < allUsers.size()) {
+          usersView = allUsers[static_cast<std::size_t>(i)];
         }
+      } else {
+        matchedUsers.clear();
+        if (static_cast<std::size_t>(i) < allUsers.size()) {
+          if (++curGen == 0) {
+            std::fill(seenGen.begin(), seenGen.end(), 0);
+            curGen = 1;
+          }
+          bfsQueue.clear();
+          seenGen[static_cast<std::size_t>(i)] = curGen;
+          bfsQueue.push_back(i);
+          for (std::size_t qi = 0; qi < bfsQueue.size(); ++qi) {
+            const StmtId u = bfsQueue[qi];
+            if (static_cast<std::size_t>(u) >= allUsers.size()) continue;
+            for (StmtId s : allUsers[static_cast<std::size_t>(u)]) {
+              if (seenGen[static_cast<std::size_t>(s)] == curGen) continue;
+              seenGen[static_cast<std::size_t>(s)] = curGen;
+              matchedUsers.push_back(s);
+              bfsQueue.push_back(s);
+            }
+          }
+          std::sort(matchedUsers.begin(), matchedUsers.end());
+        }
+        usersView = matchedUsers;
       }
+
+      const long k = static_cast<long>(usersView.size());
       if (k == 0) {
         io_.printLongLine("Statement \"" + lbl +
                               "\" is not referenced in the proof of any statement.",
@@ -1407,8 +1442,7 @@ class Session {
                                       : (" the proofs of " + std::to_string(k) + " statements:")),
                           "", " ");
         std::string line = " ";
-        for (StmtId j = i + 1; j <= db_.numStatements; ++j) {
-          if (!used[static_cast<std::size_t>(j)]) continue;
+        for (StmtId j : usersView) {
           const std::string& jLbl = stmtLabel(j);
           if (static_cast<long>(line.size() + 1 + jLbl.size()) > io_.screenWidth) {
             io_.print("%s\n", line.c_str());
