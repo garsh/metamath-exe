@@ -2535,6 +2535,9 @@ func (s *session) handleMinimizeWith() {
 	traceTrialFlags := make([]byte, s.db.NumStatements+1)
 	var dummyUnproved []StmtId
 
+	s.pa.SetProveFloatMemo(proveStmt < s.tex.MathboxStmt, proveStmt)
+	defer s.pa.SetProveFloatMemo(false, 0)
+
 	s.io.Print("Bytes refer to compressed proof size, steps to uncompressed length.\n")
 
 	verifyTrialDisjoint := func(compProof string) bool {
@@ -2572,6 +2575,7 @@ func (s *session) handleMinimizeWith() {
 			forwardLen = len(s.pa.Pip.Proof)
 			forwardCompLen = oldCompLen
 			s.pa.Pip = saveOrig.Clone()
+			s.pa.InvalidatePipIndex()
 		}
 
 		saveRevert := s.pa.Pip.Clone()
@@ -2623,6 +2627,7 @@ func (s *session) handleMinimizeWith() {
 			if forbidList != "" && t == StmtP {
 				if s.cmds.TraceProof(k, false, false, forbidList, "", true, false) != 0 {
 					s.pa.Pip = saveRevert.Clone()
+					s.pa.InvalidatePipIndex()
 					continue
 				}
 			}
@@ -2657,6 +2662,7 @@ func (s *session) handleMinimizeWith() {
 			}
 			if !okAxioms {
 				s.pa.Pip = saveRevert.Clone()
+				s.pa.InvalidatePipIndex()
 				continue
 			}
 
@@ -2674,12 +2680,14 @@ func (s *session) handleMinimizeWith() {
 							oldCompLen, newCompLen)
 					}
 					s.pa.Pip = saveRevert.Clone()
+					s.pa.InvalidatePipIndex()
 					continue
 				}
 			}
 
 			if hasReqDv && !verifyTrialDisjoint(newComp) {
 				s.pa.Pip = saveRevert.Clone()
+				s.pa.InvalidatePipIndex()
 				continue
 			}
 
@@ -2742,6 +2750,7 @@ func (s *session) handleMinimizeWith() {
 				s.io.Print("The backward scan results were used.\n")
 			} else {
 				s.pa.Pip = save1stPass.Clone()
+				s.pa.InvalidatePipIndex()
 				s.io.Print("The forward scan results were used.\n")
 			}
 		}

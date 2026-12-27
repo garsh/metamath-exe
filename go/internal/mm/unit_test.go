@@ -243,3 +243,56 @@ func TestUnifierBasic(t *testing.T) {
 		t.Fatalf("unified=%v, want %v", st.UnifiedScheme, schemeB)
 	}
 }
+
+func TestAssertionIndexAndProveFloatMemo(t *testing.T) {
+	db := NewDatabase()
+	ioCtx := NewConsoleIO()
+	parser := NewParser(db, ioCtx)
+	verifier := NewVerifier(db, parser, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+	pa := NewProofAssistant(db, parser, verifier, unifier, ioCtx)
+
+	db.SourceBuf = "$c |- ( -> ) wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"ax-1 $a |- ( p -> ( q -> p ) ) $. " +
+		"th $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. \n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	minSubstZero := false
+	parser.ParseStatements(&minSubstZero)
+
+	db.EnsureAssertionIndex()
+	wff := db.MathTokenFirst["wff"]
+	vd := db.MathTokenFirst["|-"]
+	wi := db.LookupLabel("wi")
+	ax1 := db.LookupLabel("ax-1")
+	th := db.LookupLabel("th")
+	if !slices.Equal(db.syntaxByFirstCon[wff], []StmtId{wi}) {
+		t.Fatalf("syntaxByFirstCon[wff]=%v, want [%d]", db.syntaxByFirstCon[wff], wi)
+	}
+	if !slices.Equal(db.assertByFirstCon[vd], []StmtId{ax1, th}) {
+		t.Fatalf("assertByFirstCon[|-]=%v, want [%d %d]", db.assertByFirstCon[vd], ax1, th)
+	}
+
+	target := MathString{wff, db.MathTokenFirst["("], db.MathTokenFirst["p"], db.MathTokenFirst["->"], db.MathTokenFirst["p"], db.MathTokenFirst[")"]}
+	pa.SetProveFloatMemo(true, th)
+	pf1 := pa.ProveFloating(target, th, 0, 0, false, 2, true)
+	if len(pf1) == 0 || pf1[len(pf1)-1] != wi {
+		t.Fatalf("first ProveFloating=%v, want ending with wi(%d)", pf1, wi)
+	}
+	pf2 := pa.ProveFloating(target, th, 0, 0, false, 2, true)
+	if !slices.Equal(pf1, pf2) {
+		t.Fatalf("memoized ProveFloating=%v != %v", pf2, pf1)
+	}
+	// Mutating returned slice must not corrupt memo cache.
+	pf2[0] = -1
+	pf3 := pa.ProveFloating(target, th, 0, 0, false, 2, true)
+	if !slices.Equal(pf1, pf3) {
+		t.Fatalf("corrupted memo cache: %v != %v", pf3, pf1)
+	}
+}

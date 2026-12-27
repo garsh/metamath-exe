@@ -302,6 +302,13 @@ type Database struct {
 	// references stmt, in ascending order. Built once per read database.
 	usageDirect     [][]StmtId
 	usageIndexReady bool
+
+	// Assertion index by leading constant token for Proof Assistant lookup.
+	assertIndexReady bool
+	assertByFirstCon [][]StmtId
+	assertByVarFirst []StmtId
+	syntaxByFirstCon [][]StmtId
+	syntaxByVarFirst []StmtId
 }
 
 // NewDatabase allocates and initializes an empty Database.
@@ -362,6 +369,63 @@ func (db *Database) Clear() {
 	db.contribNormStmt = 0
 	db.contribNorm = ""
 	db.InvalidateUsageIndex()
+	db.InvalidateAssertionIndex()
+}
+
+// InvalidateAssertionIndex drops the leading-constant assertion index.
+func (db *Database) InvalidateAssertionIndex() {
+	db.assertIndexReady = false
+	db.assertByFirstCon = nil
+	db.assertByVarFirst = nil
+	db.syntaxByFirstCon = nil
+	db.syntaxByVarFirst = nil
+}
+
+// EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token.
+func (db *Database) EnsureAssertionIndex() {
+	if db.assertIndexReady {
+		return
+	}
+	numToks := int(db.NumMathTokens)
+	assertByCon := make([][]StmtId, numToks)
+	syntaxByCon := make([][]StmtId, numToks)
+	var assertByVar []StmtId
+	var syntaxByVar []StmtId
+	mathToks := db.MathTokens
+	for stmt := StmtId(1); stmt <= db.NumStatements; stmt++ {
+		t := db.Statements[stmt].Type
+		if t != StmtA && t != StmtP {
+			continue
+		}
+		ms := db.MathSpan(stmt)
+		if len(ms) == 0 {
+			continue
+		}
+		hasEHyp := false
+		for _, h := range db.ReqHypSpan(stmt) {
+			if db.Statements[h].Type == StmtE {
+				hasEHyp = true
+				break
+			}
+		}
+		tok0 := ms[0]
+		if tok0 >= 0 && int(tok0) < numToks && mathToks[tok0].TokenType == TokCon {
+			assertByCon[tok0] = append(assertByCon[tok0], stmt)
+			if !hasEHyp {
+				syntaxByCon[tok0] = append(syntaxByCon[tok0], stmt)
+			}
+		} else {
+			assertByVar = append(assertByVar, stmt)
+			if !hasEHyp {
+				syntaxByVar = append(syntaxByVar, stmt)
+			}
+		}
+	}
+	db.assertByFirstCon = assertByCon
+	db.assertByVarFirst = assertByVar
+	db.syntaxByFirstCon = syntaxByCon
+	db.syntaxByVarFirst = syntaxByVar
+	db.assertIndexReady = true
 }
 
 // InvalidateUsageIndex drops the show-usage reference cache.
@@ -406,6 +470,9 @@ func (db *Database) ReqDisjBSpan(stmt StmtId) []TokenId {
 }
 
 func (db *Database) SetMathString(stmt StmtId, tokens []TokenId) {
+	if db.assertIndexReady {
+		db.InvalidateAssertionIndex()
+	}
 	s := &db.Statements[stmt]
 	s.MathOffset = uint32(len(db.MathPool))
 	s.MathLen = uint32(len(tokens))

@@ -2,7 +2,23 @@ package mm
 
 import (
 	"slices"
+	"sort"
 )
+
+func hashMath(m []TokenId) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, tok := range m {
+		h ^= uint64(uint32(tok))
+		h *= 1099511628211
+	}
+	return h
+}
+
+type pfMemoEntry struct {
+	key   MathString
+	proof ProofString
+	found bool
+}
 
 const (
 	matchLimit          = 100
@@ -129,6 +145,13 @@ type ProofAssistant struct {
 	newVarGen          uint32
 	// schemeBuf is reused by CheckStmtMatch for dummy-variable remaps.
 	schemeBuf MathString
+
+	// Pip.Target lookup index and syntax-only ProveFloating memoization.
+	pipTargetIndex map[uint64][]int
+	pipIndexValid  bool
+	pfMemoEnabled  bool
+	pfMemoStmt     StmtId
+	pfMemo         map[uint64][]pfMemoEntry
 }
 
 func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
@@ -162,6 +185,43 @@ func (pa *ProofAssistant) ResetAll() {
 	pa.newVarMark = nil
 	pa.newVarGen = 1
 	pa.schemeBuf = nil
+	pa.pfMemoEnabled = false
+	pa.pfMemoStmt = 0
+	pa.InvalidatePipIndex()
+}
+
+// InvalidatePipIndex drops cached proof-in-progress lookup tables and memoized floating proofs.
+func (pa *ProofAssistant) InvalidatePipIndex() {
+	pa.pipIndexValid = false
+	pa.pipTargetIndex = nil
+	if len(pa.pfMemo) > 0 {
+		clear(pa.pfMemo)
+	}
+}
+
+// SetProveFloatMemo toggles syntax-only ProveFloating memoization for stmt.
+func (pa *ProofAssistant) SetProveFloatMemo(enabled bool, stmt StmtId) {
+	pa.pfMemoEnabled = enabled
+	pa.pfMemoStmt = stmt
+	if len(pa.pfMemo) > 0 {
+		clear(pa.pfMemo)
+	}
+}
+
+func (pa *ProofAssistant) ensurePipTargetIndex() {
+	if pa.pipIndexValid {
+		return
+	}
+	idx := make(map[uint64][]int, min(len(pa.Pip.Target), 4096))
+	for step, tgt := range pa.Pip.Target {
+		if len(tgt) == 0 {
+			continue
+		}
+		h := hashMath(tgt)
+		idx[h] = append(idx[h], step)
+	}
+	pa.pipTargetIndex = idx
+	pa.pipIndexValid = true
 }
 
 func (pa *ProofAssistant) lacksDummyVarMapping(stmtNum StmtId) bool {
@@ -347,6 +407,7 @@ func (pa *ProofAssistant) AssignStatement(statemNum StmtId, step int) {
 	hypList[numHyps] = statemNum
 	pa.AddSubProof(hypList, step)
 	pa.InitStep(step + numHyps)
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) ProveByReplacement(prfStmt StmtId, prfStep int,
@@ -855,6 +916,7 @@ func (pa *ProofAssistant) AddSubProof(subProof []StmtId, step int) {
 		pa.Pip.Source = slices.Insert(pa.Pip.Source, step, zeros...)
 		pa.Pip.User = slices.Insert(pa.Pip.User, step, zeros...)
 	}
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) ExpandProof(rawTargetProof []StmtId, sourceStmtNum StmtId) ProofString {
@@ -971,6 +1033,7 @@ func (pa *ProofAssistant) DeleteSubProof(step int) {
 		pa.Pip.Source = slices.Delete(pa.Pip.Source, start, step)
 		pa.Pip.User = slices.Delete(pa.Pip.User, start, step)
 	}
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
@@ -1121,19 +1184,97 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		}
 	}
 
-	for selfScan := len(pa.Pip.Proof) - 1; selfScan >= 0; selfScan-- {
-		if !slices.Equal(mString, pa.Pip.Target[selfScan]) {
-			continue
+	useMemo := pa.pfMemoEnabled && statemNum == pa.pfMemoStmt && maxEDepth == 0 && !noDistinct && overrideFlag == 2
+	var memoHash uint64
+	if useMemo {
+		memoHash = hashMath(mString)
+		for _, e := range pa.pfMemo[memoHash] {
+			if slices.Equal(mString, e.key) {
+				if e.found {
+					return slices.Clone(e.proof)
+				}
+				return nil
+			}
 		}
-		spLen := pa.SubproofLen(pa.Pip.Proof, selfScan)
-		spStart := selfScan - spLen + 1
-		if !slices.Contains(pa.Pip.Proof[spStart:selfScan+1], ProofUnknown) {
-			return slices.Clone(pa.Pip.Proof[spStart : selfScan+1])
+	}
+	storeMemo := func(res ProofString) ProofString {
+		if useMemo && !pa.pfMaxDepthExceeded && pa.pfTrials <= pa.UserMaxProveFloat {
+			if pa.pfMemo == nil {
+				pa.pfMemo = make(map[uint64][]pfMemoEntry, 1024)
+			}
+			pa.pfMemo[memoHash] = append(pa.pfMemo[memoHash], pfMemoEntry{
+				key:   slices.Clone(mString),
+				proof: slices.Clone(res),
+				found: len(res) > 0,
+			})
+		}
+		return res
+	}
+
+	pa.ensurePipTargetIndex()
+	if bucket := pa.pipTargetIndex[hashMath(mString)]; len(bucket) > 0 {
+		for bi := len(bucket) - 1; bi >= 0; bi-- {
+			selfScan := bucket[bi]
+			if !slices.Equal(mString, pa.Pip.Target[selfScan]) {
+				continue
+			}
+			spLen := pa.SubproofLen(pa.Pip.Proof, selfScan)
+			spStart := selfScan - spLen + 1
+			if !slices.Contains(pa.Pip.Proof[spStart:selfScan+1], ProofUnknown) {
+				return storeMemo(slices.Clone(pa.Pip.Proof[spStart : selfScan+1]))
+			}
 		}
 	}
 
+	pa.db.EnsureAssertionIndex()
+	var conList, varList []StmtId
+	useIndex := false
+	c0 := mString[0]
+	if c0 >= 0 && int(c0) < int(pa.db.NumMathTokens) && pa.db.MathTokens[c0].TokenType == TokCon {
+		useIndex = true
+		if pa.pfDepth > maxEDepth {
+			conList = pa.db.syntaxByFirstCon[c0]
+			varList = pa.db.syntaxByVarFirst
+		} else {
+			conList = pa.db.assertByFirstCon[c0]
+			varList = pa.db.assertByVarFirst
+		}
+	}
+	conIdx := -1
+	varIdx := -1
+	scanStmt := statemNum - 1
+	if useIndex {
+		conIdx = sort.Search(len(conList), func(i int) bool { return conList[i] >= statemNum }) - 1
+		varIdx = sort.Search(len(varList), func(i int) bool { return varList[i] >= statemNum }) - 1
+	}
+
 	var stateVector UnifyState
-	for stmt := statemNum - 1; stmt >= 1; stmt-- {
+	for {
+		var stmt StmtId
+		if useIndex {
+			if varIdx < 0 {
+				if conIdx < 0 {
+					break
+				}
+				stmt = conList[conIdx]
+				conIdx--
+			} else if conIdx < 0 {
+				stmt = varList[varIdx]
+				varIdx--
+			} else if conList[conIdx] > varList[varIdx] {
+				stmt = conList[conIdx]
+				conIdx--
+			} else {
+				stmt = varList[varIdx]
+				varIdx--
+			}
+		} else {
+			if scanStmt < 1 {
+				break
+			}
+			stmt = scanStmt
+			scanStmt--
+		}
 		if pa.QuickMatchFilter(stmt, mString, false) == 0 {
 			continue
 		}
@@ -1287,10 +1428,10 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 				pa.io.PrintLongLine("Used \""+pa.db.StmtMeta[stmt].LabelName+"\" from the mathbox for "+mboxUser+".", "  ", " ")
 			}
 			proof = append(proof, stmt)
-			return proof
+			return storeMemo(proof)
 		}
 	}
-	return nil
+	return storeMemo(nil)
 }
 
 func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, dummyVarFlag bool) byte {
@@ -1466,6 +1607,7 @@ func (pa *ProofAssistant) InitStep(step int) {
 		}
 	}
 	pa.PipDummyVars += TokenId(reqVars)
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) AssignKnownSubProofs() {
@@ -1571,6 +1713,7 @@ func (pa *ProofAssistant) AssignKnownSteps(startStep, sbProofLen int) {
 		pa.io.Bug(1816)
 	}
 	assignTargets()
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) InteractiveUnifyStep(step int, messageFlag byte) {
@@ -1803,6 +1946,7 @@ func (pa *ProofAssistant) MakeSubstAll(state *UnifyState) {
 			pa.Pip.User[step], _ = pa.unifier.MakeSubstUnif(pa.Pip.User[step], state)
 		}
 	}
+	pa.InvalidatePipIndex()
 }
 
 func (pa *ProofAssistant) ReplaceDummyVar(dummyVar TokenId, mString []TokenId) {
@@ -1822,6 +1966,7 @@ func (pa *ProofAssistant) ReplaceDummyVar(dummyVar TokenId, mString []TokenId) {
 	}
 	if numSubs > 0 {
 		pa.ProofChangedFlag = true
+		pa.InvalidatePipIndex()
 		pa.io.Print("%d substitutions were made in %d steps.\n", numSubs, numSteps)
 	} else {
 		pa.io.Print("?The dummy variable $%d is nowhere in the proof.\n", dummyVar)
@@ -1966,6 +2111,7 @@ func (pa *ProofAssistant) InitProofStruct(proof []StmtId, proveStmt StmtId) {
 	pa.Pip.Target = make([]MathString, plen)
 	pa.Pip.Source = make([]MathString, plen)
 	pa.Pip.User = make([]MathString, plen)
+	pa.InvalidatePipIndex()
 	if plen > 0 && proveStmt >= 1 && proveStmt <= pa.db.NumStatements {
 		pa.Pip.Target[plen-1] = slices.Clone(pa.db.MathSpan(proveStmt))
 		pa.PipDummyVars = 0
@@ -2047,6 +2193,7 @@ func (pa *ProofAssistant) ProcessUndoStack(action UndoAction, info string, newSt
 		pa.UndoPos--
 		pa.Pip = pa.UndoStack[pa.UndoPos].Pip.Clone()
 		pa.PipDummyVars = pa.UndoStack[pa.UndoPos].PipDummyVars
+		pa.InvalidatePipIndex()
 	case UndoRedo:
 		if pa.UndoPos >= stackEnd {
 			pa.io.PrintRaw("There is nothing more to redo.\n")
@@ -2055,6 +2202,7 @@ func (pa *ProofAssistant) ProcessUndoStack(action UndoAction, info string, newSt
 		pa.UndoPos++
 		pa.Pip = pa.UndoStack[pa.UndoPos].Pip.Clone()
 		pa.PipDummyVars = pa.UndoStack[pa.UndoPos].PipDummyVars
+		pa.InvalidatePipIndex()
 		pa.io.PrintLongLine("Redid:  "+pa.UndoStack[pa.UndoPos].Info, "", " ")
 	default:
 		pa.io.Bug(1865)
