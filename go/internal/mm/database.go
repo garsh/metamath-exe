@@ -236,6 +236,17 @@ func (w *WorkingProof) ReleaseAll() {
 	w.MathStringAlias = nil
 }
 
+// StmtMatchInfo stores compact pointer-free precomputed matching metadata per statement.
+type StmtMatchInfo struct {
+	ConstMask     uint64
+	FirstCon      TokenId // -1 if not a constant
+	SecondCon     TokenId // -1 if not both FirstCon and token[1] constants
+	LastCon       TokenId // -1 if not a constant
+	MinLen        uint16
+	LacksDummyMap bool
+	HasEHyps      bool
+}
+
 // Database owns all Metamath database state (mirroring cpp/src/database.hpp).
 type Database struct {
 	SourceBuf     string
@@ -309,6 +320,7 @@ type Database struct {
 	assertByVarFirst []StmtId
 	syntaxByFirstCon [][]StmtId
 	syntaxByVarFirst []StmtId
+	stmtMatchInfo    []StmtMatchInfo
 }
 
 // NewDatabase allocates and initializes an empty Database.
@@ -379,9 +391,11 @@ func (db *Database) InvalidateAssertionIndex() {
 	db.assertByVarFirst = nil
 	db.syntaxByFirstCon = nil
 	db.syntaxByVarFirst = nil
+	db.stmtMatchInfo = nil
 }
 
-// EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token.
+// EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token
+// and precomputes compact StmtMatchInfo metadata for every assertion.
 func (db *Database) EnsureAssertionIndex() {
 	if db.assertIndexReady {
 		return
@@ -389,9 +403,13 @@ func (db *Database) EnsureAssertionIndex() {
 	numToks := int(db.NumMathTokens)
 	assertByCon := make([][]StmtId, numToks)
 	syntaxByCon := make([][]StmtId, numToks)
+	matchInfo := make([]StmtMatchInfo, db.NumStatements+1)
 	var assertByVar []StmtId
 	var syntaxByVar []StmtId
 	mathToks := db.MathTokens
+	isCon := func(tok TokenId) bool {
+		return tok >= 0 && int(tok) < numToks && mathToks[tok].TokenType == TokCon
+	}
 	for stmt := StmtId(1); stmt <= db.NumStatements; stmt++ {
 		t := db.Statements[stmt].Type
 		if t != StmtA && t != StmtP {
@@ -402,17 +420,47 @@ func (db *Database) EnsureAssertionIndex() {
 			continue
 		}
 		hasEHyp := false
+		lacksDummy := db.Statements[stmt].HasVarWithoutHyp
 		for _, h := range db.ReqHypSpan(stmt) {
-			if db.Statements[h].Type == StmtE {
+			if h < 1 || h > db.NumStatements {
+				lacksDummy = true
+				continue
+			}
+			hs := &db.Statements[h]
+			if hs.HasVarWithoutHyp {
+				lacksDummy = true
+			}
+			if hs.Type == StmtE {
 				hasEHyp = true
-				break
 			}
 		}
-		tok0 := ms[0]
-		if tok0 >= 0 && int(tok0) < numToks && mathToks[tok0].TokenType == TokCon {
-			assertByCon[tok0] = append(assertByCon[tok0], stmt)
+		fCon, sCon, lCon := TokenId(-1), TokenId(-1), TokenId(-1)
+		if isCon(ms[0]) {
+			fCon = ms[0]
+			if len(ms) > 1 && isCon(ms[1]) {
+				sCon = ms[1]
+			}
+		}
+		if isCon(ms[len(ms)-1]) {
+			lCon = ms[len(ms)-1]
+		}
+		minLen := len(ms)
+		if minLen > 65535 {
+			minLen = 65535
+		}
+		matchInfo[stmt] = StmtMatchInfo{
+			ConstMask:     db.MathConstMask(ms),
+			FirstCon:      fCon,
+			SecondCon:     sCon,
+			LastCon:       lCon,
+			MinLen:        uint16(minLen),
+			LacksDummyMap: lacksDummy,
+			HasEHyps:      hasEHyp,
+		}
+		if fCon >= 0 {
+			assertByCon[fCon] = append(assertByCon[fCon], stmt)
 			if !hasEHyp {
-				syntaxByCon[tok0] = append(syntaxByCon[tok0], stmt)
+				syntaxByCon[fCon] = append(syntaxByCon[fCon], stmt)
 			}
 		} else {
 			assertByVar = append(assertByVar, stmt)
@@ -425,6 +473,7 @@ func (db *Database) EnsureAssertionIndex() {
 	db.assertByVarFirst = assertByVar
 	db.syntaxByFirstCon = syntaxByCon
 	db.syntaxByVarFirst = syntaxByVar
+	db.stmtMatchInfo = matchInfo
 	db.assertIndexReady = true
 }
 

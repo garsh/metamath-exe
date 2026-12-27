@@ -298,7 +298,7 @@ func (pa *ProofAssistant) ensurePipIndex() {
 			uniqueMap[h] = append(uniqueMap[h], uid)
 			lastStepForUid = append(lastStepForUid, -1)
 
-			var f, s, l TokenId
+			f, s, l := TokenId(-1), TokenId(-1), TokenId(-1)
 			if isCon(tgt[0]) {
 				f = tgt[0]
 				if len(tgt) > 1 && isCon(tgt[1]) {
@@ -328,7 +328,7 @@ func (pa *ProofAssistant) ensurePipIndex() {
 			continue
 		}
 		f := idx.uniqueFirstCon[uid]
-		if f != 0 {
+		if f >= 0 {
 			idx.stepsByFirstCon[f] = append(idx.stepsByFirstCon[f], step)
 		} else {
 			idx.stepsByVarFirst = append(idx.stepsByVarFirst, step)
@@ -1342,10 +1342,13 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 	}
 
 	pa.db.EnsureAssertionIndex()
+	matchInfos := pa.db.stmtMatchInfo
 	var conList, varList []StmtId
 	useIndex := false
 	c0 := mString[0]
-	if c0 >= 0 && int(c0) < int(pa.db.NumMathTokens) && pa.db.MathTokens[c0].TokenType == TokCon {
+	nToks := int(pa.db.NumMathTokens)
+	mathToks := pa.db.MathTokens
+	if c0 >= 0 && int(c0) < nToks && mathToks[c0].TokenType == TokCon {
 		useIndex = true
 		if pa.pfDepth > maxEDepth {
 			conList = pa.db.syntaxByFirstCon[c0]
@@ -1362,6 +1365,21 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		conIdx = sort.Search(len(conList), func(i int) bool { return conList[i] >= statemNum }) - 1
 		varIdx = sort.Search(len(varList), func(i int) bool { return varList[i] >= statemNum }) - 1
 	}
+
+	mFirst, mSecond, mLast := TokenId(-1), TokenId(-1), TokenId(-1)
+	if c0 >= 0 && int(c0) < nToks && mathToks[c0].TokenType == TokCon {
+		mFirst = c0
+		if len(mString) > 1 {
+			c1 := mString[1]
+			if c1 >= 0 && int(c1) < nToks && mathToks[c1].TokenType == TokCon {
+				mSecond = c1
+			}
+		}
+	}
+	if cl := mString[len(mString)-1]; cl >= 0 && int(cl) < nToks && mathToks[cl].TokenType == TokCon {
+		mLast = cl
+	}
+	mMask := pa.db.MathConstMask(mString)
 
 	var stateVector UnifyState
 	for {
@@ -1390,7 +1408,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 			stmt = scanStmt
 			scanStmt--
 		}
-		if pa.QuickMatchFilter(stmt, mString, false) == 0 {
+		if pa.quickMatchWithMeta(&matchInfos[stmt], stmt, mString, mFirst, mSecond, mLast, mMask) == 0 {
 			continue
 		}
 		if overrideFlag == 0 && pa.db.GetMarkupFlag(stmt, MarkupUsageDiscouraged) {
@@ -1549,16 +1567,103 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 	return storeMemo(nil)
 }
 
+func (pa *ProofAssistant) quickMatchWithMeta(info *StmtMatchInfo, trialStmt StmtId, mString []TokenId, mFirst, mSecond, mLast TokenId, mMask uint64) byte {
+	if info.MinLen == 0 {
+		return 0
+	}
+	if mFirst >= 0 && info.FirstCon >= 0 && mFirst != info.FirstCon {
+		return 0
+	}
+	if mSecond >= 0 && info.SecondCon >= 0 && mSecond != info.SecondCon {
+		return 0
+	}
+	if mLast >= 0 && info.LastCon >= 0 && mLast != info.LastCon {
+		return 0
+	}
+	if pa.unifier.MinSubstLen > 0 && len(mString) < int(info.MinLen) {
+		return 0
+	}
+	if (info.ConstMask &^ mMask) != 0 {
+		return 0
+	}
+	stmtMath := pa.db.MathSpan(trialStmt)
+	nToks := len(pa.db.MathTokens)
+	if len(pa.qmfMark) < nToks {
+		pa.qmfMark = make([]uint32, nToks)
+	}
+	pa.qmfGen++
+	if pa.qmfGen == 0 {
+		clear(pa.qmfMark)
+		pa.qmfGen = 1
+	}
+	gen := pa.qmfGen
+	qmfMark := pa.qmfMark
+	for _, sym := range stmtMath {
+		if sym >= 0 && int(sym) < len(qmfMark) {
+			qmfMark[sym] = gen
+		}
+	}
+	for _, sym := range mString {
+		if sym >= 0 && int(sym) < len(qmfMark) {
+			qmfMark[sym] = 0
+		}
+	}
+	mathToks := pa.db.MathTokens
+	for _, sym := range stmtMath {
+		if sym >= 0 && int(sym) < len(qmfMark) && mathToks[sym].TokenType == TokCon && qmfMark[sym] == gen {
+			return 0
+		}
+	}
+	return 1
+}
+
 func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, dummyVarFlag bool) byte {
-	if trialStmt < 1 || trialStmt > pa.db.NumStatements {
+	if trialStmt < 1 || trialStmt > pa.db.NumStatements || len(mString) == 0 {
 		return 0
 	}
 	t := pa.db.Statements[trialStmt].Type
 	if t != StmtP && t != StmtA {
 		return 0
 	}
+	if pa.db.assertIndexReady {
+		info := &pa.db.stmtMatchInfo[trialStmt]
+		if info.MinLen == 0 {
+			return 0
+		}
+		nToks := int(pa.db.NumMathTokens)
+		mathToks := pa.db.MathTokens
+		mFirst, mSecond, mLast := TokenId(-1), TokenId(-1), TokenId(-1)
+		if c0 := mString[0]; c0 >= 0 && int(c0) < nToks && mathToks[c0].TokenType == TokCon {
+			mFirst = c0
+			if len(mString) > 1 {
+				if c1 := mString[1]; c1 >= 0 && int(c1) < nToks && mathToks[c1].TokenType == TokCon {
+					mSecond = c1
+				}
+			}
+		}
+		if cl := mString[len(mString)-1]; cl >= 0 && int(cl) < nToks && mathToks[cl].TokenType == TokCon {
+			mLast = cl
+		}
+		if mFirst >= 0 && info.FirstCon >= 0 && mFirst != info.FirstCon {
+			return 0
+		}
+		if mSecond >= 0 && info.SecondCon >= 0 && mSecond != info.SecondCon {
+			return 0
+		}
+		if mLast >= 0 && info.LastCon >= 0 && mLast != info.LastCon {
+			return 0
+		}
+		if pa.unifier.MinSubstLen > 0 && len(mString) < int(info.MinLen) {
+			return 0
+		}
+		if !dummyVarFlag {
+			mMask := pa.db.MathConstMask(mString)
+			return pa.quickMatchWithMeta(info, trialStmt, mString, mFirst, mSecond, mLast, mMask)
+		}
+		return 1
+	}
 	stmtMath := pa.db.MathSpan(trialStmt)
-	if len(mString) == 0 || len(stmtMath) == 0 {
+	if len(stmtMath) == 0 {
 		return 0
 	}
 	nToks := len(pa.db.MathTokens)
@@ -1624,8 +1729,9 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
 		return false
 	}
-	repMath := pa.db.MathSpan(repStatemNum)
-	if len(repMath) == 0 || pa.lacksDummyVarMapping(repStatemNum) {
+	pa.db.EnsureAssertionIndex()
+	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
+	if repInfo.MinLen == 0 || repInfo.LacksDummyMap {
 		return false
 	}
 	startingPlen := 0
@@ -1633,9 +1739,13 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 		startingPlen = len(pa.Pip.Proof)
 	}
 	minReplLen := 1 + len(pa.db.ReqHypSpan(repStatemNum))
-	numMathToks := pa.db.NumMathTokens
-	repFirst := repMath[0]
-	repFirstIsCon := repFirst >= 0 && int(repFirst) < int(numMathToks) && pa.db.MathTokens[repFirst].TokenType == TokCon
+	repFirst := repInfo.FirstCon
+	repSecond := repInfo.SecondCon
+	repLast := repInfo.LastCon
+	repMask := repInfo.ConstMask
+	repMinLen := int(repInfo.MinLen)
+	minSubstPositive := pa.unifier.MinSubstLen > 0
+	repFirstIsCon := repFirst >= 0
 	changed := false
 	for {
 		plen := len(pa.Pip.Proof)
@@ -1704,7 +1814,18 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 				if stamp[uid] == gen {
 					match = cachedVal[uid]
 				} else {
-					match = pa.CheckStmtMatch(repStatemNum, step)
+					uf := idx.uniqueFirstCon[uid]
+					us := idx.uniqueSecondCon[uid]
+					ul := idx.uniqueLastCon[uid]
+					if (uf >= 0 && repFirst >= 0 && uf != repFirst) ||
+						(us >= 0 && repSecond >= 0 && us != repSecond) ||
+						(ul >= 0 && repLast >= 0 && ul != repLast) ||
+						(minSubstPositive && len(idx.uniqueTarget[uid]) < repMinLen) ||
+						(repMask&^idx.uniqueConstMask[uid]) != 0 {
+						match = 0
+					} else {
+						match = pa.CheckStmtMatch(repStatemNum, step)
+					}
 					stamp[uid] = gen
 					cachedVal[uid] = match
 				}
