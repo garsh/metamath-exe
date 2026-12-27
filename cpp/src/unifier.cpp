@@ -16,12 +16,12 @@ void Unifier::syncReadOnlyCachesFrom(const Unifier& parent) {
   userMaxUnifTrials = parent.userMaxUnifTrials;
   hentyFilter = parent.hentyFilter;
   constCacheInit_ = parent.constCacheInit_;
-  firstConst_ = parent.firstConst_;
-  lastConst_ = parent.lastConst_;
-  oneConst_ = parent.oneConst_;
+  sharedFirstConst_ = &parent.firstConstRef();
+  sharedLastConst_ = &parent.lastConstRef();
+  sharedOneConst_ = &parent.oneConstRef();
   bracketMatchInit_ = parent.bracketMatchInit_;
   bracketMatchOn_ = parent.bracketMatchOn_;
-  bracketClass_ = parent.bracketClass_;
+  sharedBracketClass_ = &parent.bracketClassRef();
 }
 
 void Unifier::resetDatabaseCache() {
@@ -29,9 +29,13 @@ void Unifier::resetDatabaseCache() {
   firstConst_.clear();
   lastConst_.clear();
   oneConst_.clear();
+  sharedFirstConst_ = nullptr;
+  sharedLastConst_ = nullptr;
+  sharedOneConst_ = nullptr;
   bracketMatchInit_ = false;
   bracketMatchOn_ = true;
   bracketClass_.clear();
+  sharedBracketClass_ = nullptr;
   unkMark_.clear();
   unkMarkGen_ = 1;
 }
@@ -82,16 +86,21 @@ void Unifier::ensureBracketClass() {
   }
 }
 
-bool Unifier::hasBracketMismatch(std::span<const TokenId> m) {
-  if (bracketClass_.size() < db_.mathTokens.size()) {
+int Unifier::hasBracketMismatch3(std::span<const TokenId> m) {
+  if (!sharedBracketClass_ && bracketClass_.size() < db_.mathTokens.size()) {
     ensureBracketClass();
   }
-  const auto& cls = bracketClass_;
+  const auto& cls = bracketClassRef();
   const std::size_t clsSize = cls.size();
   if (m.size() == 1) {
     const TokenId tok = m[0];
-    return tok >= 0 && static_cast<std::size_t>(tok) < clsSize &&
-           cls[static_cast<std::size_t>(tok)] != 0;
+    if (tok >= 0 && static_cast<std::size_t>(tok) < clsSize) {
+      const uint8_t c = cls[static_cast<std::size_t>(tok)];
+      if (c != 0) {
+        return (c & 1u) ? 1 : 2;  // odd = open (unclosed), even = close (negative)
+      }
+    }
+    return 0;
   }
   long pCount = 0, bCount = 0, kCount = 0, tCount = 0, uCount = 0;
   for (TokenId tok : m) {
@@ -100,19 +109,23 @@ bool Unifier::hasBracketMismatch(std::span<const TokenId> m) {
     if (c == 0) continue;
     switch (c) {
       case kBrOpenParen: ++pCount; break;
-      case kBrCloseParen: if (--pCount < 0) return true; break;
+      case kBrCloseParen: if (--pCount < 0) return 2; break;
       case kBrOpenBrace: ++bCount; break;
-      case kBrCloseBrace: if (--bCount < 0) return true; break;
+      case kBrCloseBrace: if (--bCount < 0) return 2; break;
       case kBrOpenBracket: ++kCount; break;
-      case kBrCloseBracket: if (--kCount < 0) return true; break;
+      case kBrCloseBracket: if (--kCount < 0) return 2; break;
       case kBrOpenAngle: ++tCount; break;
-      case kBrCloseAngle: if (--tCount < 0) return true; break;
+      case kBrCloseAngle: if (--tCount < 0) return 2; break;
       case kBrOpenUnder: ++uCount; break;
-      case kBrCloseUnder: if (--uCount < 0) return true; break;
+      case kBrCloseUnder: if (--uCount < 0) return 2; break;
       default: break;
     }
   }
-  return pCount != 0 || bCount != 0 || kCount != 0 || tCount != 0 || uCount != 0;
+  return (pCount != 0 || bCount != 0 || kCount != 0 || tCount != 0 || uCount != 0) ? 1 : 0;
+}
+
+bool Unifier::hasBracketMismatch(std::span<const TokenId> m) {
+  return hasBracketMismatch3(m) != 0;
 }
 
 void Unifier::applySubstUnif(MathString& target, const MathString& substitution,
@@ -199,12 +212,26 @@ void Unifier::ensureConstAndBracketCaches() {
   }
 }
 
-MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> trialScheme,
-                                  const UnifyState& state) const {
-  const long stackTop = state.stackTop;
-  const TokenId unkThreshold = db_.numMathTokens;
-  const std::size_t nToks = db_.mathTokens.size();
+void Unifier::makeSubstUnifInto(bool& newVarFlag, std::span<const TokenId> trialScheme,
+                                const UnifyState& state, MathString& result) const {
   newVarFlag = false;
+  const std::size_t nToks = db_.mathTokens.size();
+  const TokenId unkThreshold = db_.numMathTokens;
+  const long stackTop = state.stackTop;
+  if (stackTop < 0) {
+    if (result.data() != trialScheme.data() || result.size() != trialScheme.size()) {
+      result.assign(trialScheme.begin(), trialScheme.end());
+    }
+    for (TokenId tok : result) {
+      if (tok >= 0 && static_cast<std::size_t>(tok) < nToks &&
+          db_.mathTokens[static_cast<std::size_t>(tok)].tokenType != kTokCon &&
+          tok > unkThreshold) {
+        newVarFlag = true;
+        break;
+      }
+    }
+    return;
+  }
 
   if (tokSlot_.size() < nToks) {
     tokSlot_.assign(nToks, -1);
@@ -213,7 +240,7 @@ MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> tri
     tokSlot_[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = i;
   }
 
-  MathString result;
+  result.clear();
   result.reserve(trialScheme.size() + 8);
   for (TokenId tok : trialScheme) {
     if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) continue;
@@ -237,6 +264,12 @@ MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> tri
   for (long i = 0; i <= stackTop; ++i) {
     tokSlot_[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = -1;
   }
+}
+
+MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> trialScheme,
+                                  const UnifyState& state) const {
+  MathString result;
+  makeSubstUnifInto(newVarFlag, trialScheme, state, result);
   return result;
 }
 
@@ -263,7 +296,7 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
 
   const std::size_t nToks = db_.mathTokens.size();
   ensureConstAndBracketCaches();
-  if (bracketMatchOn_ && bracketClass_.size() < nToks) {
+  if (bracketMatchOn_ && !sharedBracketClass_ && bracketClass_.size() < nToks) {
     ensureBracketClass();
   }
 
@@ -293,7 +326,7 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
 
   if (!reEntry) {
     state.clear();
-    state.unkVars.reserve(schemeA.size() + schemeB.size());
+    state.unkVars.reserve(std::min<std::size_t>(schemeA.size() + schemeB.size(), 32));
     // First-seen order must match the previous linear scan.
     if (unkMark_.size() < nToks) {
       unkMark_.assign(nToks, 0);
@@ -418,41 +451,56 @@ scan:
       --state.stackTop;
       goto backtrack;
     }
-    substitution.assign(otherSch.begin() + static_cast<std::ptrdiff_t>(p),
-                        otherSch.begin() + static_cast<std::ptrdiff_t>(p + len));
+    const std::span<const TokenId> cand(otherSch.data() + p, len);
 
-    // Occurs check
-    if (std::find(substitution.begin(), substitution.end(), substToken) != substitution.end()) {
-      goto backtrack;
-    }
-    // End-of-scheme separator check
-    if (!substitution.empty() && substitution[0] == sep) {
+    // End-of-scheme separator check (zero-copy, fatal pop)
+    if (!cand.empty() && cand[0] == sep) {
       stackPos[static_cast<std::size_t>(state.stackUnkVar[st])] = -1;
       --state.stackTop;
       goto backtrack;
     }
-    // Bracket matching heuristic
-    if (bracketMatchOn_ && !substitution.empty() && hasBracketMismatch(substitution)) {
+    // Quick constant feasibility filter (zero-copy; fatal pop on impossible first constant)
+    if (!cand.empty() && minSubstLen > 0) {
+      const auto& fc = firstConstRef();
+      const auto& lc = lastConstRef();
+      const auto& oc = oneConstRef();
+      const TokenId f = cand.front();
+      if (f >= 0 && static_cast<std::size_t>(f) < fc.size() &&
+          db_.mathTokens[static_cast<std::size_t>(f)].tokenType == kTokCon) {
+        if (!fc[static_cast<std::size_t>(f)]) {
+          // Leading token never changes as len grows -> exhaust variable immediately.
+          stackPos[static_cast<std::size_t>(state.stackUnkVar[st])] = -1;
+          --state.stackTop;
+          goto backtrack;
+        }
+        if (cand.size() == 1 && !oc[static_cast<std::size_t>(f)]) {
+          goto backtrack;
+        }
+      }
+      const TokenId l = cand.back();
+      if (l >= 0 && static_cast<std::size_t>(l) < lc.size() &&
+          db_.mathTokens[static_cast<std::size_t>(l)].tokenType == kTokCon) {
+        if (!lc[static_cast<std::size_t>(l)]) {
+          goto backtrack;
+        }
+      }
+    }
+    // Bracket matching heuristic (zero-copy; fatal pop on negative depth)
+    if (bracketMatchOn_ && !cand.empty()) {
+      const int bm = hasBracketMismatch3(cand);
+      if (bm == 2) {
+        stackPos[static_cast<std::size_t>(state.stackUnkVar[st])] = -1;
+        --state.stackTop;
+        goto backtrack;
+      }
+      if (bm != 0) goto backtrack;
+    }
+    // Occurs check (zero-copy)
+    if (std::find(cand.begin(), cand.end(), substToken) != cand.end()) {
       goto backtrack;
     }
-    // Quick constant feasibility filter (only when empty substitutions disabled)
-    if (!substitution.empty() && minSubstLen > 0) {
-      const TokenId f = substitution.front();
-      const TokenId l = substitution.back();
-      if (f >= 0 && static_cast<std::size_t>(f) < firstConst_.size() &&
-          db_.mathTokens[static_cast<std::size_t>(f)].tokenType == kTokCon) {
-        if (!firstConst_[static_cast<std::size_t>(f)] ||
-            (substitution.size() == 1 && !oneConst_[static_cast<std::size_t>(f)])) {
-          goto backtrack;
-        }
-      }
-      if (l >= 0 && static_cast<std::size_t>(l) < lastConst_.size() &&
-          db_.mathTokens[static_cast<std::size_t>(l)].tokenType == kTokCon) {
-        if (!lastConst_[static_cast<std::size_t>(l)]) {
-          goto backtrack;
-        }
-      }
-    }
+
+    substitution.assign(cand.begin(), cand.end());
 
     // Substitute substToken -> substitution in schA and schB
     const long delta = static_cast<long>(substitution.size()) - 1;
@@ -608,12 +656,23 @@ char Unifier::unifyH(std::span<const TokenId> schemeA, std::span<const TokenId> 
 
   if (!reEntry) {
     const char r = unify(schemeA, schemeB, state, false);
-    if (r == 1) {
-      HentyEntry e;
-      hentyNormalize(state, e);
-      state.hentyEntries.push_back(std::move(e));
+    if (r == 1 && state.aHasUnk && state.bHasUnk) {
+      // Defer Henty normalization until a second solution is actually requested.
+      state.hentyFirstPending = true;
     }
     return r;
+  }
+
+  // One-sided unification cannot swap two unknown vars > sep, so Henty is a no-op.
+  if (!(state.aHasUnk && state.bHasUnk)) {
+    return unify(schemeA, schemeB, state, true);
+  }
+
+  if (state.hentyFirstPending) {
+    state.hentyFirstPending = false;
+    HentyEntry first;
+    hentyNormalize(state, first);
+    state.hentyEntries.push_back(std::move(first));
   }
 
   while (true) {

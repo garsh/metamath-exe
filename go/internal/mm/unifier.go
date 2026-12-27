@@ -41,6 +41,7 @@ type UnifyState struct {
 	OneDirSavedStart     []int
 	OneDirSavedLen       []int
 	HentyEntries         []HentyEntry
+	HentyFirstPending    bool
 	Active               bool
 }
 
@@ -62,6 +63,7 @@ func (s *UnifyState) Clear() {
 	s.OneDirSavedStart = s.OneDirSavedStart[:0]
 	s.OneDirSavedLen = s.OneDirSavedLen[:0]
 	s.HentyEntries = s.HentyEntries[:0]
+	s.HentyFirstPending = false
 	s.Active = false
 }
 
@@ -81,6 +83,7 @@ func (s *UnifyState) clone() UnifyState {
 		UnifiedScheme:        slices.Clone(s.UnifiedScheme),
 		OneDirSavedStart:     slices.Clone(s.OneDirSavedStart),
 		OneDirSavedLen:       slices.Clone(s.OneDirSavedLen),
+		HentyFirstPending:    s.HentyFirstPending,
 		Active:               s.Active,
 	}
 	if len(s.StackSaveSchemeA) > 0 {
@@ -244,7 +247,8 @@ func (u *Unifier) ensureBracketClass() {
 	}
 }
 
-func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
+// hasBracketMismatch3 returns 0=OK, 1=unclosed open bracket, 2=negative (unmatched close) bracket.
+func (u *Unifier) hasBracketMismatch3(m []TokenId) int {
 	if len(u.bracketClass) < len(u.db.MathTokens) {
 		u.ensureBracketClass()
 	}
@@ -252,7 +256,16 @@ func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
 	clsLen := len(cls)
 	if len(m) == 1 {
 		tok := m[0]
-		return tok >= 0 && int(tok) < clsLen && cls[tok] != 0
+		if tok >= 0 && int(tok) < clsLen {
+			c := cls[tok]
+			if c != 0 {
+				if c&1 != 0 {
+					return 1
+				}
+				return 2
+			}
+		}
+		return 0
 	}
 	var pCount, bCount, kCount, tCount, uCount int
 	for _, tok := range m {
@@ -269,39 +282,46 @@ func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
 		case brCloseParen:
 			pCount--
 			if pCount < 0 {
-				return true
+				return 2
 			}
 		case brOpenBrace:
 			bCount++
 		case brCloseBrace:
 			bCount--
 			if bCount < 0 {
-				return true
+				return 2
 			}
 		case brOpenBracket:
 			kCount++
 		case brCloseBracket:
 			kCount--
 			if kCount < 0 {
-				return true
+				return 2
 			}
 		case brOpenAngle:
 			tCount++
 		case brCloseAngle:
 			tCount--
 			if tCount < 0 {
-				return true
+				return 2
 			}
 		case brOpenUnder:
 			uCount++
 		case brCloseUnder:
 			uCount--
 			if uCount < 0 {
-				return true
+				return 2
 			}
 		}
 	}
-	return pCount != 0 || bCount != 0 || kCount != 0 || tCount != 0 || uCount != 0
+	if pCount != 0 || bCount != 0 || kCount != 0 || tCount != 0 || uCount != 0 {
+		return 1
+	}
+	return 0
+}
+
+func (u *Unifier) hasBracketMismatch(m []TokenId) bool {
+	return u.hasBracketMismatch3(m) != 0
 }
 
 func (u *Unifier) applySubstUnif(target, substitution MathString, substToken TokenId, delta int, state *UnifyState, adjustP bool, p *int) MathString {
@@ -411,7 +431,7 @@ func (u *Unifier) MakeSubstUnif(trialScheme []TokenId, state *UnifyState) (resul
 	for i := 0; i <= stackTop; i++ {
 		tokSlot[state.StackUnkVar[i]] = i
 	}
-	result = make(MathString, 0, len(trialScheme)+8)
+	result = result[:0]
 	for _, tok := range trialScheme {
 		if tok < 0 || int(tok) >= nToks {
 			continue
@@ -434,6 +454,57 @@ func (u *Unifier) MakeSubstUnif(trialScheme []TokenId, state *UnifyState) (resul
 		tokSlot[state.StackUnkVar[i]] = -1
 	}
 	return result, newVarFlag
+}
+
+func (u *Unifier) MakeSubstUnifInto(trialScheme []TokenId, state *UnifyState, dst MathString) (MathString, bool) {
+	stackTop := state.StackTop
+	unkThreshold := u.db.NumMathTokens
+	nToks := len(u.db.MathTokens)
+	if stackTop < 0 {
+		dst = append(dst[:0], trialScheme...)
+		newVar := false
+		for _, tok := range dst {
+			if tok >= 0 && int(tok) < nToks && u.db.MathTokens[tok].TokenType != TokCon && tok > unkThreshold {
+				newVar = true
+				break
+			}
+		}
+		return dst, newVar
+	}
+	if len(u.tokSlot) < nToks {
+		u.tokSlot = make([]int, nToks)
+		for i := range u.tokSlot {
+			u.tokSlot[i] = -1
+		}
+	}
+	tokSlot := u.tokSlot
+	for i := 0; i <= stackTop; i++ {
+		tokSlot[state.StackUnkVar[i]] = i
+	}
+	dst = dst[:0]
+	newVar := false
+	for _, tok := range trialScheme {
+		if tok < 0 || int(tok) >= nToks {
+			continue
+		}
+		if u.db.MathTokens[tok].TokenType == TokCon || tok <= unkThreshold {
+			dst = append(dst, tok)
+		} else {
+			slot := tokSlot[tok]
+			if slot != -1 {
+				start := state.StackUnkVarStart[slot]
+				length := state.StackUnkVarLen[slot]
+				dst = append(dst, state.UnifiedScheme[start:start+length]...)
+			} else {
+				newVar = true
+				dst = append(dst, tok)
+			}
+		}
+	}
+	for i := 0; i <= stackTop; i++ {
+		tokSlot[state.StackUnkVar[i]] = -1
+	}
+	return dst, newVar
 }
 
 func (u *Unifier) Unify(schemeA, schemeB []TokenId, state *UnifyState, reEntry bool) byte {
@@ -654,33 +725,48 @@ scan:
 			state.StackTop--
 			goto backtrack
 		}
-		substitution = append(substitution[:0], otherSch[p:p+length]...)
+		cand := otherSch[p : p+length]
 
-		if slices.Contains(substitution, substToken) {
-			goto backtrack
-		}
-		if len(substitution) > 0 && substitution[0] == sep {
+		if len(cand) > 0 && cand[0] == sep {
 			stackPos[state.StackUnkVar[st]] = -1
 			state.StackTop--
 			goto backtrack
 		}
-		if u.bracketMatchOn && len(substitution) > 0 && u.hasBracketMismatch(substitution) {
-			goto backtrack
-		}
-		if len(substitution) > 0 && u.MinSubstLen > 0 {
-			f := substitution[0]
-			l := substitution[len(substitution)-1]
+		if len(cand) > 0 && u.MinSubstLen > 0 {
+			f := cand[0]
 			if f >= 0 && int(f) < len(u.firstConst) && mathToks[f].TokenType == TokCon {
-				if u.firstConst[f] == 0 || (len(substitution) == 1 && u.oneConst[f] == 0) {
+				if u.firstConst[f] == 0 {
+					// Leading token never changes as length increases -> exhaust variable immediately.
+					stackPos[state.StackUnkVar[st]] = -1
+					state.StackTop--
+					goto backtrack
+				}
+				if len(cand) == 1 && u.oneConst[f] == 0 {
 					goto backtrack
 				}
 			}
+			l := cand[len(cand)-1]
 			if l >= 0 && int(l) < len(u.lastConst) && mathToks[l].TokenType == TokCon {
 				if u.lastConst[l] == 0 {
 					goto backtrack
 				}
 			}
 		}
+		if u.bracketMatchOn && len(cand) > 0 {
+			bm := u.hasBracketMismatch3(cand)
+			if bm == 2 {
+				stackPos[state.StackUnkVar[st]] = -1
+				state.StackTop--
+				goto backtrack
+			}
+			if bm != 0 {
+				goto backtrack
+			}
+		}
+		if slices.Contains(cand, substToken) {
+			goto backtrack
+		}
+		substitution = append(substitution[:0], cand...)
 
 		delta := len(substitution) - 1
 		if state.AHasUnk {
@@ -856,11 +942,19 @@ func (u *Unifier) UnifyH(schemeA, schemeB []TokenId, state *UnifyState, reEntry 
 	}
 	if !reEntry {
 		r := u.Unify(schemeA, schemeB, state, false)
-		if r == 1 {
-			e := u.hentyNormalize(state)
-			state.HentyEntries = append(state.HentyEntries, e)
+		if r == 1 && state.AHasUnk && state.BHasUnk {
+			// Defer Henty normalization until a second solution is actually requested.
+			state.HentyFirstPending = true
 		}
 		return r
+	}
+	if !(state.AHasUnk && state.BHasUnk) {
+		return u.Unify(schemeA, schemeB, state, true)
+	}
+	if state.HentyFirstPending {
+		state.HentyFirstPending = false
+		e := u.hentyNormalize(state)
+		state.HentyEntries = append(state.HentyEntries, e)
 	}
 	for {
 		r := u.Unify(schemeA, schemeB, state, true)

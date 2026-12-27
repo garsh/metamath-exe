@@ -43,6 +43,7 @@ struct UnifyState {
 
   // Used by unifyH (Henty filter)
   std::vector<HentyEntry> hentyEntries;
+  bool hentyFirstPending = false;
 
   bool active = false;
 
@@ -64,6 +65,7 @@ struct UnifyState {
     oneDirSavedStart.clear();
     oneDirSavedLen.clear();
     hentyEntries.clear();
+    hentyFirstPending = false;
     active = false;
   }
 };
@@ -83,6 +85,8 @@ class Unifier {
   // Substitutes bindings from state into trialScheme.
   MathString makeSubstUnif(bool& newVarFlag, std::span<const TokenId> trialScheme,
                            const UnifyState& state) const;
+  void makeSubstUnifInto(bool& newVarFlag, std::span<const TokenId> trialScheme,
+                         const UnifyState& state, MathString& out) const;
 
   // Returns: 0 = no unification, 1 = unified, 2 = timed out.
   char unify(std::span<const TokenId> schemeA, std::span<const TokenId> schemeB,
@@ -109,11 +113,26 @@ class Unifier {
 
  private:
   bool hasBracketMismatch(std::span<const TokenId> m);
+  // Returns 0=OK, 1=unclosed open bracket, 2=negative (unmatched close) bracket.
+  int hasBracketMismatch3(std::span<const TokenId> m);
   void applySubstUnif(MathString& target, const MathString& substitution,
                       TokenId substToken, long delta, UnifyState& state,
                       bool adjustP, std::size_t& p);
   void hentyNormalize(const UnifyState& state, HentyEntry& out) const;
   bool hentyMatch(const UnifyState& state, const HentyEntry& entry) const noexcept;
+
+  const std::vector<uint8_t>& firstConstRef() const noexcept {
+    return sharedFirstConst_ ? *sharedFirstConst_ : firstConst_;
+  }
+  const std::vector<uint8_t>& lastConstRef() const noexcept {
+    return sharedLastConst_ ? *sharedLastConst_ : lastConst_;
+  }
+  const std::vector<uint8_t>& oneConstRef() const noexcept {
+    return sharedOneConst_ ? *sharedOneConst_ : oneConst_;
+  }
+  const std::vector<uint8_t>& bracketClassRef() const noexcept {
+    return sharedBracketClass_ ? *sharedBracketClass_ : bracketClass_;
+  }
 
   Database& db_;
   ConsoleIO& io_;
@@ -122,6 +141,9 @@ class Unifier {
   std::vector<uint8_t> firstConst_;
   std::vector<uint8_t> lastConst_;
   std::vector<uint8_t> oneConst_;
+  const std::vector<uint8_t>* sharedFirstConst_ = nullptr;
+  const std::vector<uint8_t>* sharedLastConst_ = nullptr;
+  const std::vector<uint8_t>* sharedOneConst_ = nullptr;
 
   bool bracketMatchInit_ = false;
   bool bracketMatchOn_ = true;
@@ -137,6 +159,7 @@ class Unifier {
   // bracketClass_[token] is a small opcode for the bracket-matching heuristic.
   // Rebuilt when the math-token table grows (dummy variables).
   std::vector<uint8_t> bracketClass_;
+  const std::vector<uint8_t>* sharedBracketClass_ = nullptr;
   std::vector<uint32_t> unkMark_;
   uint32_t unkMarkGen_ = 1;
 };

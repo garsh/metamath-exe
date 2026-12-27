@@ -32,7 +32,11 @@ type pipIndex struct {
 	uniqueConstMask []uint64
 	stepsByFirstCon [][]int
 	stepsByVarFirst []int
-	prevSameTarget  []int
+	// Inverted constant index over non-dummy steps (ascending step order).
+	stepsByCon     [][]int32
+	maxSublenByCon []int32
+	dummySteps     []int32
+	prevSameTarget []int
 }
 
 const (
@@ -191,10 +195,19 @@ type ProofAssistant struct {
 	rsState      UnifyState
 	checkState   UnifyState
 	pfStates     []UnifyState
+	pfFrames     []pfFrame
 
 	// Worker-only isolation flags for parallel ScreenCandidate.
 	isMinimizeWorker    bool
 	workerNeedsFallback bool
+}
+
+type pfFrame struct {
+	scheme       MathString
+	hypList      []MathString
+	hypOrdMap    []int
+	hypProofList []ProofString
+	subst        MathString
 }
 
 // NewMinimizeWorker builds a worker ProofAssistant sharing read-only Database, Pip, and pipIdx
@@ -320,6 +333,8 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		stepSublen:      make([]int, plen),
 		stepUniqueId:    make([]int32, plen),
 		stepsByFirstCon: make([][]int, nToks),
+		stepsByCon:      make([][]int32, nToks),
+		maxSublenByCon:  make([]int32, nToks),
 		prevSameTarget:  make([]int, plen),
 	}
 
@@ -408,6 +423,48 @@ func (pa *ProofAssistant) ensurePipIndex() {
 			idx.stepsByFirstCon[f] = append(idx.stepsByFirstCon[f], step)
 		} else {
 			idx.stepsByVarFirst = append(idx.stepsByVarFirst, step)
+		}
+	}
+
+	// Inverted constant index (ascending step indices) over non-dummy steps.
+	isVar := pa.db.TokenIsVar
+	isVarLen := len(isVar)
+	conSeen := make([]uint32, nToks)
+	conGen := uint32(0)
+	for step := 0; step < plen; step++ {
+		if idx.stepHasDummy[step] {
+			idx.dummySteps = append(idx.dummySteps, int32(step))
+			continue
+		}
+		tgt := pa.Pip.Target[step]
+		if len(tgt) == 0 {
+			continue
+		}
+		slen := int32(idx.stepSublen[step])
+		conGen++
+		if conGen == 0 {
+			clear(conSeen)
+			conGen = 1
+		}
+		for _, tok := range tgt {
+			if tok < 0 || int(tok) >= nToks {
+				continue
+			}
+			if int(tok) < isVarLen {
+				if isVar[tok] != 0 {
+					continue
+				}
+			} else if mathToks[tok].TokenType != TokCon {
+				continue
+			}
+			if conSeen[tok] == conGen {
+				continue
+			}
+			conSeen[tok] = conGen
+			idx.stepsByCon[tok] = append(idx.stepsByCon[tok], int32(step))
+			if slen > idx.maxSublenByCon[tok] {
+				idx.maxSublenByCon[tok] = slen
+			}
 		}
 	}
 
@@ -665,7 +722,12 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 
 	var scanUpperBound, scanLowerBound int
 	if subProofFlag {
-		subPfLen := pa.SubproofLen(pa.Pip.Proof, prfStep)
+		var subPfLen int
+		if (pa.isMinimizeWorker || pa.pipIndexValid) && pa.pipIdx != nil && prfStep < len(pa.pipIdx.stepSublen) {
+			subPfLen = pa.pipIdx.stepSublen[prfStep]
+		} else {
+			subPfLen = pa.SubproofLen(pa.Pip.Proof, prfStep)
+		}
 		scanUpperBound = prfStep
 		scanLowerBound = scanUpperBound - subPfLen + 1
 	} else {
@@ -782,18 +844,23 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 		for hyp := 0; hyp < schReqHyps; hyp++ {
 			mapped := hypSortMap[hyp]
 			var dummyVarFlag bool
-			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnif(hypList[mapped], stateVector)
+			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnifInto(hypList[mapped], stateVector, hypMakeSubstList[mapped])
 			hasFloatingProof[hyp] = false
 			tryFloatingProofLater[hyp] = false
 
-			for i := 0; i < hyp && i < schEHyps; i++ {
-				if hasFloatingProof[i] {
-					continue
+			if dummyVarFlag {
+				for i := 0; i < hyp && i < schEHyps; i++ {
+					if hasFloatingProof[i] {
+						continue
+					}
+					mappedI := hypSortMap[i]
+					if hypStateVectorList[mappedI].StackTop < 0 {
+						continue
+					}
+					var tmpD bool
+					hypMakeSubstList[mapped], tmpD = pa.unifier.MakeSubstUnif(hypMakeSubstList[mapped], &hypStateVectorList[mappedI])
+					dummyVarFlag = tmpD
 				}
-				mappedI := hypSortMap[i]
-				var tmpD bool
-				hypMakeSubstList[mapped], tmpD = pa.unifier.MakeSubstUnif(hypMakeSubstList[mapped], &hypStateVectorList[mappedI])
-				dummyVarFlag = tmpD
 			}
 
 			hType := pa.db.Statements[replReqHyps[mapped]].Type
@@ -834,6 +901,34 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 				groundBucketPos = sort.SearchInts(groundBucket, scanLowerBound)
 			}
 
+			var ngBucket []int32
+			ngBucketPos := 0
+			var hSubstMask uint64
+			useNgBucket := useIndexedHyp && dummyVarFlag && len(pa.pipIdx.dummySteps) == 0 && hypReEntryFlagList[mapped] == hypFresh
+			if useNgBucket {
+				hSubstMask = pa.db.MathConstMask(hSubst)
+				numDecl := int(pa.db.NumMathTokens)
+				isVar := pa.db.TokenIsVar
+				bestSz := int(^uint(0) >> 1)
+				for _, tok := range hSubst {
+					if tok < 0 || int(tok) >= numDecl || isVar[tok] != 0 {
+						continue
+					}
+					b := pa.pipIdx.stepsByCon[tok]
+					if len(b) < bestSz {
+						bestSz = len(b)
+						ngBucket = b
+						if bestSz == 0 {
+							break
+						}
+					}
+				}
+				if len(ngBucket) > 0 {
+					lb32 := int32(scanLowerBound)
+					ngBucketPos, _ = slices.BinarySearch(ngBucket, lb32)
+				}
+			}
+
 			for ; trialStep < scanUpperBound; trialStep++ {
 				if useGroundBucket && hypReEntryFlagList[mapped] == hypFresh && trialStep >= scanLowerBound {
 					for groundBucketPos < len(groundBucket) && groundBucket[groundBucketPos] < trialStep {
@@ -844,6 +939,15 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 					}
 					trialStep = groundBucket[groundBucketPos]
 					groundBucketPos++
+				} else if useNgBucket && hypReEntryFlagList[mapped] == hypFresh && trialStep >= scanLowerBound {
+					for ngBucketPos < len(ngBucket) && int(ngBucket[ngBucketPos]) < trialStep {
+						ngBucketPos++
+					}
+					if ngBucketPos >= len(ngBucket) || int(ngBucket[ngBucketPos]) >= scanUpperBound {
+						break
+					}
+					trialStep = int(ngBucket[ngBucketPos])
+					ngBucketPos++
 				}
 
 				var hypTestPtr []TokenId
@@ -877,12 +981,46 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 					}
 				}
 
-				pa.unifier.UnifTrialCount = 1
-				if hypReEntryFlagList[mapped] != hypFresh && hypReEntryFlagList[mapped] != hypReEntry {
-					pa.io.Bug(1851)
+				// Move duplicate-target check BEFORE UnifyH for fresh subproof trials!
+				if subProofFlag && useIndexedHyp && trialStep >= scanLowerBound && hypReEntryFlagList[mapped] == hypFresh {
+					if pa.pipIdx.prevSameTarget[trialStep] >= scanLowerBound {
+						continue
+					}
+				}
+
+				if dummyVarFlag && useNgBucket && trialStep >= scanLowerBound && hypReEntryFlagList[mapped] == hypFresh {
+					if pa.unifier.MinSubstLen > 0 && len(hypTestPtr) < len(hSubst) {
+						continue
+					}
+					if uid := pa.pipIdx.stepUniqueId[trialStep]; uid >= 0 {
+						if (hSubstMask &^ pa.pipIdx.uniqueConstMask[uid]) != 0 {
+							continue
+						}
+					}
+				}
+
+				var uFlag byte
+				isGroundExact := !dummyVarFlag && hypReEntryFlagList[mapped] == hypFresh
+				if isGroundExact {
+					if trialStep < scanLowerBound {
+						isGroundExact = !hasDummyVarToken(hypTestPtr, pa.db.NumMathTokens)
+					} else {
+						isGroundExact = useIndexedHyp && !pa.pipIdx.stepHasDummy[trialStep]
+					}
 				}
 				hReEntry := hypReEntryFlagList[mapped] == hypReEntry
-				uFlag := pa.unifier.UnifyH(hSubst, hypTestPtr, &hypStateVectorList[mapped], hReEntry)
+				if isGroundExact {
+					hypStateVectorList[mapped].Clear()
+					hypStateVectorList[mapped].StackTop = -1
+					hypStateVectorList[mapped].Active = true
+					uFlag = 1
+				} else {
+					pa.unifier.UnifTrialCount = 1
+					if hypReEntryFlagList[mapped] != hypFresh && hypReEntryFlagList[mapped] != hypReEntry {
+						pa.io.Bug(1851)
+					}
+					uFlag = pa.unifier.UnifyH(hSubst, hypTestPtr, &hypStateVectorList[mapped], hReEntry)
+				}
 				if uFlag == 0 || uFlag == 2 {
 					if uFlag == 2 {
 						pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
@@ -937,7 +1075,12 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 				if !hypOrSubproofFlag {
 					hypProofList[mapped] = ProofString{provReqHyps[trialStep-(scanLowerBound-reqHyps)]}
 				} else {
-					spLen := pa.SubproofLen(pa.Pip.Proof, trialStep)
+					var spLen int
+					if useIndexedHyp && trialStep < len(pa.pipIdx.stepSublen) {
+						spLen = pa.pipIdx.stepSublen[trialStep]
+					} else {
+						spLen = pa.SubproofLen(pa.Pip.Proof, trialStep)
+					}
 					hypProofList[mapped] = slices.Clone(pa.Pip.Proof[trialStep-spLen+1 : trialStep+1])
 				}
 				foundTrialStepMatch = true
@@ -1626,15 +1769,35 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 			continue
 		}
 
-		scheme := slices.Clone(stmtMath)
+		for len(pa.pfFrames) < pa.pfDepth {
+			pa.pfFrames = append(pa.pfFrames, pfFrame{})
+		}
+		frame := &pa.pfFrames[pa.pfDepth-1]
+		frame.scheme = append(frame.scheme[:0], stmtMath...)
+		scheme := frame.scheme
 		pa.mapReqVarsToDummyVars(stmt, len(stmtReqVars))
 		pa.applyDummyMap(scheme)
 
-		hypList := make([]MathString, schReqHyps)
-		hypOrdMap := make([]int, schReqHyps)
-		hypProofList := make([]ProofString, schReqHyps)
+		if cap(frame.hypList) < schReqHyps {
+			frame.hypList = make([]MathString, schReqHyps)
+		} else {
+			frame.hypList = frame.hypList[:schReqHyps]
+		}
+		if cap(frame.hypOrdMap) < schReqHyps {
+			frame.hypOrdMap = make([]int, schReqHyps)
+		} else {
+			frame.hypOrdMap = frame.hypOrdMap[:schReqHyps]
+		}
+		if cap(frame.hypProofList) < schReqHyps {
+			frame.hypProofList = make([]ProofString, schReqHyps)
+		} else {
+			frame.hypProofList = frame.hypProofList[:schReqHyps]
+		}
+		hypList := frame.hypList
+		hypOrdMap := frame.hypOrdMap
+		hypProofList := frame.hypProofList
 		for hyp := 0; hyp < schReqHyps; hyp++ {
-			hypList[hyp] = slices.Clone(pa.db.MathSpan(stmtReqHyps[hyp]))
+			hypList[hyp] = append(hypList[hyp][:0], pa.db.MathSpan(stmtReqHyps[hyp])...)
 			pa.applyDummyMap(hypList[hyp])
 			hypOrdMap[hyp] = hyp
 		}
@@ -1657,7 +1820,8 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 			failedHyp := 0
 			for hyp := 0; hyp < schReqHyps; hyp++ {
 				mapped := hypOrdMap[hyp]
-				subst, newVar := pa.unifier.MakeSubstUnif(hypList[mapped], stateVector)
+				var newVar bool
+				frame.subst, newVar = pa.unifier.MakeSubstUnifInto(hypList[mapped], stateVector, frame.subst)
 				if newVar {
 					pa.io.Bug(1808)
 					breakFlag = true
@@ -1665,7 +1829,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 					break
 				}
 				saveTrialCount := pa.unifier.UnifTrialCount
-				hypProof := pa.ProveFloating(subst, statemNum, maxEDepth, step, noDistinct, overrideFlag, mathboxFlag)
+				hypProof := pa.ProveFloating(frame.subst, statemNum, maxEDepth, step, noDistinct, overrideFlag, mathboxFlag)
 				pa.unifier.UnifTrialCount = saveTrialCount
 				if len(hypProof) == 0 {
 					breakFlag = true
@@ -1909,8 +2073,33 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 	stamp := pa.stmtMatchStamp
 	cachedVal := pa.stmtMatchVal
 
+	var rareConSteps []int32
+	hasRareCon := false
+	if !repInfo.LacksDummyMap {
+		repSpan := pa.db.MathSpan(repStatemNum)
+		numDecl := int(pa.db.NumMathTokens)
+		isVar := pa.db.TokenIsVar
+		bestSz := int(^uint(0) >> 1)
+		for _, tok := range repSpan {
+			if tok < 0 || int(tok) >= numDecl || isVar[tok] != 0 {
+				continue
+			}
+			maxSl := int(idx.maxSublenByCon[tok])
+			if maxSl == 0 || (!allowGrowthFlag && maxSl <= minReplLen) {
+				return -1, 0, nil
+			}
+			bucket := idx.stepsByCon[tok]
+			if len(bucket) < bestSz {
+				bestSz = len(bucket)
+				rareConSteps = bucket
+				hasRareCon = true
+			}
+		}
+	}
+
 	var conSteps, varSteps []int
-	if repFirstIsCon {
+	rareIdx := len(rareConSteps)
+	if !hasRareCon && repFirstIsCon {
 		conSteps = idx.stepsByFirstCon[repFirst]
 		varSteps = idx.stepsByVarFirst
 	}
@@ -1918,7 +2107,13 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 	scanStep := plen - 1
 	for {
 		var step int
-		if repFirstIsCon {
+		if hasRareCon {
+			if rareIdx == 0 {
+				break
+			}
+			rareIdx--
+			step = int(rareConSteps[rareIdx])
+		} else if repFirstIsCon {
 			if vi >= len(varSteps) {
 				if ci >= len(conSteps) {
 					break

@@ -65,6 +65,10 @@ struct PipIndex {
   std::vector<uint64_t> uniqueConstMask;
   std::vector<std::vector<long>> stepsByFirstCon;
   std::vector<long> stepsByVarFirst;
+  // Inverted constant index over non-dummy steps (ascending step order).
+  std::vector<std::vector<int32_t>> stepsByCon;
+  std::vector<int32_t> maxSublenByCon;
+  std::vector<int32_t> dummySteps;
   std::vector<long> prevSameTarget;
 };
 
@@ -304,6 +308,14 @@ class ProofAssistant {
   UnifyState rsState_;
   UnifyState checkState_;
   std::deque<UnifyState> pfStates_;
+  struct PfFrame {
+    MathString scheme;
+    std::vector<MathString> hypList;
+    std::vector<long> hypOrdMap;
+    std::vector<ProofString> hypProofList;
+    MathString subst;
+  };
+  std::deque<PfFrame> pfFrames_;
 
   // Worker-only isolation fields for parallel screenCandidate.
   const ProofInProgress* pipView_ = nullptr;
