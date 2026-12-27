@@ -443,6 +443,19 @@ func (db *Database) ResetMarkupCache() {
 	db.usageDiscouraged = nil
 }
 
+// MathConstMask computes a 64-bit Bloom bitmask of constant tokens in m.
+func (db *Database) MathConstMask(m []TokenId) uint64 {
+	var mask uint64
+	nToks := int(db.NumMathTokens)
+	toks := db.MathTokens
+	for _, tok := range m {
+		if tok >= 0 && int(tok) < nToks && toks[tok].TokenType == TokCon {
+			mask |= uint64(1) << (uint64(tok) & 63)
+		}
+	}
+	return mask
+}
+
 // Fast slice accessors into contiguous pools.
 func (db *Database) MathSpan(stmt StmtId) []TokenId {
 	s := &db.Statements[stmt]

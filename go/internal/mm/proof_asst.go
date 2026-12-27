@@ -20,6 +20,21 @@ type pfMemoEntry struct {
 	found bool
 }
 
+type pipIndex struct {
+	targetSteps     map[uint64][]int
+	stepHasDummy    []bool
+	stepSublen      []int
+	stepUniqueId    []int32
+	uniqueTarget    []MathString
+	uniqueFirstCon  []TokenId
+	uniqueSecondCon []TokenId
+	uniqueLastCon   []TokenId
+	uniqueConstMask []uint64
+	stepsByFirstCon [][]int
+	stepsByVarFirst []int
+	prevSameTarget  []int
+}
+
 const (
 	matchLimit          = 100
 	proveFloatMaxDepth  = 40
@@ -147,8 +162,11 @@ type ProofAssistant struct {
 	schemeBuf MathString
 
 	// Pip.Target lookup index and syntax-only ProveFloating memoization.
-	pipTargetIndex map[uint64][]int
+	pipIdx         *pipIndex
 	pipIndexValid  bool
+	stmtMatchStamp []uint32
+	stmtMatchVal   []byte
+	stmtMatchGen   uint32
 	pfMemoEnabled  bool
 	pfMemoStmt     StmtId
 	pfMemo         map[uint64][]pfMemoEntry
@@ -193,7 +211,7 @@ func (pa *ProofAssistant) ResetAll() {
 // InvalidatePipIndex drops cached proof-in-progress lookup tables and memoized floating proofs.
 func (pa *ProofAssistant) InvalidatePipIndex() {
 	pa.pipIndexValid = false
-	pa.pipTargetIndex = nil
+	pa.pipIdx = nil
 	if len(pa.pfMemo) > 0 {
 		clear(pa.pfMemo)
 	}
@@ -208,19 +226,116 @@ func (pa *ProofAssistant) SetProveFloatMemo(enabled bool, stmt StmtId) {
 	}
 }
 
-func (pa *ProofAssistant) ensurePipTargetIndex() {
-	if pa.pipIndexValid {
+func (pa *ProofAssistant) ensurePipIndex() {
+	if pa.pipIndexValid && pa.pipIdx != nil {
 		return
 	}
-	idx := make(map[uint64][]int, min(len(pa.Pip.Target), 4096))
-	for step, tgt := range pa.Pip.Target {
+	plen := len(pa.Pip.Proof)
+	numMathToks := pa.db.NumMathTokens
+	nToks := int(numMathToks)
+	mathToks := pa.db.MathTokens
+	isCon := func(tok TokenId) bool {
+		return tok >= 0 && int(tok) < nToks && mathToks[tok].TokenType == TokCon
+	}
+
+	idx := &pipIndex{
+		targetSteps:     make(map[uint64][]int, min(plen, 4096)),
+		stepHasDummy:    make([]bool, plen),
+		stepSublen:      make([]int, plen),
+		stepUniqueId:    make([]int32, plen),
+		stepsByFirstCon: make([][]int, nToks),
+		prevSameTarget:  make([]int, plen),
+	}
+
+	// Single O(N) forward stack pass for stepSublen.
+	stack := make([]int, 0, min(plen, 64))
+	for step := 0; step < plen; step++ {
+		stmt := pa.Pip.Proof[step]
+		sz := 1
+		if stmt >= 1 && stmt <= pa.db.NumStatements {
+			t := pa.db.Statements[stmt].Type
+			if t != StmtE && t != StmtF {
+				nh := len(pa.db.ReqHypSpan(stmt))
+				if nh > len(stack) {
+					nh = len(stack)
+				}
+				for i := 0; i < nh; i++ {
+					sz += stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+		stack = append(stack, sz)
+		idx.stepSublen[step] = sz
+	}
+
+	// Forward pass: targetSteps, unique target IDs, prevSameTarget, dummy flags.
+	uniqueMap := make(map[uint64][]int32, min(plen, 1024))
+	var lastStepForUid []int
+	for step := 0; step < plen; step++ {
+		tgt := pa.Pip.Target[step]
+		idx.prevSameTarget[step] = -1
 		if len(tgt) == 0 {
+			idx.stepUniqueId[step] = -1
 			continue
 		}
 		h := hashMath(tgt)
-		idx[h] = append(idx[h], step)
+		idx.targetSteps[h] = append(idx.targetSteps[h], step)
+
+		hasDummy := hasDummyVarToken(tgt, numMathToks)
+		idx.stepHasDummy[step] = hasDummy
+
+		uid := int32(-1)
+		for _, cand := range uniqueMap[h] {
+			if slices.Equal(tgt, idx.uniqueTarget[cand]) {
+				uid = cand
+				break
+			}
+		}
+		if uid < 0 {
+			uid = int32(len(idx.uniqueTarget))
+			idx.uniqueTarget = append(idx.uniqueTarget, tgt)
+			uniqueMap[h] = append(uniqueMap[h], uid)
+			lastStepForUid = append(lastStepForUid, -1)
+
+			var f, s, l TokenId
+			if isCon(tgt[0]) {
+				f = tgt[0]
+				if len(tgt) > 1 && isCon(tgt[1]) {
+					s = tgt[1]
+				}
+			}
+			if isCon(tgt[len(tgt)-1]) {
+				l = tgt[len(tgt)-1]
+			}
+			idx.uniqueFirstCon = append(idx.uniqueFirstCon, f)
+			idx.uniqueSecondCon = append(idx.uniqueSecondCon, s)
+			idx.uniqueLastCon = append(idx.uniqueLastCon, l)
+			idx.uniqueConstMask = append(idx.uniqueConstMask, pa.db.MathConstMask(tgt))
+		}
+		idx.stepUniqueId[step] = uid
+		idx.prevSameTarget[step] = lastStepForUid[uid]
+		lastStepForUid[uid] = step
 	}
-	pa.pipTargetIndex = idx
+
+	// Descending step buckets by leading constant token (excluding dummy-containing steps).
+	for step := plen - 1; step >= 0; step-- {
+		if idx.stepHasDummy[step] {
+			continue
+		}
+		uid := idx.stepUniqueId[step]
+		if uid < 0 {
+			continue
+		}
+		f := idx.uniqueFirstCon[uid]
+		if f != 0 {
+			idx.stepsByFirstCon[f] = append(idx.stepsByFirstCon[f], step)
+		} else {
+			idx.stepsByVarFirst = append(idx.stepsByVarFirst, step)
+		}
+	}
+
+	pa.pipIdx = idx
 	pa.pipIndexValid = true
 }
 
@@ -1211,8 +1326,8 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		return res
 	}
 
-	pa.ensurePipTargetIndex()
-	if bucket := pa.pipTargetIndex[hashMath(mString)]; len(bucket) > 0 {
+	pa.ensurePipIndex()
+	if bucket := pa.pipIdx.targetSteps[hashMath(mString)]; len(bucket) > 0 {
 		for bi := len(bucket) - 1; bi >= 0; bi-- {
 			selfScan := bucket[bi]
 			if !slices.Equal(mString, pa.Pip.Target[selfScan]) {
@@ -1506,20 +1621,97 @@ func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, 
 // MinimizeProof tries to shorten the in-progress proof by replacing subproofs
 // with repStatemNum. It reports whether the proof was modified.
 func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) bool {
+	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
+		return false
+	}
+	repMath := pa.db.MathSpan(repStatemNum)
+	if len(repMath) == 0 || pa.lacksDummyVarMapping(repStatemNum) {
+		return false
+	}
 	startingPlen := 0
 	if allowGrowthFlag {
 		startingPlen = len(pa.Pip.Proof)
 	}
-	changed := false
+	minReplLen := 1 + len(pa.db.ReqHypSpan(repStatemNum))
 	numMathToks := pa.db.NumMathTokens
+	repFirst := repMath[0]
+	repFirstIsCon := repFirst >= 0 && int(repFirst) < int(numMathToks) && pa.db.MathTokens[repFirst].TokenType == TokCon
+	changed := false
 	for {
 		plen := len(pa.Pip.Proof)
+		pa.ensurePipIndex()
+		idx := pa.pipIdx
+		numUnique := len(idx.uniqueTarget)
+		if len(pa.stmtMatchStamp) < numUnique {
+			pa.stmtMatchStamp = make([]uint32, numUnique)
+			pa.stmtMatchVal = make([]byte, numUnique)
+		}
+		pa.stmtMatchGen++
+		if pa.stmtMatchGen == 0 {
+			clear(pa.stmtMatchStamp)
+			pa.stmtMatchGen = 1
+		}
+		gen := pa.stmtMatchGen
+		stamp := pa.stmtMatchStamp
+		cachedVal := pa.stmtMatchVal
+
+		var conSteps, varSteps []int
+		if repFirstIsCon {
+			conSteps = idx.stepsByFirstCon[repFirst]
+			varSteps = idx.stepsByVarFirst
+		}
+		ci, vi := 0, 0
+		scanStep := plen - 1
 		foundFlag := false
-		for step := plen - 1; step >= 0; step-- {
-			if hasDummyVarToken(pa.Pip.Target[step], numMathToks) {
+		for {
+			var step int
+			if repFirstIsCon {
+				if vi >= len(varSteps) {
+					if ci >= len(conSteps) {
+						break
+					}
+					step = conSteps[ci]
+					ci++
+				} else if ci >= len(conSteps) {
+					step = varSteps[vi]
+					vi++
+				} else if conSteps[ci] > varSteps[vi] {
+					step = conSteps[ci]
+					ci++
+				} else {
+					step = varSteps[vi]
+					vi++
+				}
+			} else {
+				if scanStep < 0 {
+					break
+				}
+				step = scanStep
+				scanStep--
+				if idx.stepHasDummy[step] {
+					continue
+				}
+			}
+
+			sublen := idx.stepSublen[step]
+			if !allowGrowthFlag && sublen <= minReplLen {
 				continue
 			}
-			if pa.CheckStmtMatch(repStatemNum, step) == 0 {
+
+			uid := idx.stepUniqueId[step]
+			var match byte
+			if uid >= 0 && len(pa.Pip.User[step]) == 0 {
+				if stamp[uid] == gen {
+					match = cachedVal[uid]
+				} else {
+					match = pa.CheckStmtMatch(repStatemNum, step)
+					stamp[uid] = gen
+					cachedVal[uid] = match
+				}
+			} else {
+				match = pa.CheckStmtMatch(repStatemNum, step)
+			}
+			if match == 0 {
 				continue
 			}
 			var newSub ProofString
@@ -1529,7 +1721,6 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 			if len(newSub) == 0 || slices.Contains(newSub, ProofUnknown) {
 				continue
 			}
-			sublen := pa.SubproofLen(pa.Pip.Proof, step)
 			if sublen > len(newSub) || allowGrowthFlag {
 				if pa.Pip.Proof[step] == ProofUnknown {
 					if !allowGrowthFlag {
