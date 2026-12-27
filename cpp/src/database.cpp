@@ -228,6 +228,10 @@ bool Database::hasAnyLabel(std::string_view label) const noexcept {
 
 bool Database::matchesLabelList(std::string_view testString, std::string_view pattern,
                                 char wildCard, char oneCharWildCard) const {
+  if (wildCard == '*' && pattern == "*") return true;
+  if (pattern.find(',') == std::string_view::npos) {
+    return matchesLabel(testString, pattern, wildCard, oneCharWildCard);
+  }
   const long entries = numEntries(pattern);
   for (long i = 1; i <= entries; ++i) {
     if (matchesLabel(testString, entryView(i, pattern), wildCard, oneCharWildCard)) {
@@ -857,16 +861,18 @@ std::string Database::getContrib(StmtId stmtNum, char mode, ConsoleIO& io) {
   }
 }
 
-long knapsack01(long items, const long* size, const long* worth, long maxSize,
-                std::vector<char>& itemIncluded) {
+long knapsack01Into(long items, const long* size, const long* worth, long maxSize,
+                    std::vector<char>& itemIncluded,
+                    std::vector<long>& dpBuf, std::vector<uint8_t>& keepBuf) {
   itemIncluded.assign(static_cast<std::size_t>(items), 0);
   if (items <= 0 || maxSize <= 0) return 0;
 
-  // Compact DP table matching mmdata.c knapsack01()
+  // Compact DP table matching mmdata.c knapsack01(), reusing scratch buffers.
   const std::size_t W = static_cast<std::size_t>(maxSize) + 1;
   const std::size_t N = static_cast<std::size_t>(items) + 1;
-  std::vector<long> dp(N * W, 0);
-  std::vector<uint8_t> keep(N * W, 0);
+  const std::size_t total = N * W;
+  dpBuf.assign(total, 0);
+  keepBuf.assign(total, 0);
 
   for (std::size_t i = 1; i < N; ++i) {
     const long sz = size[i - 1];
@@ -874,26 +880,33 @@ long knapsack01(long items, const long* size, const long* worth, long maxSize,
     const std::size_t row = i * W;
     const std::size_t prev = (i - 1) * W;
     for (std::size_t w = 0; w < W; ++w) {
-      long best = dp[prev + w];
+      long best = dpBuf[prev + w];
       if (sz >= 0 && static_cast<std::size_t>(sz) <= w) {
-        const long cand = dp[prev + w - static_cast<std::size_t>(sz)] + val;
+        const long cand = dpBuf[prev + w - static_cast<std::size_t>(sz)] + val;
         if (cand > best) {
           best = cand;
-          keep[row + w] = 1;
+          keepBuf[row + w] = 1;
         }
       }
-      dp[row + w] = best;
+      dpBuf[row + w] = best;
     }
   }
 
   std::size_t w = static_cast<std::size_t>(maxSize);
   for (std::size_t i = static_cast<std::size_t>(items); i >= 1; --i) {
-    if (keep[i * W + w]) {
+    if (keepBuf[i * W + w]) {
       itemIncluded[i - 1] = 1;
       w -= static_cast<std::size_t>(size[i - 1]);
     }
   }
-  return dp[static_cast<std::size_t>(items) * W + static_cast<std::size_t>(maxSize)];
+  return dpBuf[static_cast<std::size_t>(items) * W + static_cast<std::size_t>(maxSize)];
+}
+
+long knapsack01(long items, const long* size, const long* worth, long maxSize,
+                std::vector<char>& itemIncluded) {
+  std::vector<long> dp;
+  std::vector<uint8_t> keep;
+  return knapsack01Into(items, size, worth, maxSize, itemIncluded, dp, keep);
 }
 
 }  // namespace mm

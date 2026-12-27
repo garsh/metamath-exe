@@ -34,6 +34,23 @@ constexpr std::array<bool, 256> makeIsGraphTable() noexcept {
 
 constexpr auto kIsGraph = makeIsGraphTable();
 
+constexpr std::array<bool, 256> makeIsAsciiSpaceTable() noexcept {
+  std::array<bool, 256> t{};
+  t[' '] = true;
+  t['\t'] = true;
+  t['\n'] = true;
+  t['\v'] = true;
+  t['\f'] = true;
+  t['\r'] = true;
+  return t;
+}
+
+constexpr auto kIsAsciiSpace = makeIsAsciiSpaceTable();
+
+inline bool isAsciiSpace(unsigned char c) noexcept {
+  return kIsAsciiSpace[c];
+}
+
 long saturatingMulAdd(long x, long y, long z) noexcept {
   if (x > LONG_MAX / y) return LONG_MAX;
   x *= y;
@@ -396,12 +413,18 @@ std::string Parser::readInclude(std::string_view fileBuf, std::size_t fileBufOff
                                 const std::string& sourceFileName,
                                 const std::string& rootDir,
                                 long parentLineNum, bool& errorFlag) {
+  InclusionInfo inc = getNextInclusion(fileBuf, 0);
+  if (inc.cmdType == 'N') {
+    return std::string(fileBuf);
+  }
   std::string newBuf(fileBuf);
   std::size_t startOffset = 0;
 
   while (true) {
-    InclusionInfo inc = getNextInclusion(newBuf, startOffset);
-    if (inc.cmdType == 'N') break;
+    if (startOffset != 0) {
+      inc = getNextInclusion(newBuf, startOffset);
+      if (inc.cmdType == 'N') break;
+    }
     if (inc.cmdType == 'E') {
       io_.printRaw("?Error: \"$( Begin $[...\" without matching \"$( End $[...\"\n");
       startOffset = static_cast<std::size_t>(inc.cmdPos2);
@@ -615,7 +638,7 @@ bool Parser::readRawSource() {
   while (i < n) {
     const unsigned char c = static_cast<unsigned char>(buf[i]);
     if (c != '$') {
-      if (!kIsGraph[c] && !std::isspace(c)) {
+      if (!kIsGraph[c] && !isAsciiSpace(c)) {
         rawSourceError(i, 1, "Illegal character (ASCII code " + std::to_string(c) + " decimal).");
       }
       ++i;
@@ -703,10 +726,9 @@ void Parser::parseKeywords() {
 
   std::size_t i = 0;
   while (i < n) {
-    if (buf[i] != '$') {
-      ++i;
-      continue;
-    }
+    const char* hit = static_cast<const char*>(std::memchr(buf.data() + i, '$', n - i));
+    if (!hit) break;
+    i = static_cast<std::size_t>(hit - buf.data());
     ++i;
     if (i >= n) break;
     const char kw = buf[i];
@@ -825,8 +847,10 @@ void Parser::parseKeywords() {
 void Parser::parseLabels() {
   db_.allLabelMap.clear();
   db_.assertionLabelMap.clear();
-  db_.allLabelMap.reserve(static_cast<std::size_t>(db_.numStatements));
-  db_.assertionLabelMap.reserve(static_cast<std::size_t>(db_.numStatements));
+  const std::size_t estAll = static_cast<std::size_t>(db_.numStatements) / 2 + 16;
+  const std::size_t estAssert = static_cast<std::size_t>(db_.numStatements) / 4 + 16;
+  db_.allLabelMap.reserve(estAll);
+  db_.assertionLabelMap.reserve(estAssert);
 
   const std::string_view buf = db_.sourceBuf;
   for (StmtId stmt = 1; stmt <= db_.numStatements; ++stmt) {
@@ -1008,6 +1032,14 @@ void Parser::parseStatements(bool& minSubstLenZero) {
   std::vector<TokenId> reqDisjA, reqDisjB, optDisjA, optDisjB;
   std::vector<StmtId> reqDisjStmt, optDisjStmt;
   std::vector<TokenId> optVars;
+
+  // Pre-reserve contiguous pools conservatively to avoid excess RSS and repeated reallocs.
+  if (db_.numStatements > 0) {
+    const std::size_t estStmts = static_cast<std::size_t>(db_.numStatements);
+    db_.mathPool.reserve(estStmts * 4);
+    db_.reqHypPool.reserve(estStmts);
+    db_.reqVarPool.reserve(estStmts);
+  }
 
   // Fast pair set for active $d deduplication (for huge scopes).
   const std::string_view buf = db_.sourceBuf;
@@ -1375,10 +1407,16 @@ void Parser::parseStatements(bool& minSubstLenZero) {
         }
       }
 
-      // Merge-sort $e and $f required hypotheses by statement number
-      std::inplace_merge(reqHyps.begin(),
-                         reqHyps.begin() + static_cast<std::ptrdiff_t>(eCount),
-                         reqHyps.end());
+      // Merge-sort $e and $f required hypotheses by statement number using reusable scratch.
+      if (eCount > 0 && eCount < reqHyps.size()) {
+        mergeScratch_.resize(reqHyps.size());
+        std::merge(reqHyps.begin(),
+                   reqHyps.begin() + static_cast<std::ptrdiff_t>(eCount),
+                   reqHyps.begin() + static_cast<std::ptrdiff_t>(eCount),
+                   reqHyps.end(),
+                   mergeScratch_.begin());
+        reqHyps.swap(mergeScratch_);
+      }
       db_.setReqHypList(stmt, reqHyps);
       st.numReqFHyps = static_cast<uint32_t>(reqHyps.size() - eCount);
       if (type == kStmtP) {
@@ -2277,7 +2315,7 @@ char Parser::parseCompressedProof(StmtId statemNum) {
           if (returnFlag < 2) returnFlag = 2;
         }
       }
-    } else if (std::isspace(ch)) {
+    } else if (isAsciiSpace(static_cast<unsigned char>(ch))) {
       // skip
     } else if (ch == '$') {
       if (pos + 1 < sec.size() && sec[pos + 1] == '.') {
@@ -2597,7 +2635,7 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
   return comment;
 }
 
-std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
+std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText) {
   if (stmt == 1) {
     previousType_ = kStmtIllegal;
     dollarDpos_ = 0;
@@ -2606,13 +2644,39 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
   Statement& st = db_.statements[static_cast<std::size_t>(stmt)];
   StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(stmt)];
 
-  std::string labelSection(meta.labelSection.view(db_.sourceBuf));
-  if (stmt == db_.numStatements + 1) return labelSection;
+  const std::string_view labelView = meta.labelSection.view(db_.sourceBuf);
+  if (stmt == db_.numStatements + 1) {
+    return wantText ? std::string(labelView) : std::string{};
+  }
 
-  std::string mathSection(meta.mathSection.view(db_.sourceBuf));
-  std::string proofSection(meta.proofSection.view(db_.sourceBuf));
-  const std::string labelSave = labelSection;
-  const std::string mathSave = mathSection;
+  const std::string_view mathView = meta.mathSection.view(db_.sourceBuf);
+  const std::string_view labelSave = labelView;
+  const std::string_view mathSave = mathView;
+
+  if (reformatFlag == 0) {
+    if (!wantText) return {};
+    const std::string_view proofView = meta.proofSection.view(db_.sourceBuf);
+    std::string out;
+    out.reserve(labelView.size() + mathView.size() + proofView.size() + 8);
+    out.append(labelView);
+    out.push_back('$');
+    out.push_back(st.type);
+    if (meta.mathSection.length != 0) {
+      out.append(mathView);
+      if (st.type == kStmtP) {
+        out.append("$=");
+        out.append(proofView);
+      }
+      out.append("$.");
+    }
+    return out;
+  }
+
+  std::string& labelSection = scratchA_;
+  std::string& mathSection = scratchB_;
+  std::string& tmpBuf = scratchC_;
+  labelSection.assign(labelView);
+  mathSection.assign(mathView);
 
   if (reformatFlag > 0) {
     constexpr long kIndentFirst = 2;
@@ -2627,32 +2691,21 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
       mathSection = edit(mathSection, EditFlags::kUntab);
     }
 
-    // Remove trailing spaces before '\n' in linear time
+    // Remove trailing spaces before '\n' and collapse 4+ consecutive newlines in one pass.
     {
-      std::string cleaned;
-      cleaned.reserve(labelSection.size());
-      for (char c : labelSection) {
-        if (c == '\n') {
-          while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
-        }
-        cleaned.push_back(c);
-      }
-      labelSection = std::move(cleaned);
-    }
-    // Collapse 4+ consecutive newlines to 3
-    {
-      std::string cleaned;
-      cleaned.reserve(labelSection.size());
+      tmpBuf.clear();
+      tmpBuf.reserve(labelSection.size());
       int nlRun = 0;
       for (char c : labelSection) {
         if (c == '\n') {
-          if (++nlRun <= 3) cleaned.push_back(c);
+          while (!tmpBuf.empty() && tmpBuf.back() == ' ') tmpBuf.pop_back();
+          if (++nlRun <= 3) tmpBuf.push_back(c);
         } else {
           nlRun = 0;
-          cleaned.push_back(c);
+          tmpBuf.push_back(c);
         }
       }
-      labelSection = std::move(cleaned);
+      labelSection.swap(tmpBuf);
     }
 
     if (st.type == kStmtLb || st.type == kStmtRb || st.type == kStmtV ||
@@ -2710,20 +2763,20 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
           comment = rewrapComment(comment);
         }
         // Indent continuation lines inside comment
-        std::string indented;
-        indented.reserve(comment.size() + 32);
+        tmpBuf.clear();
+        tmpBuf.reserve(comment.size() + 32);
         for (std::size_t i = 0; i < comment.size(); ++i) {
-          indented.push_back(comment[i]);
+          tmpBuf.push_back(comment[i]);
           if (comment[i] == '\n') {
             std::size_t k = i + 1;
             while (k < comment.size() && comment[k] == ' ') ++k;
             if (k < comment.size() && comment[k] != '\n') {
-              indented.append(static_cast<std::size_t>(indent + 3), ' ');
+              tmpBuf.append(static_cast<std::size_t>(indent + 3), ' ');
             }
             i = k - 1;
           }
         }
-        comment = std::move(indented);
+        comment.swap(tmpBuf);
 
         if (io_.outputToString) io_.bug(1726);
         io_.outputToString = true;
@@ -2742,15 +2795,15 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
 
       // Strip trailing spaces before '\n'
       {
-        std::string cleaned;
-        cleaned.reserve(comment.size());
+        tmpBuf.clear();
+        tmpBuf.reserve(comment.size());
         for (char c : comment) {
           if (c == '\n') {
-            while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+            while (!tmpBuf.empty() && tmpBuf.back() == ' ') tmpBuf.pop_back();
           }
-          cleaned.push_back(c);
+          tmpBuf.push_back(c);
         }
-        comment = std::move(cleaned);
+        comment.swap(tmpBuf);
       }
 
       labelSection += comment;
@@ -2777,23 +2830,23 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
 
     // Reformat mathSection in linear time (collapse blank lines & inline multi-spaces)
     {
-      std::string mclean;
-      mclean.reserve(mathSection.size());
+      tmpBuf.clear();
+      tmpBuf.reserve(mathSection.size());
       for (std::size_t i = 0; i < mathSection.size(); ++i) {
         const char c = mathSection[i];
-        if (c == '\n' && !mclean.empty() && mclean.back() == '\n') continue;
-        if (c == ' ' && !mclean.empty() && mclean.back() == ' ') {
+        if (c == '\n' && !tmpBuf.empty() && tmpBuf.back() == '\n') continue;
+        if (c == ' ' && !tmpBuf.empty() && tmpBuf.back() == ' ') {
           // Preserve indentation at start of line
           bool atLineStart = true;
-          for (std::size_t k = mclean.size(); k > 0; --k) {
-            if (mclean[k - 1] == '\n') break;
-            if (mclean[k - 1] != ' ') { atLineStart = false; break; }
+          for (std::size_t k = tmpBuf.size(); k > 0; --k) {
+            if (tmpBuf[k - 1] == '\n') break;
+            if (tmpBuf[k - 1] != ' ') { atLineStart = false; break; }
           }
           if (!atLineStart) continue;
         }
-        mclean.push_back(c);
+        tmpBuf.push_back(c);
       }
-      mathSection = std::move(mclean);
+      mathSection.swap(tmpBuf);
     }
 
     if (st.type != kStmtD) dollarDpos_ = 0;
@@ -2801,21 +2854,24 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag) {
   }
 
   std::string out;
-  out.reserve(labelSection.size() + mathSection.size() + proofSection.size() + 8);
-  out += labelSection;
-  out.push_back('$');
-  out.push_back(st.type);
-  if (meta.mathSection.length != 0) {
-    out += mathSection;
-    if (st.type == kStmtP) {
-      out += "$=";
-      out += proofSection;
+  if (wantText) {
+    const std::string_view proofView = meta.proofSection.view(db_.sourceBuf);
+    out.reserve(labelSection.size() + mathSection.size() + proofView.size() + 8);
+    out.append(labelSection);
+    out.push_back('$');
+    out.push_back(st.type);
+    if (meta.mathSection.length != 0) {
+      out.append(mathSection);
+      if (st.type == kStmtP) {
+        out.append("$=");
+        out.append(proofView);
+      }
+      out.append("$.");
     }
-    out += "$.";
   }
 
-  if (labelSection != labelSave) meta.labelSection.setOwned(std::move(labelSection));
-  if (mathSection != mathSave) meta.mathSection.setOwned(std::move(mathSection));
+  if (labelSection != labelSave) meta.labelSection.setOwned(labelSection);
+  if (mathSection != mathSave) meta.mathSection.setOwned(mathSection);
   return out;
 }
 

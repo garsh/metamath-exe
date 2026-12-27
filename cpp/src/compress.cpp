@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_map>
 #include <vector>
+
+#include "flat_hash_map.hpp"
 
 namespace mm {
 
@@ -68,10 +69,24 @@ ProofString unsquishProof(const Database& db, std::span<const StmtId> proof, Con
     const long ref = -1000 - val;
     const long subLen = db.getSubproofLen(out, ref, io);
     const std::size_t subStart = static_cast<std::size_t>(ref + 1 - subLen);
-    ProofString sub(out.begin() + static_cast<std::ptrdiff_t>(subStart),
-                    out.begin() + static_cast<std::ptrdiff_t>(ref + 1));
-    out.erase(out.begin() + step);
-    out.insert(out.begin() + step, sub.begin(), sub.end());
+    const std::size_t uStep = static_cast<std::size_t>(step);
+    if (ref < step) {
+      // Shift tail right once and copy subproof directly in place.
+      const std::size_t oldSize = out.size();
+      out.resize(oldSize + static_cast<std::size_t>(subLen - 1));
+      if (uStep + 1 < oldSize) {
+        std::memmove(out.data() + uStep + static_cast<std::size_t>(subLen),
+                     out.data() + uStep + 1,
+                     (oldSize - uStep - 1) * sizeof(StmtId));
+      }
+      std::memcpy(out.data() + uStep, out.data() + subStart,
+                  static_cast<std::size_t>(subLen) * sizeof(StmtId));
+    } else {
+      ProofString sub(out.begin() + static_cast<std::ptrdiff_t>(subStart),
+                      out.begin() + static_cast<std::ptrdiff_t>(ref + 1));
+      out.erase(out.begin() + step);
+      out.insert(out.begin() + step, sub.begin(), sub.end());
+    }
     step += subLen - 1;
   }
   return out;
@@ -96,9 +111,9 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
 
   // Build union: required hypotheses first, then unique proof labels in appearance order.
   std::vector<StmtId> labelList(reqHyps.begin(), reqHyps.end());
-  std::unordered_map<StmtId, bool> seen;
-  seen.reserve(labelList.size() + plen);
-  for (StmtId h : labelList) seen[h] = true;
+  FlatHashMap<StmtId, bool> seen;
+  seen.reserve(labelList.size() + std::min<std::size_t>(plen, 256));
+  for (StmtId h : labelList) seen.emplace(h, true);
   for (StmtId s : proof) {
     if (seen.emplace(s, true).second) {
       labelList.push_back(s);
@@ -144,10 +159,11 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
     explList.insert(explList.end(), assertionList.begin(), assertionList.end());
 
     const long explLabels = static_cast<long>(explList.size());
-    std::vector<long> labelRefCount(static_cast<std::size_t>(statemNum), 0);
+    FlatHashMap<StmtId, long> labelRefCount;
+    labelRefCount.reserve(explList.size() + numReqHyp + 4);
     for (StmtId s : proof) {
       if (s > 0 && s < statemNum) {
-        ++labelRefCount[static_cast<std::size_t>(s)];
+        ++labelRefCount[s];
       } else if (s >= statemNum) {
         io.bug(1380);
       }
@@ -156,7 +172,8 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
     std::vector<long> explRefCount(static_cast<std::size_t>(explLabels), 0);
     long maxRef = 0;
     for (long i = 0; i < explLabels; ++i) {
-      const long cnt = labelRefCount[static_cast<std::size_t>(explList[static_cast<std::size_t>(i)])];
+      auto it = labelRefCount.find(explList[static_cast<std::size_t>(i)]);
+      const long cnt = (it != labelRefCount.end()) ? it->second : 0;
       explRefCount[static_cast<std::size_t>(i)] = cnt;
       if (cnt > maxRef) maxRef = cnt;
     }
@@ -193,6 +210,8 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
     newExplList.reserve(static_cast<std::size_t>(explLabels));
     std::vector<long> worth(static_cast<std::size_t>(explLabels), -1);
     std::vector<char> included;
+    std::vector<long> dpBuf;
+    std::vector<uint8_t> keepBuf;
 
     const long indent = 2 + db.getSourceIndentation(statemNum);
     long explOffset = 2;  // "( "
@@ -209,7 +228,8 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
       }
       while (unassigned > 0) {
         const long explWidth = io.screenWidth - indent - explOffset + 1;
-        (void)knapsack01(explLabels, explLabelLen.data(), worth.data(), explWidth, included);
+        (void)knapsack01Into(explLabels, explLabelLen.data(), worth.data(), explWidth,
+                             included, dpBuf, keepBuf);
         unassigned = 0;
         for (long j = 0; j < explLabels; ++j) {
           const std::size_t uj = static_cast<std::size_t>(j);
@@ -238,8 +258,8 @@ std::string compressProof(const Database& db, std::span<const StmtId> proof,
   finalMap.insert(finalMap.end(), localList.begin(), localList.end());
 
   // O(1) index lookup map (eliminates O(n^2) nmbrElementIn scan!)
-  std::unordered_map<StmtId, long> labelToIdx;
-  labelToIdx.reserve(finalMap.size() * 2 + 1);
+  FlatHashMap<StmtId, long> labelToIdx;
+  labelToIdx.reserve(finalMap.size());
   for (std::size_t i = 0; i < finalMap.size(); ++i) {
     labelToIdx.emplace(finalMap[i], static_cast<long>(i));
   }

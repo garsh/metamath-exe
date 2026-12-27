@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "database.hpp"
+#include "flat_hash_map.hpp"
 #include "io.hpp"
 #include "parser.hpp"
 #include "str_util.hpp"
@@ -59,13 +60,16 @@ class TexHtmlRenderer {
 
   // Convert a single math symbol token to its LaTeX/HTML/ALT_HTML equivalent.
   std::string tokenToTex(std::string_view mtoken, StmtId statemNum);
+  // Zero-copy view variant using `fallback` only when the token is undefined.
+  std::string_view tokenToTexView(std::string_view mtoken, StmtId statemNum,
+                                  std::string& fallback);
 
   // Convert a whitespace-separated math comment section to TeX or HTML.
   std::string asciiMathToTex(std::string_view mathComment, StmtId statemNum);
 
   // Extract the next comment mode section ($l, $m, $n with DOLLAR_SUBST prefix).
-  // Sets mode to 0 when end of string is reached; advances src.
-  std::string getCommentModeSection(std::string_view& src, char& mode) const;
+  // Sets mode to 0 when end of string is reached; advances src. Returns zero-copy content view.
+  std::string_view getCommentModeSection(std::string_view& src, char& mode) const;
 
   // Output LaTeX or HTML page header to texFilePtr.
   void printTexHeader(bool texHeaderFlag);
@@ -189,18 +193,18 @@ class TexHtmlRenderer {
   std::string extHtmlBibTags;
 
   // Accessors for the $t symbol maps.
-  const std::unordered_map<std::string, std::string, StringHash, StringEq>& texDefs() const noexcept {
+  const FlatHashMap<std::string, std::string>& texDefs() const noexcept {
     return texDefs_;
   }
-  const std::unordered_map<std::string, std::string, StringHash, StringEq>& htmlDefs() const noexcept {
+  const FlatHashMap<std::string, std::string>& htmlDefs() const noexcept {
     return htmlDefs_;
   }
-  const std::unordered_map<std::string, std::string, StringHash, StringEq>& altHtmlDefs() const noexcept {
+  const FlatHashMap<std::string, std::string>& altHtmlDefs() const noexcept {
     return altHtmlDefs_;
   }
 
  private:
-  const std::unordered_map<std::string, std::string, StringHash, StringEq>& activeDefs() const noexcept {
+  const FlatHashMap<std::string, std::string>& activeDefs() const noexcept {
     if (!htmlFlag) return texDefs_;
     return altHtmlFlag ? altHtmlDefs_ : htmlDefs_;
   }
@@ -212,9 +216,9 @@ class TexHtmlRenderer {
   int saveHtmlFlag_ = -1;
   int saveAltHtmlFlag_ = 1;
 
-  std::unordered_map<std::string, std::string, StringHash, StringEq> texDefs_;
-  std::unordered_map<std::string, std::string, StringHash, StringEq> htmlDefs_;
-  std::unordered_map<std::string, std::string, StringHash, StringEq> altHtmlDefs_;
+  FlatHashMap<std::string, std::string> texDefs_;
+  FlatHashMap<std::string, std::string> htmlDefs_;
+  FlatHashMap<std::string, std::string> altHtmlDefs_;
 };
 
 }  // namespace mm

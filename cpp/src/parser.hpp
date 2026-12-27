@@ -72,7 +72,7 @@ class Parser {
   std::string shortDumpRPNStack(std::string_view changedBuf = {}) const;
 
   // Source output & file splitting.
-  std::string outputStatement(StmtId stmt, int reformatFlag);
+  std::string outputStatement(StmtId stmt, int reformatFlag, bool wantText = true);
   std::string rewrapComment(std::string_view comment);
   std::string writeSourceToBuffer() const;
   void writeSplitSource(std::string& fileBuf, const std::string& fileName,
@@ -93,6 +93,10 @@ class Parser {
   std::size_t potentialStatements_ = 0;
   char previousType_ = kStmtIllegal;
   long dollarDpos_ = 0;
+  std::string scratchA_;
+  std::string scratchB_;
+  std::string scratchC_;
+  std::vector<StmtId> mergeScratch_;
 };
 
 // Legal label character lookup helper.

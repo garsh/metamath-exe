@@ -2,7 +2,7 @@
 
 CXX      ?= g++
 CXXFLAGS_BASE := -std=c++20 -Wall -Wextra -pthread
-CXXFLAGS_REL  := $(CXXFLAGS_BASE) -O3 -DNDEBUG -funroll-loops -finline-functions -fomit-frame-pointer
+CXXFLAGS_REL  := $(CXXFLAGS_BASE) -O3 -flto -DNDEBUG -funroll-loops -finline-functions -fomit-frame-pointer
 CXXFLAGS_TEST := $(CXXFLAGS_BASE) -O2 -DTEST_ENABLE
 CXXFLAGS_SAN  := $(CXXFLAGS_BASE) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 

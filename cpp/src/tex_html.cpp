@@ -729,7 +729,8 @@ std::string TexHtmlRenderer::asciiToTt(std::string_view s) const {
   return out;
 }
 
-std::string TexHtmlRenderer::tokenToTex(std::string_view mtoken, StmtId statemNum) {
+std::string_view TexHtmlRenderer::tokenToTexView(std::string_view mtoken, StmtId statemNum,
+                                                 std::string& fallback) {
   if (!texDefsRead) {
     io_.bug(2320);
   }
@@ -768,26 +769,35 @@ std::string TexHtmlRenderer::tokenToTex(std::string_view mtoken, StmtId statemNu
     src.remove_prefix(1);
   }
 
-  std::string tex;
-  tex.reserve(src.size() * 2 + 12);
-  if (!htmlFlag) tex.append("\\mathrm{");
+  fallback.clear();
+  fallback.reserve(src.size() * 2 + 12);
+  if (!htmlFlag) fallback.append("\\mathrm{");
   for (char c : src) {
     if (std::ispunct(static_cast<unsigned char>(c))) {
       const char one[1] = {c};
       const std::string esc = asciiToTt(std::string_view(one, 1));
       if (!htmlFlag) {
-        tex.append("{\\tt ");
-        tex.append(esc);
-        tex.push_back('}');
+        fallback.append("{\\tt ");
+        fallback.append(esc);
+        fallback.push_back('}');
       } else {
-        tex.append(esc);
+        fallback.append(esc);
       }
     } else {
-      tex.push_back(c);
+      fallback.push_back(c);
     }
   }
-  if (!htmlFlag) tex.push_back('}');
-  return tex;
+  if (!htmlFlag) fallback.push_back('}');
+  return fallback;
+}
+
+std::string TexHtmlRenderer::tokenToTex(std::string_view mtoken, StmtId statemNum) {
+  std::string fallback;
+  const std::string_view v = tokenToTexView(mtoken, statemNum, fallback);
+  if (v.data() == fallback.data() && v.size() == fallback.size()) {
+    return fallback;
+  }
+  return std::string(v);
 }
 
 std::string TexHtmlRenderer::asciiMathToTex(std::string_view mathComment, StmtId statemNum) {
@@ -796,6 +806,7 @@ std::string TexHtmlRenderer::asciiMathToTex(std::string_view mathComment, StmtId
   std::string lastTex;
   std::size_t pos = 0;
 
+  std::string fallbackTex;
   while (pos < mathComment.size()) {
     pos += whiteSpaceLen(mathComment.substr(pos));
     const std::size_t len = tokenLen(mathComment.substr(pos));
@@ -804,7 +815,7 @@ std::string TexHtmlRenderer::asciiMathToTex(std::string_view mathComment, StmtId
     const std::string_view tok = mathComment.substr(pos, len);
     pos += len;
 
-    std::string tex = tokenToTex(tok, statemNum);
+    const std::string_view tex = tokenToTexView(tok, statemNum, fallbackTex);
     if (!htmlFlag) {
       const bool alphnew = !tex.empty() &&
                            std::isalpha(static_cast<unsigned char>(tex[0])) != 0;
@@ -826,7 +837,7 @@ std::string TexHtmlRenderer::asciiMathToTex(std::string_view mathComment, StmtId
   return texLine;
 }
 
-std::string TexHtmlRenderer::getCommentModeSection(std::string_view& src, char& mode) const {
+std::string_view TexHtmlRenderer::getCommentModeSection(std::string_view& src, char& mode) const {
   if (!io_.outputToString) io_.bug(2319);
 
   if (src.empty()) {
@@ -834,11 +845,11 @@ std::string TexHtmlRenderer::getCommentModeSection(std::string_view& src, char& 
     return {};
   }
 
-  bool addMode = false;
+  std::size_t stripPrefix = 0;
   if (src[0] != kDollarSubst) {
     mode = 'n';
-    addMode = true;
   } else if (src.size() >= 2) {
+    stripPrefix = 2;
     switch (src[1]) {
       case 'l':
       case 'm':
@@ -855,6 +866,7 @@ std::string TexHtmlRenderer::getCommentModeSection(std::string_view& src, char& 
     }
   } else {
     mode = 'n';
+    stripPrefix = src.size();
   }
 
   std::size_t p = 1;
@@ -869,13 +881,8 @@ std::string TexHtmlRenderer::getCommentModeSection(std::string_view& src, char& 
     ++p;
   }
 
-  std::string section;
-  section.reserve(p + (addMode ? 2 : 0));
-  if (addMode) {
-    section.push_back(kDollarSubst);
-    section.push_back('n');
-  }
-  section.append(src.data(), p);
+  const std::string_view section = (p > stripPrefix) ? src.substr(stripPrefix, p - stripPrefix)
+                                                     : std::string_view{};
   src.remove_prefix(p);
   return section;
 }
@@ -1781,10 +1788,8 @@ bool TexHtmlRenderer::printTexComment(std::string_view commentPtr, bool htmlCent
     char mode = 0;
 
     while (true) {
-      std::string modeSection = getCommentModeSection(src, mode);
+      const std::string_view content = getCommentModeSection(src, mode);
       if (mode == 0) break;
-      const std::string_view content =
-          (modeSection.size() >= 2) ? std::string_view(modeSection).substr(2) : std::string_view{};
 
       if (mode == 'n') {
         outputLine.append(content);
@@ -2707,10 +2712,8 @@ bool TexHtmlRenderer::getSectionHeadings(StmtId stmt,
   bool errorFound = false;
   long scanPos = 0;
 
-  auto extractLevel = [&](std::string_view decor, std::string& outTitle,
-                          std::string& outComment) {
-    const std::string pat1 = "$(\n" + std::string(decor);
-    const std::string pat2 = "$( \n" + std::string(decor);
+  auto extractLevel = [&](std::string_view decor, std::string_view pat1, std::string_view pat2,
+                          std::string& outTitle, std::string& outComment) {
     long p = scanPos;
     long found = 0;
     while (true) {
@@ -2756,10 +2759,10 @@ bool TexHtmlRenderer::getSectionHeadings(StmtId stmt,
     scanPos = found;
   };
 
-  extractLevel(kHugeDecoration, hugeHdrTitle, hugeHdrComment);
-  extractLevel(kBigDecoration, bigHdrTitle, bigHdrComment);
-  extractLevel(kSmallDecoration, smallHdrTitle, smallHdrComment);
-  extractLevel(kTinyDecoration, tinyHdrTitle, tinyHdrComment);
+  extractLevel(kHugeDecoration, "$(\n####", "$( \n####", hugeHdrTitle, hugeHdrComment);
+  extractLevel(kBigDecoration, "$(\n#*#*", "$( \n#*#*", bigHdrTitle, bigHdrComment);
+  extractLevel(kSmallDecoration, "$(\n=-=-", "$( \n=-=-", smallHdrTitle, smallHdrComment);
+  extractLevel(kTinyDecoration, "$(\n-.-.", "$( \n-.-.", tinyHdrTitle, tinyHdrComment);
 
   if (errorFound) {
     io_.printRaw("  (Note that section titles may not be longer than one line.)\n");
@@ -2840,8 +2843,9 @@ std::string TexHtmlRenderer::getTexLongMath(std::span<const TokenId> mathString,
     return db_.mathTokens[static_cast<std::size_t>(mathString[idx])].tokenName;
   };
 
+  std::string fallbackTex;
   for (std::size_t pos = 0; pos < mathString.size(); ++pos) {
-    std::string tex = tokenToTex(tokAt(pos), statemNum);
+    const std::string_view tex = tokenToTexView(tokAt(pos), statemNum, fallbackTex);
     if (!htmlFlag) {
       const bool alphnew = !tex.empty() &&
                            std::isalpha(static_cast<unsigned char>(tex[0])) != 0;

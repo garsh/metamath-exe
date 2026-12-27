@@ -177,11 +177,11 @@ bool Verifier::tryFastAssignVar(StmtId substScheme,
     } else {
       const SliceRef sub = varSubst_[static_cast<std::size_t>(tok)];
       if (sub.length > 0) {
-        // Reserve first to avoid self-aliasing pointer invalidation!
-        const std::size_t cur = tokenArena_.size();
-        tokenArena_.resize(cur + sub.length);
-        const TokenId* sp = slicePtr(sub);
-        std::memcpy(tokenArena_.data() + cur, sp, sub.length * sizeof(TokenId));
+        if (sub.inMathPool) {
+          tokenArena_.appendRaw(db_.mathPool.data() + sub.offset, sub.length);
+        } else {
+          tokenArena_.appendSelf(sub.offset, sub.length);
+        }
       }
     }
   }
@@ -306,7 +306,7 @@ char Verifier::verifyProof(StmtId statemNum, bool populateStepMathStrings) {
         if (!unkHypFlag) returnFlag = 2;
       } else {
         const std::size_t off = tokenArena_.size();
-        tokenArena_.insert(tokenArena_.end(), res.begin(), res.end());
+        tokenArena_.appendRaw(res.data(), res.size());
         stepSlices_[step] = {static_cast<uint32_t>(off), static_cast<uint32_t>(res.size()),
                              false, true};
       }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "database.hpp"
+#include "flat_hash_map.hpp"
 #include "io.hpp"
 #include "parser.hpp"
 #include "unifier.hpp"
@@ -53,7 +54,7 @@ enum class UndoAction {
 
 // Immutable per-proof snapshot index shared read-only across minimize workers.
 struct PipIndex {
-  std::unordered_map<uint64_t, std::vector<long>> targetSteps;
+  FlatHashMap<uint64_t, std::vector<long>> targetSteps;
   std::vector<uint8_t> stepHasDummy;
   std::vector<long> stepSublen;
   std::vector<int32_t> stepUniqueId;
@@ -285,7 +286,7 @@ class ProofAssistant {
   uint32_t stmtMatchGen_ = 1;
   bool pfMemoEnabled_ = false;
   StmtId pfMemoStmt_ = 0;
-  std::unordered_map<uint64_t, std::vector<PfMemoEntry>> pfMemo_;
+  FlatHashMap<uint64_t, std::vector<PfMemoEntry>> pfMemo_;
 
   // Reusable scratch buffers for non-recursive replaceStatement / checkStmtMatch / proveFloating.
   MathString rsScheme_;

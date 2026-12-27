@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "flat_hash_map.hpp"
 #include "io.hpp"
 #include "str_util.hpp"
 
@@ -186,7 +187,7 @@ struct WorkingProof {
   // RPN stack holding step indices.
   std::vector<std::size_t> rpnStack;
   // Active hypothesis + local label lookup table for the current proof.
-  std::unordered_map<std::string, StmtId, StringHash, StringEq> hypAndLocMap;
+  FlatHashMap<std::string, StmtId> hypAndLocMap;
   // Local labels declared so far (for duplicate checking).
   std::vector<std::string> localLabels;
   // Compressed proof label map.
@@ -365,11 +366,11 @@ struct StmtMatchInfo {
   TokenId dummyVars = 0;       // Count of PA dummy variables declared
 
   // Fast transparent lookup maps.
-  std::unordered_map<std::string, StmtId, StringHash, StringEq> assertionLabelMap;
-  std::unordered_map<std::string, StmtId, StringHash, StringEq> allLabelMap;
+  FlatHashMap<std::string, StmtId> assertionLabelMap;
+  FlatHashMap<std::string, StmtId> allLabelMap;
   // Maps tokenName -> list of TokenIds (usually 1 element, multiple if shadowed across scopes).
   // Single-token fast path: store first TokenId in mathTokenFirst, overflow in mathTokenMulti.
-  std::unordered_map<std::string, TokenId, StringHash, StringEq> mathTokenFirst;
+  FlatHashMap<std::string, TokenId> mathTokenFirst;
   std::unordered_map<TokenId, std::vector<TokenId>> mathTokenMulti;
   std::size_t maxSymbolLen = 0;
   std::vector<uint8_t> symbolLenExists;
@@ -431,6 +432,9 @@ struct StmtMatchInfo {
 // Free helper functions from mmdata.c (matching/knapsack).
 long knapsack01(long items, const long* size, const long* worth, long maxSize,
                 std::vector<char>& itemIncluded);
+long knapsack01Into(long items, const long* size, const long* worth, long maxSize,
+                    std::vector<char>& itemIncluded,
+                    std::vector<long>& dpBuf, std::vector<uint8_t>& keepBuf);
 
 // Check whether a sequence contains element starting at 0-based index (returns 1-based pos or 0).
 template <typename T>

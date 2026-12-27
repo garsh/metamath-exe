@@ -17,6 +17,7 @@ constexpr int kMaxVersions = 9;
 }  // namespace
 
 ConsoleIO::~ConsoleIO() {
+  std::fflush(stdout);
   if (logFileOpen && logFilePtr != nullptr) {
     std::fclose(logFilePtr);
     logFilePtr = nullptr;
@@ -132,12 +133,8 @@ bool ConsoleIO::emitBuffer(std::string& buf) {
   }
 
   if (!outputToString && !commandFileSilentFlag) {
-    if (nlpos == std::string::npos) {
-      std::fwrite(buf.data(), 1, buf.size(), stdout);
-      std::fflush(stdout);
-    } else {
-      std::fwrite(buf.data(), 1, buf.size(), stdout);
-      std::fflush(stdout);
+    std::fwrite(buf.data(), 1, buf.size(), stdout);
+    if (nlpos != std::string::npos) {
       ++printedLines_;
       if (!(scrollMode && localScrollMode_)) {
         if (printedLines_ > screenHeight) {
@@ -175,6 +172,7 @@ bool ConsoleIO::printRaw(std::string_view text) {
       backFromCmdInput_;
 
   if (needScroll) {
+    std::fflush(stdout);
     runScrollPrompt(backFromCmdInput_);
     if (backFromCmdInput_) return !quitPrint;
     printedLines_ = 0;
@@ -199,6 +197,7 @@ bool ConsoleIO::print(const char* fmt, ...) {
       backFromCmdInput_;
 
   if (needScroll) {
+    std::fflush(stdout);
     runScrollPrompt(backFromCmdInput_);
     if (backFromCmdInput_) return !quitPrint;
     printedLines_ = 0;
@@ -283,12 +282,12 @@ void ConsoleIO::printLongLine(std::string_view line, std::string_view startNextL
   std::size_t cursor = 0;
   while (cursor < multiLine.size()) {
     const std::size_t nl = multiLine.find('\n', cursor);
-    std::string longLine;
+    std::string_view longLine;
     if (nl != std::string::npos) {
-      longLine = multiLine.substr(cursor, nl - cursor);
+      longLine = std::string_view(multiLine).substr(cursor, nl - cursor);
       cursor = nl + 1;
     } else {
-      longLine = multiLine.substr(cursor);
+      longLine = std::string_view(multiLine).substr(cursor);
       cursor = multiLine.size();
     }
 
@@ -366,7 +365,7 @@ void ConsoleIO::printLongLine(std::string_view line, std::string_view startNextL
         outLine.clear();
         outLine.reserve(prefix.size() + static_cast<std::size_t>(p) + 2);
         outLine += prefix;
-        outLine.append(longLine, 0, static_cast<std::size_t>(p - 1));
+        outLine.append(longLine.data(), static_cast<std::size_t>(p - 1));
         if (tildeFlag) outLine.push_back('~');
         outLine.push_back('\n');
         printRaw(outLine);
@@ -374,12 +373,12 @@ void ConsoleIO::printLongLine(std::string_view line, std::string_view startNextL
         if (longLine[static_cast<std::size_t>(p - 1)] == ' ' && !brk.empty()) {
           if (static_cast<std::size_t>(p) < longLine.size() &&
               longLine[static_cast<std::size_t>(p)] == ' ') {
-            longLine.erase(0, static_cast<std::size_t>(p + 1));
+            longLine.remove_prefix(static_cast<std::size_t>(p + 1));
           } else {
-            longLine.erase(0, static_cast<std::size_t>(p));
+            longLine.remove_prefix(static_cast<std::size_t>(p));
           }
         } else {
-          longLine.erase(0, static_cast<std::size_t>(p - 1));
+          longLine.remove_prefix(static_cast<std::size_t>(p - 1));
         }
       }
 
@@ -392,12 +391,15 @@ void ConsoleIO::printLongLine(std::string_view line, std::string_view startNextL
           const long pad = screenWidth - startLen - static_cast<long>(longLine.size());
           if (pad > 0) outLine.append(static_cast<std::size_t>(pad), ' ');
         }
-        outLine += longLine;
+        outLine.append(longLine.data(), longLine.size());
         outLine.push_back('\n');
         printRaw(outLine);
       } else {
-        longLine.push_back('\n');
-        printRaw(longLine);
+        outLine.clear();
+        outLine.reserve(longLine.size() + 1);
+        outLine.append(longLine.data(), longLine.size());
+        outLine.push_back('\n');
+        printRaw(outLine);
       }
       break;
     }
@@ -411,8 +413,8 @@ std::optional<std::string> ConsoleIO::cmdInput(std::FILE* stream, const char* as
   while (true) {
     if (ask != nullptr && !commandFileSilentFlag) {
       std::printf("%s", ask);
-      std::fflush(stdout);
     }
+    std::fflush(stdout);
 
     std::fill(buf.begin(), buf.end(), '\0');
     if (std::fgets(buf.data(), static_cast<int>(kCmdBufferSize), stream) == nullptr) {
@@ -704,7 +706,7 @@ std::string ConsoleIO::getTmpName(std::string_view filePrefix) {
 }
 
 std::optional<std::string> ConsoleIO::readFileToString(const std::string& fileName, bool verbose) {
-  std::FILE* fp = std::fopen(fileName.c_str(), "rb");
+  std::FILE* fp = std::fopen(fileName.c_str(), "r");
   if (!fp) {
     if (verbose) print("?Sorry, couldn't open the file \"%s\".\n", fileName.c_str());
     return std::nullopt;
@@ -715,14 +717,15 @@ std::optional<std::string> ConsoleIO::readFileToString(const std::string& fileNa
     return std::nullopt;
   }
   const long fileSize = std::ftell(fp);
-  std::fclose(fp);
   if (fileSize < 0) {
+    std::fclose(fp);
     if (verbose) print("?Sorry, \"%s\" doesn't seem to be a regular file.\n", fileName.c_str());
     return std::nullopt;
   }
-
-  fp = std::fopen(fileName.c_str(), "r");
-  if (!fp) bug(1512);
+  if (std::fseek(fp, 0, SEEK_SET) != 0) {
+    std::fclose(fp);
+    bug(1512);
+  }
 
   std::string content;
   content.resize(static_cast<std::size_t>(fileSize) + 2);
@@ -824,6 +827,7 @@ std::optional<std::string> ConsoleIO::readFileToString(const std::string& fileNa
 void ConsoleIO::bug(int bugNum) {
   print(MM_BUG_CHECK_FORMAT, bugNum);
   printLongLine("If you believe this is a bug in Metamath, please report it.", "", " ");
+  std::fflush(stdout);
   if (submitStack.empty()) {
     std::string ans = cmdInput1("Do you want to continue (Y/N) <N>? ");
     if (!ans.empty() && (ans[0] == 'Y' || ans[0] == 'y')) {

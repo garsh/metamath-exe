@@ -2255,7 +2255,7 @@ void Commands::writeSource(char reformatFlag, bool splitFlag, bool noVersioningF
   }
   if (reformatFlag > 0) {
     for (StmtId i = 1; i <= db_.numStatements + 1; ++i) {
-      (void)parser_.outputStatement(i, reformatFlag);
+      (void)parser_.outputStatement(i, reformatFlag, false);
     }
   }
   std::string buffer = parser_.writeSourceToBuffer();
@@ -3071,12 +3071,12 @@ void Commands::verifyMarkup(std::string_view labelMatch, bool dateCheck,
       std::unordered_set<uint64_t> seenPairs;
       for (StmtId pstmt = start; pstmt <= end; ++pstmt) {
         if (db_.statements[static_cast<std::size_t>(pstmt)].type != kStmtP) continue;
-        ProofString proof;
-        if (parser_.parseProof(pstmt) > 1) {
-          proof.push_back(kProofUnknown);
-        } else {
-          proof = db_.wrkProof.proofString;
+        ProofString proofErr;
+        const bool parseFailed = (parser_.parseProof(pstmt) > 1);
+        if (parseFailed) {
+          proofErr.push_back(kProofUnknown);
         }
+        const ProofString& proof = parseFailed ? proofErr : db_.wrkProof.proofString;
         for (StmtId s : proof) {
           if (s < 0) continue;
           if (s == 0) io_.bug(266);

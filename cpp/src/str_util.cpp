@@ -75,13 +75,84 @@ std::string edit(std::string_view sin, long control) {
   const bool screenFlag = (control & EditFlags::kScreenGraphics) != 0;
   const bool discardCR = (control & EditFlags::kDiscardCR) != 0;
 
-  // Fast path: match the exact semantics of mmvstr.c edit() without raw buffers
+  // Fast path: fold kReduceBlanks in-place and avoid extra allocation when unchanged.
+  const std::size_t n = sin.size();
+  if (reduceBlanks) {
+    std::size_t start = 0;
+    if (leadDiscard) {
+      while (start < n && isBlank(sin[start])) ++start;
+    }
+    if (!clearParity && !allDiscard && !discardCtrl && !upperCase && !bracketFlag &&
+        !quoteFlag && !lowerCase && !tabFlag && !untabFlag && !screenFlag && !discardCR) {
+      std::size_t end = n;
+      if (trailDiscard) {
+        while (end > start && isBlank(sin[end - 1])) --end;
+      }
+      if (trailDiscardLF) {
+        while (end > start && isBlankOrLF(sin[end - 1])) --end;
+      }
+      std::string out;
+      out.reserve(end - start);
+      bool prevBlank = false;
+      for (std::size_t i = start; i < end; ++i) {
+        const char c = sin[i];
+        if (c == '\0') break;
+        if (!isBlank(c)) {
+          out.push_back(c);
+          prevBlank = false;
+        } else if (!prevBlank) {
+          out.push_back(' ');
+          prevBlank = true;
+        }
+      }
+      if (trailDiscard) {
+        while (!out.empty() && isBlank(out.back())) out.pop_back();
+      }
+      if (trailDiscardLF) {
+        while (!out.empty() && isBlankOrLF(out.back())) out.pop_back();
+      }
+      return out;
+    }
+  } else if (!clearParity && !allDiscard && !discardCtrl && !bracketFlag &&
+             !quoteFlag && !lowerCase && !tabFlag && !untabFlag && !screenFlag) {
+    std::size_t start = 0;
+    if (leadDiscard) {
+      while (start < n && isBlank(sin[start])) ++start;
+    }
+    std::size_t end = n;
+    bool needsChange = false;
+    for (std::size_t i = start; i < n; ++i) {
+      const char c = sin[i];
+      if (c == '\0') {
+        end = i;
+        break;
+      }
+      if (discardCR && c == '\r') {
+        needsChange = true;
+        break;
+      }
+      if (upperCase && c >= 'a' && c <= 'z') {
+        needsChange = true;
+        break;
+      }
+    }
+    if (!needsChange) {
+      if (trailDiscard) {
+        while (end > start && isBlank(sin[end - 1])) --end;
+      }
+      if (trailDiscardLF) {
+        while (end > start && isBlankOrLF(sin[end - 1])) --end;
+      }
+      return std::string(sin.substr(start, end - start));
+    }
+  }
+
+  // General path: match the exact semantics of mmvstr.c edit() without raw buffers
   // or fixed-size overflow hazards (safe even for many tabs / clear-parity tabs).
   std::string out;
-  out.reserve(sin.size());
+  out.reserve(n);
 
   std::size_t i = 0;
-  const std::size_t n = sin.size();
   if (leadDiscard) {
     while (i < n && isBlank(sin[i])) ++i;
   }
@@ -136,19 +207,19 @@ std::string edit(std::string_view sin, long control) {
   }
 
   if (reduceBlanks) {
-    std::string reduced;
-    reduced.reserve(out.size());
+    std::size_t w = 0;
     bool prevBlank = false;
-    for (char c : out) {
+    for (std::size_t r = 0; r < out.size(); ++r) {
+      const char c = out[r];
       if (!isBlank(c)) {
-        reduced.push_back(c);
+        out[w++] = c;
         prevBlank = false;
       } else if (!prevBlank) {
-        reduced.push_back(' ');
+        out[w++] = ' ';
         prevBlank = true;
       }
     }
-    out = std::move(reduced);
+    out.resize(w);
   }
 
   // O(n) multi-line untab (matches mmvstr.c semantics including clear-parity '\211' -> '\t')

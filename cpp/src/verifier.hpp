@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -10,6 +12,74 @@
 #include "parser.hpp"
 
 namespace mm {
+
+// Uninitialized contiguous POD buffer to avoid std::vector::resize zero-fill
+// immediately before memcpy in Verifier::tryFastAssignVar.
+template <typename T>
+class PodBuffer {
+ public:
+  PodBuffer() = default;
+  ~PodBuffer() { std::free(data_); }
+  PodBuffer(const PodBuffer&) = delete;
+  PodBuffer& operator=(const PodBuffer&) = delete;
+  PodBuffer(PodBuffer&& o) noexcept : data_(o.data_), size_(o.size_), cap_(o.cap_) {
+    o.data_ = nullptr;
+    o.size_ = 0;
+    o.cap_ = 0;
+  }
+  PodBuffer& operator=(PodBuffer&& o) noexcept {
+    if (this != &o) {
+      std::free(data_);
+      data_ = o.data_;
+      size_ = o.size_;
+      cap_ = o.cap_;
+      o.data_ = nullptr;
+      o.size_ = 0;
+      o.cap_ = 0;
+    }
+    return *this;
+  }
+
+  T* data() noexcept { return data_; }
+  const T* data() const noexcept { return data_; }
+  std::size_t size() const noexcept { return size_; }
+  std::size_t capacity() const noexcept { return cap_; }
+  void clear() noexcept { size_ = 0; }
+
+  void reserve(std::size_t need) {
+    if (need <= cap_) return;
+    std::size_t newCap = cap_ ? cap_ * 2 : 256;
+    if (newCap < need) newCap = need;
+    T* p = static_cast<T*>(std::realloc(data_, newCap * sizeof(T)));
+    if (!p) std::abort();
+    data_ = p;
+    cap_ = newCap;
+  }
+
+  void push_back(T v) {
+    if (size_ == cap_) reserve(size_ + 1);
+    data_[size_++] = v;
+  }
+
+  void appendRaw(const T* src, std::size_t n) {
+    if (n == 0) return;
+    reserve(size_ + n);
+    std::memcpy(data_ + size_, src, n * sizeof(T));
+    size_ += n;
+  }
+
+  void appendSelf(std::size_t off, std::size_t n) {
+    if (n == 0) return;
+    reserve(size_ + n);
+    std::memcpy(data_ + size_, data_ + off, n * sizeof(T));
+    size_ += n;
+  }
+
+ private:
+  T* data_ = nullptr;
+  std::size_t size_ = 0;
+  std::size_t cap_ = 0;
+};
 
 // Info captured for SHOW PROOF /DETAILED_STEP (replaces struct getStep_struct).
 struct GetStepInfo {
@@ -93,7 +163,7 @@ class Verifier {
   ConsoleIO& io_;
 
   // Reusable per-proof scratch memory (zero heap allocations across set.mm!).
-  std::vector<TokenId> tokenArena_;
+  PodBuffer<TokenId> tokenArena_;
   std::vector<SliceRef> stepSlices_;
   std::vector<SliceRef> varSubst_;
   std::vector<uint32_t> varMark_;
