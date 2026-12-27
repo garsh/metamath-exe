@@ -1,10 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "database.hpp"
@@ -47,6 +50,24 @@ enum class UndoAction {
   GetSize,
   GetStatus,
 };
+
+// Immutable per-proof snapshot index shared read-only across minimize workers.
+struct PipIndex {
+  std::unordered_map<uint64_t, std::vector<long>> targetSteps;
+  std::vector<uint8_t> stepHasDummy;
+  std::vector<long> stepSublen;
+  std::vector<int32_t> stepUniqueId;
+  std::vector<std::span<const TokenId>> uniqueTarget;
+  std::vector<TokenId> uniqueFirstCon;
+  std::vector<TokenId> uniqueSecondCon;
+  std::vector<TokenId> uniqueLastCon;
+  std::vector<uint64_t> uniqueConstMask;
+  std::vector<std::vector<long>> stepsByFirstCon;
+  std::vector<long> stepsByVarFirst;
+  std::vector<long> prevSameTarget;
+};
+
+struct MinimizeWorker;
 
 // Metamath Proof Assistant (modernized from src/mmpfas.h and src/mmpfas.c).
 class ProofAssistant {
@@ -127,6 +148,15 @@ class ProofAssistant {
   // Returns true when the in-progress proof was modified.
   bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag);
 
+  // Proof-in-progress index and syntax-only ProveFloating memoization controls.
+  void invalidatePipIndex();
+  void ensurePipIndex();
+  void setProveFloatMemo(bool enabled, StmtId stmt);
+
+  // Read-only speculative check (used by MinimizeWorker threads).
+  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum);
+  std::unique_ptr<MinimizeWorker> makeMinimizeWorker() const;
+
   // Initialize pip.source[step] and pip.target of its hypotheses using new dummy variables.
   void initStep(long step);
 
@@ -201,6 +231,21 @@ class ProofAssistant {
   std::function<std::string(StmtId)> getMathboxUserFn;
 
  private:
+  friend struct MinimizeWorker;
+
+  struct PfMemoEntry {
+    MathString key;
+    ProofString proof;
+    bool found = false;
+  };
+
+  const ProofInProgress& activePip() const noexcept { return pipView_ ? *pipView_ : pip; }
+  bool findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
+                        long& outStep, long& outSublen, ProofString& outNewSub);
+  char quickMatchWithMeta(const Database::StmtMatchInfo& info, StmtId trialStmt,
+                          std::span<const TokenId> mString,
+                          TokenId mFirst, TokenId mSecond, TokenId mLast,
+                          uint64_t mMask) const;
   bool lacksDummyVarMapping(StmtId stmtNum) const noexcept;
   void mapReqVarsToDummyVars(StmtId stmtNum, long numVars);
   void applyDummyMap(MathString& tokens) const;
@@ -218,6 +263,7 @@ class ProofAssistant {
   long pfDepth_ = 0;
   long pfTrials_ = 0;
   bool pfMaxDepthExceeded_ = false;
+  bool pfSawMathbox_ = false;
 
   // Generation-stamped scratch markers to avoid O(|mathTokens|) clears and DB mutation.
   mutable std::vector<uint32_t> qmfMark_;
@@ -227,6 +273,52 @@ class ProofAssistant {
 
   // Reused by checkStmtMatch for dummy-variable remaps.
   MathString schemeBuf_;
+
+  // Per-PA dummy variable map (avoids mutating db_.mathTokens[v].tmp).
+  std::vector<TokenId> varDummyMap_;
+
+  // Cached proof-in-progress lookup index and syntax-only ProveFloating memo.
+  std::shared_ptr<const PipIndex> pipIdx_;
+  bool pipIndexValid_ = false;
+  std::vector<uint32_t> stmtMatchStamp_;
+  std::vector<char> stmtMatchVal_;
+  uint32_t stmtMatchGen_ = 1;
+  bool pfMemoEnabled_ = false;
+  StmtId pfMemoStmt_ = 0;
+  std::unordered_map<uint64_t, std::vector<PfMemoEntry>> pfMemo_;
+
+  // Reusable scratch buffers for non-recursive replaceStatement / checkStmtMatch / proveFloating.
+  MathString rsScheme_;
+  std::vector<MathString> rsHypList_;
+  std::vector<long> rsHypSortMap_;
+  std::vector<ProofString> rsHypProofs_;
+  std::vector<UnifyState> rsHypState_;
+  std::vector<uint8_t> rsHypReEntry_;
+  std::vector<long> rsHypStep_;
+  std::vector<MathString> rsHypSubst_;
+  std::vector<uint8_t> rsHasFloat_;
+  std::vector<uint8_t> rsTryLater_;
+  UnifyState rsState_;
+  UnifyState checkState_;
+  std::deque<UnifyState> pfStates_;
+
+  // Worker-only isolation fields for parallel screenCandidate.
+  const ProofInProgress* pipView_ = nullptr;
+  bool isMinimizeWorker_ = false;
+  bool workerNeedsFallback_ = false;
+};
+
+// Isolated worker owning quiet ConsoleIO, worker Unifier, and worker ProofAssistant.
+struct MinimizeWorker {
+  ConsoleIO io;
+  Unifier unifier;
+  ProofAssistant pa;
+
+  explicit MinimizeWorker(const ProofAssistant& parent);
+  void syncFrom(const ProofAssistant& parent);
+  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum) {
+    return pa.screenCandidate(repStatemNum, prvStatemNum);
+  }
 };
 
 }  // namespace mm

@@ -1,8 +1,11 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "cli.hpp"
@@ -2225,6 +2228,12 @@ class Session {
     std::vector<uint8_t> traceTrialFlags;
     std::vector<StmtId> dummyUnproved;
 
+    pa_.setProveFloatMemo(true, proveStmt);
+    struct MemoGuard {
+      ProofAssistant& pa;
+      ~MemoGuard() { pa.setProveFloatMemo(false, 0); }
+    } memoGuard{pa_};
+
     io_.print("Bytes refer to compressed proof size, steps to uncompressed length.\n");
 
     auto verifyTrialDisjoint = [&](const std::string& compProof) -> bool {
@@ -2258,25 +2267,128 @@ class Session {
         forwardLen = static_cast<long>(pa_.pip.proof.size());
         forwardCompLen = oldCompLen;
         pa_.pip = saveOrig;
+        pa_.invalidatePipIndex();
       }
 
       ProofInProgress saveRevert = pa_.pip;
       oldCompLen = origCompLen;
 
-      for (StmtId k = forwFlag ? 1 : (proveStmt - 1);
-           forwFlag ? (k < proveStmt) : (k > 0);
-           k += (forwFlag ? 1 : -1)) {
-        if (!mathboxFlag && k >= tex_.mathboxStmt && k < thisMathboxStart) continue;
+      const unsigned int hw = std::thread::hardware_concurrency();
+      const std::size_t numWorkers = hw > 0 ? static_cast<std::size_t>(hw) : 1;
+      const bool useParallel =
+          hasWild && !mayGrow && numWorkers > 1 && pa_.pip.proof.size() >= 64;
+      std::vector<std::unique_ptr<MinimizeWorker>> workers;
+      bool workersSynced = false;
+      if (useParallel) {
+        workers.resize(numWorkers);
+        db_.ensureAssertionIndex();
+        unifier_.ensureConstAndBracketCaches();
+        unifier_.ensureBracketClass();
+      }
+      constexpr std::size_t kBatchSize = 256;
+      std::vector<StmtId> batch;
+      if (useParallel) batch.reserve(kBatchSize);
+
+      auto isEligible = [&](StmtId k, char& outType) -> bool {
+        if (!mathboxFlag && k >= tex_.mathboxStmt && k < thisMathboxStart) return false;
         const char t = db_.statements[static_cast<std::size_t>(k)].type;
-        if (t != kStmtP && t != kStmtA) continue;
+        if (t != kStmtP && t != kStmtA) return false;
         const std::string& kLbl = stmtLabel(k);
-        if (!matchAll && !db_.matchesLabelList(kLbl, cli_.fullArg[1])) continue;
-        if (exceptPos && db_.matchesLabelList(kLbl, cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)])) {
-          continue;
+        if (!matchAll && !db_.matchesLabelList(kLbl, cli_.fullArg[1])) return false;
+        if (exceptPos &&
+            db_.matchesLabelList(kLbl, cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)])) {
+          return false;
         }
-        if (!forbidList.empty() && db_.matchesLabelList(kLbl, forbidList)) continue;
-        if (!overrideFlag && db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) continue;
-        if (prntStatus == 0) prntStatus = 1;
+        if (!forbidList.empty() && db_.matchesLabelList(kLbl, forbidList)) return false;
+        if (!overrideFlag && db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) return false;
+        outType = t;
+        return true;
+      };
+
+      const StmtId kStart = forwFlag ? 1 : (proveStmt - 1);
+      const StmtId kEnd = forwFlag ? proveStmt : 0;
+      const StmtId kStep = forwFlag ? 1 : -1;
+      auto inRange = [&](StmtId k) noexcept {
+        return forwFlag ? (k < kEnd) : (k > kEnd);
+      };
+
+      for (StmtId k = kStart; inRange(k);) {
+        char t = 0;
+        if (useParallel && pa_.pip.proof.size() >= 64) {
+          batch.clear();
+          StmtId scanK = k;
+          while (inRange(scanK) && batch.size() < kBatchSize) {
+            char tmpT = 0;
+            if (isEligible(scanK, tmpT)) batch.push_back(scanK);
+            scanK += kStep;
+          }
+          if (batch.empty()) break;
+          if (prntStatus == 0) prntStatus = 1;
+
+          if (batch.size() >= 8) {
+            db_.ensureAssertionIndex();
+            const long needDummies = db_.maxAssertionReqVars() + pa_.pipDummyVars;
+            if (needDummies > db_.dummyVars) {
+              pa_.declareDummyVars(static_cast<TokenId>(needDummies - db_.dummyVars));
+              workersSynced = false;
+            }
+            unifier_.ensureConstAndBracketCaches();
+            unifier_.ensureBracketClass();
+            pa_.ensurePipIndex();
+            if (!workersSynced) {
+              for (std::size_t wi = 0; wi < numWorkers; ++wi) {
+                if (!workers[wi]) {
+                  workers[wi] = pa_.makeMinimizeWorker();
+                } else {
+                  workers[wi]->syncFrom(pa_);
+                }
+              }
+              workersSynced = true;
+            }
+
+            std::atomic<int> nextIdx{0};
+            std::atomic<int> earliestHit{static_cast<int>(batch.size())};
+            const std::size_t nW = std::min(numWorkers, batch.size());
+            std::vector<std::thread> threads;
+            threads.reserve(nW);
+            for (std::size_t wi = 0; wi < nW; ++wi) {
+              threads.emplace_back([&, wi]() {
+                MinimizeWorker& w = *workers[wi];
+                for (;;) {
+                  const int idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                  if (idx >= earliestHit.load(std::memory_order_acquire)) return;
+                  const StmtId cand = batch[static_cast<std::size_t>(idx)];
+                  if (w.screenCandidate(cand, proveStmt)) {
+                    int cur = earliestHit.load(std::memory_order_relaxed);
+                    while (idx < cur &&
+                           !earliestHit.compare_exchange_weak(
+                               cur, idx, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    }
+                    return;
+                  }
+                }
+              });
+            }
+            for (std::thread& th : threads) th.join();
+
+            const int hit = earliestHit.load(std::memory_order_acquire);
+            if (hit >= static_cast<int>(batch.size())) {
+              k = scanK;
+              continue;
+            }
+            k = batch[static_cast<std::size_t>(hit)];
+          } else {
+            k = batch[0];
+          }
+          isEligible(k, t);
+        } else {
+          if (!isEligible(k, t)) {
+            k += kStep;
+            continue;
+          }
+          if (prntStatus == 0) prntStatus = 1;
+        }
+        const std::string& kLbl = stmtLabel(k);
 
         const long m = static_cast<long>(pa_.pip.proof.size());
         // MAY_GROW can replace a subproof with different steps of the same
@@ -2286,11 +2398,17 @@ class Session {
         if (mayGrow) beforePf = pa_.pip.proof;
         const bool changed = pa_.minimizeProof(k, proveStmt, mayGrow);
         const long n = static_cast<long>(pa_.pip.proof.size());
-        if (!changed || (mayGrow && pa_.pip.proof == beforePf)) continue;
+        if (!changed || (mayGrow && pa_.pip.proof == beforePf)) {
+          k += kStep;
+          continue;
+        }
 
         if (!forbidList.empty() && t == kStmtP) {
           if (cmds_.traceProof(k, false, false, forbidList, "", true, false) != 0) {
             pa_.pip = saveRevert;
+            pa_.invalidatePipIndex();
+            workersSynced = false;
+            k += kStep;
             continue;
           }
         }
@@ -2321,6 +2439,9 @@ class Session {
         }
         if (!okAxioms) {
           pa_.pip = saveRevert;
+          pa_.invalidatePipIndex();
+          workersSynced = false;
+          k += kStep;
           continue;
         }
 
@@ -2338,12 +2459,18 @@ class Session {
                         oldCompLen, newCompLen);
             }
             pa_.pip = saveRevert;
+            pa_.invalidatePipIndex();
+            workersSynced = false;
+            k += kStep;
             continue;
           }
         }
 
         if (hasReqDv && !verifyTrialDisjoint(newComp)) {
           pa_.pip = saveRevert;
+          pa_.invalidatePipIndex();
+          workersSynced = false;
+          k += kStep;
           continue;
         }
 
@@ -2385,6 +2512,8 @@ class Session {
         prntStatus = 2;
         pa_.proofChangedFlag = true;
         saveRevert = pa_.pip;
+        workersSynced = false;
+        k += kStep;
       }
 
       if (pa_.proofChangedFlag && pass == 2) {
@@ -2399,6 +2528,7 @@ class Session {
           io_.print("The backward scan results were used.\n");
         } else {
           pa_.pip = save1stPass;
+          pa_.invalidatePipIndex();
           io_.print("The forward scan results were used.\n");
         }
       }

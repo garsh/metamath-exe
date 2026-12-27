@@ -2,14 +2,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "compress.hpp"
 #include "database.hpp"
 #include "fatal.hpp"
 #include "io.hpp"
 #include "parser.hpp"
+#include "proof_asst.hpp"
 #include "str_util.hpp"
 #include "unifier.hpp"
+#include "verifier.hpp"
 
 using namespace mm;
 
@@ -225,6 +229,114 @@ bool test_unifier_basic() {
   return true;
 }
 
+bool test_assert_index_and_memo() {
+  Database db;
+  ConsoleIO io;
+  Parser parser(db, io);
+  Verifier verifier(db, parser, io);
+  Unifier unifier(db, io);
+  ProofAssistant pa(db, parser, verifier, unifier, io);
+
+  db.sourceBuf =
+      "$c |- ( -> ) wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "wi $a wff ( p -> q ) $. "
+      "ax-1 $a |- ( p -> ( q -> p ) ) $. "
+      "th $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. \n";
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  bool minSubstZero = false;
+  parser.parseStatements(minSubstZero);
+
+  db.ensureAssertionIndex();
+  const TokenId wff = db.mathTokenFirst["wff"];
+  const TokenId vd = db.mathTokenFirst["|-"];
+  const StmtId wi = db.lookupLabel("wi");
+  const StmtId ax1 = db.lookupLabel("ax-1");
+  const StmtId th = db.lookupLabel("th");
+  CHECK(db.syntaxByFirstCon()[static_cast<std::size_t>(wff)] == std::vector<StmtId>({wi}));
+  CHECK(db.assertByFirstCon()[static_cast<std::size_t>(vd)] == std::vector<StmtId>({ax1, th}));
+
+  const MathString target = {wff, db.mathTokenFirst["("], db.mathTokenFirst["p"],
+                             db.mathTokenFirst["->"], db.mathTokenFirst["p"],
+                             db.mathTokenFirst[")"]};
+  pa.setProveFloatMemo(true, th);
+  const ProofString pf1 = pa.proveFloating(target, th, 0, 0, false, 2, true);
+  CHECK(!pf1.empty() && pf1.back() == wi);
+  ProofString pf2 = pa.proveFloating(target, th, 0, 0, false, 2, true);
+  CHECK(pf1 == pf2);
+  pf2[0] = -1;
+  const ProofString pf3 = pa.proveFloating(target, th, 0, 0, false, 2, true);
+  CHECK(pf1 == pf3);
+  return true;
+}
+
+bool test_parallel_minimize_worker_parity() {
+  Database db;
+  ConsoleIO io;
+  io.outputToString = true;
+  Parser parser(db, io);
+  Verifier verifier(db, parser, io);
+  Unifier unifier(db, io);
+  ProofAssistant pa(db, parser, verifier, unifier, io);
+
+  db.sourceBuf =
+      "$c |- ( -> ) wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "wi $a wff ( p -> q ) $. "
+      "ax-1 $a |- ( p -> ( q -> p ) ) $. "
+      "lem $p wff ( p -> p ) $= wp wp wi $. "
+      "th0 $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. "
+      "th1 $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. "
+      "th2 $p |- ( p -> ( ( p -> p ) -> p ) ) $= wp wp wp wi ax-1 $. \n";
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  bool minSubstZero = false;
+  parser.parseStatements(minSubstZero);
+
+  db.ensureAssertionIndex();
+  const long needDummies = db.maxAssertionReqVars() + pa.pipDummyVars;
+  if (needDummies > db.dummyVars) {
+    pa.declareDummyVars(static_cast<TokenId>(needDummies - db.dummyVars));
+  }
+  unifier.ensureConstAndBracketCaches();
+  unifier.ensureBracketClass();
+
+  const StmtId goal = db.lookupLabel("th2");
+  db.proveStatement = goal;
+  CHECK(parser.parseProof(goal) == 0);
+  pa.initProofStruct(db.wrkProof.proofString, goal);
+  pa.ensurePipIndex();
+
+  const std::vector<StmtId> cands = {
+      db.lookupLabel("ax-1"), db.lookupLabel("lem"),
+      db.lookupLabel("th0"), db.lookupLabel("th1")};
+  std::vector<std::unique_ptr<MinimizeWorker>> workers;
+  workers.reserve(cands.size());
+  for (std::size_t i = 0; i < cands.size(); ++i) {
+    workers.push_back(pa.makeMinimizeWorker());
+  }
+  std::vector<bool> results(cands.size(), false);
+  std::vector<std::thread> threads;
+  for (std::size_t i = 0; i < cands.size(); ++i) {
+    threads.emplace_back([&, i]() {
+      results[i] = workers[i]->screenCandidate(cands[i], goal);
+    });
+  }
+  for (std::thread& th : threads) th.join();
+
+  for (std::size_t i = 0; i < cands.size(); ++i) {
+    const bool want = pa.minimizeProof(cands[i], goal, false);
+    CHECK(results[i] == want);
+    if (want) break;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -237,6 +349,8 @@ int main() {
   runTest(test_str_util_wildcard_and_dates, "str_util::wildcard_and_dates");
   runTest(test_compress_roundtrip, "compress::roundtrip");
   runTest(test_unifier_basic, "unifier::basic");
+  runTest(test_assert_index_and_memo, "pa::assert_index_and_memo");
+  runTest(test_parallel_minimize_worker_parity, "pa::parallel_minimize_worker_parity");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

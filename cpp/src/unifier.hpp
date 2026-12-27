@@ -20,14 +20,18 @@ struct HentyEntry {
 struct UnifyState {
   std::vector<TokenId> unkVars;
   long schemeAUnkVarsLen = 0;
+  bool aHasUnk = false;
+  bool bHasUnk = false;
   long stackTop = -1;
 
   std::vector<TokenId> stackUnkVar;
   std::vector<long> stackUnkVarStart;
   std::vector<long> stackUnkVarLen;
 
-  std::vector<std::vector<long>> stackSaveUnkVarStart;
-  std::vector<std::vector<long>> stackSaveUnkVarLen;
+  // Flattened nUnk x nUnk save matrices (row st starts at st * saveStride).
+  std::vector<long> stackSaveUnkVarStart;
+  std::vector<long> stackSaveUnkVarLen;
+  std::size_t saveStride = 0;
   std::vector<MathString> stackSaveSchemeA;
   std::vector<MathString> stackSaveSchemeB;
 
@@ -45,12 +49,15 @@ struct UnifyState {
   void clear() {
     unkVars.clear();
     schemeAUnkVarsLen = 0;
+    aHasUnk = false;
+    bHasUnk = false;
     stackTop = -1;
     stackUnkVar.clear();
     stackUnkVarStart.clear();
     stackUnkVarLen.clear();
     stackSaveUnkVarStart.clear();
     stackSaveUnkVarLen.clear();
+    saveStride = 0;
     stackSaveSchemeA.clear();
     stackSaveSchemeB.clear();
     unifiedScheme.clear();
@@ -65,8 +72,13 @@ struct UnifyState {
 class Unifier {
  public:
   Unifier(Database& db, ConsoleIO& io) : db_(db), io_(io) {}
+  // Build a worker unifier copying read-only caches from parent with isolated scratch buffers.
+  Unifier(const Unifier& parent, ConsoleIO& io);
+  void syncReadOnlyCachesFrom(const Unifier& parent);
 
   void resetDatabaseCache();
+  void ensureConstAndBracketCaches();
+  void ensureBracketClass();
 
   // Substitutes bindings from state into trialScheme.
   MathString makeSubstUnif(bool& newVarFlag, std::span<const TokenId> trialScheme,
@@ -96,9 +108,10 @@ class Unifier {
   bool hentyFilter = true;
 
  private:
-  void ensureConstAndBracketCaches();
-  void ensureBracketClass();
   bool hasBracketMismatch(std::span<const TokenId> m);
+  void applySubstUnif(MathString& target, const MathString& substitution,
+                      TokenId substToken, long delta, UnifyState& state,
+                      bool adjustP, std::size_t& p);
   void hentyNormalize(const UnifyState& state, HentyEntry& out) const;
   bool hentyMatch(const UnifyState& state, const HentyEntry& entry) const noexcept;
 
@@ -112,6 +125,14 @@ class Unifier {
 
   bool bracketMatchInit_ = false;
   bool bracketMatchOn_ = true;
+
+  // Reusable scratch buffers to avoid per-call heap allocations.
+  std::vector<int32_t> stackPos_;
+  mutable std::vector<long> tokSlot_;
+  MathString schABuf_;
+  MathString schBBuf_;
+  MathString substBuf_;
+  MathString tmpBuf_;
 
   // bracketClass_[token] is a small opcode for the bracket-matching heuristic.
   // Rebuilt when the math-token table grows (dummy variables).

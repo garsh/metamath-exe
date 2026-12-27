@@ -5,6 +5,25 @@
 
 namespace mm {
 
+Unifier::Unifier(const Unifier& parent, ConsoleIO& io)
+    : db_(parent.db_),
+      io_(io) {
+  syncReadOnlyCachesFrom(parent);
+}
+
+void Unifier::syncReadOnlyCachesFrom(const Unifier& parent) {
+  minSubstLen = parent.minSubstLen;
+  userMaxUnifTrials = parent.userMaxUnifTrials;
+  hentyFilter = parent.hentyFilter;
+  constCacheInit_ = parent.constCacheInit_;
+  firstConst_ = parent.firstConst_;
+  lastConst_ = parent.lastConst_;
+  oneConst_ = parent.oneConst_;
+  bracketMatchInit_ = parent.bracketMatchInit_;
+  bracketMatchOn_ = parent.bracketMatchOn_;
+  bracketClass_ = parent.bracketClass_;
+}
+
 void Unifier::resetDatabaseCache() {
   constCacheInit_ = false;
   firstConst_.clear();
@@ -64,28 +83,79 @@ void Unifier::ensureBracketClass() {
 }
 
 bool Unifier::hasBracketMismatch(std::span<const TokenId> m) {
-  ensureBracketClass();
+  if (bracketClass_.size() < db_.mathTokens.size()) {
+    ensureBracketClass();
+  }
   const auto& cls = bracketClass_;
+  const std::size_t clsSize = cls.size();
+  if (m.size() == 1) {
+    const TokenId tok = m[0];
+    return tok >= 0 && static_cast<std::size_t>(tok) < clsSize &&
+           cls[static_cast<std::size_t>(tok)] != 0;
+  }
   long pCount = 0, bCount = 0, kCount = 0, tCount = 0, uCount = 0;
-  bool pBad = false, bBad = false, kBad = false, tBad = false, uBad = false;
   for (TokenId tok : m) {
-    if (tok < 0 || static_cast<std::size_t>(tok) >= cls.size()) continue;
-    switch (cls[static_cast<std::size_t>(tok)]) {
+    if (tok < 0 || static_cast<std::size_t>(tok) >= clsSize) continue;
+    const uint8_t c = cls[static_cast<std::size_t>(tok)];
+    if (c == 0) continue;
+    switch (c) {
       case kBrOpenParen: ++pCount; break;
-      case kBrCloseParen: if (--pCount < 0) pBad = true; break;
+      case kBrCloseParen: if (--pCount < 0) return true; break;
       case kBrOpenBrace: ++bCount; break;
-      case kBrCloseBrace: if (--bCount < 0) bBad = true; break;
+      case kBrCloseBrace: if (--bCount < 0) return true; break;
       case kBrOpenBracket: ++kCount; break;
-      case kBrCloseBracket: if (--kCount < 0) kBad = true; break;
+      case kBrCloseBracket: if (--kCount < 0) return true; break;
       case kBrOpenAngle: ++tCount; break;
-      case kBrCloseAngle: if (--tCount < 0) tBad = true; break;
+      case kBrCloseAngle: if (--tCount < 0) return true; break;
       case kBrOpenUnder: ++uCount; break;
-      case kBrCloseUnder: if (--uCount < 0) uBad = true; break;
+      case kBrCloseUnder: if (--uCount < 0) return true; break;
       default: break;
     }
   }
-  return pBad || pCount != 0 || bBad || bCount != 0 || kBad || kCount != 0 ||
-         tBad || tCount != 0 || uBad || uCount != 0;
+  return pCount != 0 || bCount != 0 || kCount != 0 || tCount != 0 || uCount != 0;
+}
+
+void Unifier::applySubstUnif(MathString& target, const MathString& substitution,
+                             TokenId substToken, long delta, UnifyState& state,
+                             bool adjustP, std::size_t& p) {
+  std::size_t count = 0;
+  for (TokenId t : target) {
+    if (t == substToken) ++count;
+  }
+  if (count == 0) return;
+
+  tmpBuf_.clear();
+  const std::size_t need = static_cast<std::size_t>(
+      static_cast<long>(target.size()) + static_cast<long>(count) * delta);
+  if (tmpBuf_.capacity() < need) tmpBuf_.reserve(need);
+
+  long curP = static_cast<long>(p);
+  const long stackTop = state.stackTop;
+  for (TokenId t : target) {
+    if (t == substToken) {
+      if (adjustP) {
+        const long k0 = static_cast<long>(tmpBuf_.size());
+        if (k0 <= curP) {
+          if (k0 < curP) {
+            for (long i = 0; i <= stackTop; ++i) {
+              const std::size_t ui = static_cast<std::size_t>(i);
+              if (k0 < state.stackUnkVarStart[ui]) {
+                state.stackUnkVarStart[ui] += delta;
+              } else if (k0 < state.stackUnkVarStart[ui] + state.stackUnkVarLen[ui]) {
+                state.stackUnkVarLen[ui] += delta;
+              }
+            }
+          }
+          curP += delta;
+        }
+      }
+      tmpBuf_.insert(tmpBuf_.end(), substitution.begin(), substitution.end());
+    } else {
+      tmpBuf_.push_back(t);
+    }
+  }
+  if (adjustP) p = static_cast<std::size_t>(curP);
+  target.swap(tmpBuf_);
 }
 
 void Unifier::ensureConstAndBracketCaches() {
@@ -133,22 +203,25 @@ MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> tri
                                   const UnifyState& state) const {
   const long stackTop = state.stackTop;
   const TokenId unkThreshold = db_.numMathTokens;
+  const std::size_t nToks = db_.mathTokens.size();
   newVarFlag = false;
 
-  std::vector<long> tokSlot(db_.mathTokens.size(), -1);
+  if (tokSlot_.size() < nToks) {
+    tokSlot_.assign(nToks, -1);
+  }
   for (long i = 0; i <= stackTop; ++i) {
-    tokSlot[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = i;
+    tokSlot_[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = i;
   }
 
   MathString result;
   result.reserve(trialScheme.size() + 8);
   for (TokenId tok : trialScheme) {
-    if (tok < 0 || static_cast<std::size_t>(tok) >= db_.mathTokens.size()) continue;
+    if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) continue;
     if (db_.mathTokens[static_cast<std::size_t>(tok)].tokenType == kTokCon ||
         tok <= unkThreshold) {
       result.push_back(tok);
     } else {
-      const long slot = tokSlot[static_cast<std::size_t>(tok)];
+      const long slot = tokSlot_[static_cast<std::size_t>(tok)];
       if (slot != -1) {
         const std::size_t start = static_cast<std::size_t>(state.stackUnkVarStart[static_cast<std::size_t>(slot)]);
         const std::size_t len = static_cast<std::size_t>(state.stackUnkVarLen[static_cast<std::size_t>(slot)]);
@@ -160,6 +233,9 @@ MathString Unifier::makeSubstUnif(bool& newVarFlag, std::span<const TokenId> tri
         result.push_back(tok);
       }
     }
+  }
+  for (long i = 0; i <= stackTop; ++i) {
+    tokSlot_[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = -1;
   }
   return result;
 }
@@ -185,22 +261,40 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
     return 0;
   }
 
+  const std::size_t nToks = db_.mathTokens.size();
   ensureConstAndBracketCaches();
+  if (bracketMatchOn_ && bracketClass_.size() < nToks) {
+    ensureBracketClass();
+  }
 
-  MathString schA;
-  MathString schB;
-  MathString substitution;
+  MathString& schA = schABuf_;
+  MathString& schB = schBBuf_;
+  MathString& substitution = substBuf_;
+  schA.clear();
+  schB.clear();
+  substitution.clear();
   std::size_t p = 0;
   bool timeoutAbort = false;
 
   // Fast O(1) lookup from TokenId -> stack position (-1 if not stacked).
-  std::vector<int32_t> stackPos(db_.mathTokens.size(), -1);
+  if (stackPos_.size() < nToks) {
+    stackPos_.assign(nToks, -1);
+  }
+  auto& stackPos = stackPos_;
+  struct StackPosGuard {
+    std::vector<int32_t>& sp;
+    UnifyState& st;
+    ~StackPosGuard() {
+      for (long i = 0; i <= st.stackTop; ++i) {
+        sp[static_cast<std::size_t>(st.stackUnkVar[static_cast<std::size_t>(i)])] = -1;
+      }
+    }
+  } stackPosGuard{stackPos, state};
 
   if (!reEntry) {
     state.clear();
     state.unkVars.reserve(schemeA.size() + schemeB.size());
     // First-seen order must match the previous linear scan.
-    const std::size_t nToks = db_.mathTokens.size();
     if (unkMark_.size() < nToks) {
       unkMark_.assign(nToks, 0);
       unkMarkGen_ = 1;
@@ -222,14 +316,18 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
     for (TokenId t : schemeB) addUnk(t);
 
     const std::size_t nUnk = state.unkVars.size();
+    state.aHasUnk = (state.schemeAUnkVarsLen > 0);
+    state.bHasUnk = (static_cast<long>(nUnk) > state.schemeAUnkVarsLen);
     state.stackTop = -1;
-    state.stackUnkVar.assign(nUnk, 0);
-    state.stackUnkVarStart.assign(nUnk, 0);
-    state.stackUnkVarLen.assign(nUnk, 0);
-    state.stackSaveUnkVarStart.assign(nUnk, std::vector<long>(nUnk, 0));
-    state.stackSaveUnkVarLen.assign(nUnk, std::vector<long>(nUnk, 0));
-    state.stackSaveSchemeA.resize(nUnk);
-    state.stackSaveSchemeB.resize(nUnk);
+    state.stackUnkVar.resize(nUnk);
+    state.stackUnkVarStart.resize(nUnk);
+    state.stackUnkVarLen.resize(nUnk);
+    state.saveStride = nUnk;
+    const std::size_t matNeed = nUnk * nUnk;
+    state.stackSaveUnkVarStart.resize(matNeed);
+    state.stackSaveUnkVarLen.resize(matNeed);
+    if (state.aHasUnk) state.stackSaveSchemeA.resize(nUnk);
+    if (state.bHasUnk) state.stackSaveSchemeB.resize(nUnk);
 
     schA.assign(schemeA.begin(), schemeA.end());
     schA.push_back(sep);
@@ -238,6 +336,14 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
   } else {
     for (long i = 0; i <= state.stackTop; ++i) {
       stackPos[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = static_cast<int32_t>(i);
+    }
+    if (!state.aHasUnk) {
+      schA.assign(schemeA.begin(), schemeA.end());
+      schA.push_back(sep);
+    }
+    if (!state.bHasUnk) {
+      schB.assign(schemeB.begin(), schemeB.end());
+      schB.push_back(sep);
     }
     goto backtrack;
   }
@@ -293,12 +399,11 @@ scan:
       stackPos[static_cast<std::size_t>(substToken)] = static_cast<int32_t>(st);
       state.stackUnkVarStart[st] = static_cast<long>(p);
       state.stackUnkVarLen[st] = minSubstLen;
-      for (std::size_t i = 0; i <= st; ++i) {
-        state.stackSaveUnkVarStart[st][i] = state.stackUnkVarStart[i];
-        state.stackSaveUnkVarLen[st][i] = state.stackUnkVarLen[i];
-      }
-      state.stackSaveSchemeA[st] = schA;
-      state.stackSaveSchemeB[st] = schB;
+      const std::size_t row = st * state.saveStride;
+      std::copy_n(state.stackUnkVarStart.data(), st + 1, state.stackSaveUnkVarStart.data() + row);
+      std::copy_n(state.stackUnkVarLen.data(), st + 1, state.stackSaveUnkVarLen.data() + row);
+      if (state.aHasUnk) state.stackSaveSchemeA[st] = schA;
+      if (state.bHasUnk) state.stackSaveSchemeB[st] = schB;
     }
 
     const std::size_t st = static_cast<std::size_t>(state.stackTop);
@@ -351,43 +456,8 @@ scan:
 
     // Substitute substToken -> substitution in schA and schB
     const long delta = static_cast<long>(substitution.size()) - 1;
-    auto applySubst = [&](MathString& target, bool adjustP) {
-      std::size_t outSize = target.size();
-      std::size_t count = 0;
-      for (TokenId t : target) {
-        if (t == substToken) ++count;
-      }
-      if (count == 0) return;
-      MathString next;
-      next.reserve(outSize + static_cast<std::size_t>(static_cast<long>(count) * delta));
-      long curP = static_cast<long>(p);
-      for (TokenId t : target) {
-        if (t == substToken) {
-          const long k0 = static_cast<long>(next.size());
-          if (adjustP && k0 <= curP) {
-            if (k0 < curP) {
-              for (long i = 0; i <= state.stackTop; ++i) {
-                const std::size_t ui = static_cast<std::size_t>(i);
-                if (k0 < state.stackUnkVarStart[ui]) {
-                  state.stackUnkVarStart[ui] += delta;
-                } else if (k0 < state.stackUnkVarStart[ui] + state.stackUnkVarLen[ui]) {
-                  state.stackUnkVarLen[ui] += delta;
-                }
-              }
-            }
-            curP += delta;
-          }
-          next.insert(next.end(), substitution.begin(), substitution.end());
-        } else {
-          next.push_back(t);
-        }
-      }
-      if (adjustP) p = static_cast<std::size_t>(curP);
-      target = std::move(next);
-    };
-
-    applySubst(schA, schemeAFlag);
-    applySubst(schB, !schemeAFlag);
+    if (state.aHasUnk) applySubstUnif(schA, substitution, substToken, delta, state, schemeAFlag, p);
+    if (state.bHasUnk) applySubstUnif(schB, substitution, substToken, delta, state, !schemeAFlag, p);
     ++p;
     goto scan;
   }
@@ -404,17 +474,19 @@ backtrack:
   }
   {
     const std::size_t st = static_cast<std::size_t>(state.stackTop);
-    ++state.stackSaveUnkVarLen[st][st];
-    state.stackUnkVarStart = state.stackSaveUnkVarStart[st];
-    schA = state.stackSaveSchemeA[st];
-    schB = state.stackSaveSchemeB[st];
+    const std::size_t row = st * state.saveStride;
+    ++state.stackSaveUnkVarLen[row + st];
+    std::copy_n(state.stackSaveUnkVarStart.data() + row, st + 1, state.stackUnkVarStart.data());
+    if (state.aHasUnk) schA = state.stackSaveSchemeA[st];
+    if (state.bHasUnk) schB = state.stackSaveSchemeB[st];
     p = static_cast<std::size_t>(state.stackUnkVarStart[st]);
   }
 
 switchVarToB:
   {
     const std::size_t st = static_cast<std::size_t>(state.stackTop);
-    state.stackUnkVarLen = state.stackSaveUnkVarLen[st];
+    const std::size_t row = st * state.saveStride;
+    std::copy_n(state.stackSaveUnkVarLen.data() + row, st + 1, state.stackUnkVarLen.data());
     const long vlen = state.stackUnkVarLen[st];
     const long checkIdx = static_cast<long>(p) - 1 + vlen;
 
@@ -427,7 +499,7 @@ switchVarToB:
           state.stackUnkVar[st] = schB[p];
           stackPos[static_cast<std::size_t>(schB[p])] = static_cast<int32_t>(st);
           state.stackUnkVarLen[st] = minSubstLen;
-          state.stackSaveUnkVarLen[st][st] = minSubstLen;
+          state.stackSaveUnkVarLen[row + st] = minSubstLen;
           goto switchVarToB;
         }
         --state.stackTop;

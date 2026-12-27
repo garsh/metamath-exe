@@ -59,6 +59,96 @@ void Database::clear() {
   contribNormStmt_ = 0;
   contribNorm_.clear();
   invalidateUsageIndex();
+  invalidateAssertionIndex();
+}
+
+void Database::invalidateAssertionIndex() {
+  assertIndexReady_ = false;
+  assertByFirstCon_.clear();
+  assertByVarFirst_.clear();
+  syntaxByFirstCon_.clear();
+  syntaxByVarFirst_.clear();
+  stmtMatchInfo_.clear();
+  maxAssertionReqVars_ = 0;
+}
+
+uint64_t Database::mathConstMask(std::span<const TokenId> m) const noexcept {
+  uint64_t mask = 0;
+  const std::size_t nToks = static_cast<std::size_t>(numMathTokens);
+  for (TokenId tok : m) {
+    if (tok >= 0 && static_cast<std::size_t>(tok) < nToks &&
+        mathTokens[static_cast<std::size_t>(tok)].tokenType == kTokCon) {
+      mask |= uint64_t{1} << (static_cast<uint64_t>(tok) & 63U);
+    }
+  }
+  return mask;
+}
+
+void Database::ensureAssertionIndex() {
+  if (assertIndexReady_) return;
+  const std::size_t numToks = static_cast<std::size_t>(numMathTokens);
+  assertByFirstCon_.assign(numToks, {});
+  syntaxByFirstCon_.assign(numToks, {});
+  assertByVarFirst_.clear();
+  syntaxByVarFirst_.clear();
+  stmtMatchInfo_.assign(static_cast<std::size_t>(numStatements) + 1, StmtMatchInfo{});
+  long maxReqVars = 0;
+
+  auto isCon = [&](TokenId tok) noexcept {
+    return tok >= 0 && static_cast<std::size_t>(tok) < numToks &&
+           mathTokens[static_cast<std::size_t>(tok)].tokenType == kTokCon;
+  };
+
+  for (StmtId stmt = 1; stmt <= numStatements; ++stmt) {
+    const std::size_t uStmt = static_cast<std::size_t>(stmt);
+    const char t = statements[uStmt].type;
+    if (t != kStmtA && t != kStmtP) continue;
+    const auto ms = mathSpan(stmt);
+    if (ms.empty()) continue;
+
+    bool hasEHyp = false;
+    bool lacksDummy = statements[uStmt].hasVarWithoutHyp;
+    for (StmtId h : reqHypSpan(stmt)) {
+      if (h < 1 || h > numStatements) {
+        lacksDummy = true;
+        continue;
+      }
+      const Statement& hs = statements[static_cast<std::size_t>(h)];
+      if (hs.hasVarWithoutHyp) lacksDummy = true;
+      if (hs.type == kStmtE) hasEHyp = true;
+    }
+
+    TokenId fCon = -1, sCon = -1, lCon = -1;
+    if (isCon(ms.front())) {
+      fCon = ms.front();
+      if (ms.size() > 1 && isCon(ms[1])) sCon = ms[1];
+    }
+    if (isCon(ms.back())) lCon = ms.back();
+
+    const uint16_t minLen = static_cast<uint16_t>(std::min<std::size_t>(ms.size(), 65535));
+    stmtMatchInfo_[uStmt] = StmtMatchInfo{
+        .constMask = mathConstMask(ms),
+        .firstCon = fCon,
+        .secondCon = sCon,
+        .lastCon = lCon,
+        .minLen = minLen,
+        .lacksDummyMap = lacksDummy,
+        .hasEHyps = hasEHyp,
+    };
+
+    const long rv = static_cast<long>(reqVarSpan(stmt).size());
+    if (rv > maxReqVars) maxReqVars = rv;
+
+    if (fCon >= 0) {
+      assertByFirstCon_[static_cast<std::size_t>(fCon)].push_back(stmt);
+      if (!hasEHyp) syntaxByFirstCon_[static_cast<std::size_t>(fCon)].push_back(stmt);
+    } else {
+      assertByVarFirst_.push_back(stmt);
+      if (!hasEHyp) syntaxByVarFirst_.push_back(stmt);
+    }
+  }
+  maxAssertionReqVars_ = maxReqVars;
+  assertIndexReady_ = true;
 }
 
 void Database::resetMarkupCache() {
@@ -69,6 +159,7 @@ void Database::resetMarkupCache() {
 }
 
 void Database::setMathString(StmtId stmt, std::span<const TokenId> tokens) {
+  if (assertIndexReady_) invalidateAssertionIndex();
   Statement& s = statements[static_cast<std::size_t>(stmt)];
   s.mathOffset = static_cast<uint32_t>(mathPool.size());
   s.mathLen = static_cast<uint32_t>(tokens.size());

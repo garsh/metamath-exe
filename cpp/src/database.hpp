@@ -298,6 +298,29 @@ class Database {
   std::string getContrib(StmtId stmtNum, char mode, ConsoleIO& io);
   void getProofDate(StmtId stmtNum, std::string& date1, std::string& date2) const;
 
+// Compact pointer-free precomputed matching metadata per statement.
+struct StmtMatchInfo {
+  uint64_t constMask = 0;
+  TokenId firstCon = -1;   // -1 if not a constant
+  TokenId secondCon = -1;  // -1 if not both firstCon and token[1] constants
+  TokenId lastCon = -1;    // -1 if not a constant
+  uint16_t minLen = 0;
+  bool lacksDummyMap = false;
+  bool hasEHyps = false;
+};
+
+  // Assertion index & compact StmtMatchInfo cache for Proof Assistant lookups.
+  void invalidateAssertionIndex();
+  void ensureAssertionIndex();
+  bool assertIndexReady() const noexcept { return assertIndexReady_; }
+  const std::vector<std::vector<StmtId>>& assertByFirstCon() const noexcept { return assertByFirstCon_; }
+  const std::vector<StmtId>& assertByVarFirst() const noexcept { return assertByVarFirst_; }
+  const std::vector<std::vector<StmtId>>& syntaxByFirstCon() const noexcept { return syntaxByFirstCon_; }
+  const std::vector<StmtId>& syntaxByVarFirst() const noexcept { return syntaxByVarFirst_; }
+  const std::vector<StmtMatchInfo>& stmtMatchInfo() const noexcept { return stmtMatchInfo_; }
+  long maxAssertionReqVars() const noexcept { return maxAssertionReqVars_; }
+  uint64_t mathConstMask(std::span<const TokenId> m) const noexcept;
+
   // show-usage reference cache. Drop it when a stored proof changes.
   void invalidateUsageIndex() {
     usageDirect_.clear();
@@ -394,6 +417,15 @@ class Database {
   // references stmt, in ascending order. Built once per read database.
   std::vector<std::vector<StmtId>> usageDirect_;
   bool usageIndexReady_ = false;
+
+  // Leading-constant assertion/syntax index and StmtMatchInfo table.
+  bool assertIndexReady_ = false;
+  std::vector<std::vector<StmtId>> assertByFirstCon_;
+  std::vector<StmtId> assertByVarFirst_;
+  std::vector<std::vector<StmtId>> syntaxByFirstCon_;
+  std::vector<StmtId> syntaxByVarFirst_;
+  std::vector<StmtMatchInfo> stmtMatchInfo_;
+  long maxAssertionReqVars_ = 0;
 };
 
 // Free helper functions from mmdata.c (matching/knapsack).
