@@ -60,6 +60,28 @@ class SyntheticTests(unittest.TestCase):
 
 
 class RunPerfUnitTests(unittest.TestCase):
+    def test_long_suite_is_standalone_and_has_areacirc(self) -> None:
+        self.assertIn("pa_minimize_areacirc", run_perf.BENCHMARK_BY_NAME)
+        long_specs = run_perf.select_benchmarks("long")
+        self.assertEqual([s.name for s in long_specs], ["pa_minimize_areacirc"])
+        full_names = {s.name for s in run_perf.select_benchmarks("full")}
+        self.assertNotIn("pa_minimize_areacirc", full_names)
+        spec = run_perf.BENCHMARK_BY_NAME["pa_minimize_areacirc"]
+        self.assertEqual(spec.timeout_s, run_perf.LONG_DEFAULT_TIMEOUT_S)
+        self.assertEqual(spec.expect_files, ("out.mm",))
+
+    def test_resolve_run_settings_and_timeout(self) -> None:
+        self.assertEqual(run_perf.resolve_run_settings("standard", None, None), (3, 1))
+        self.assertEqual(run_perf.resolve_run_settings("long", None, None), (1, 0))
+        self.assertEqual(run_perf.resolve_run_settings("long", 2, 1), (2, 1))
+        self.assertEqual(run_perf.resolve_run_settings("standard", 5, 0), (5, 0))
+
+        default_spec = run_perf.BENCHMARK_BY_NAME["parse_synth"]
+        long_spec = run_perf.BENCHMARK_BY_NAME["pa_minimize_areacirc"]
+        self.assertEqual(run_perf.resolve_timeout(default_spec, None), run_perf.DEFAULT_TIMEOUT_S)
+        self.assertEqual(run_perf.resolve_timeout(long_spec, None), run_perf.LONG_DEFAULT_TIMEOUT_S)
+        self.assertEqual(run_perf.resolve_timeout(long_spec, 42.0), 42.0)
+
     def test_parse_binary_spec_with_label(self) -> None:
         spec = run_perf.parse_binary_spec(f"ref={sys.executable} -S")
         self.assertEqual(spec.label, "ref")

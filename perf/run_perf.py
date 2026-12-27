@@ -48,8 +48,15 @@ HTML_SET_LABELS = (
     "wi", "wceq", "ax-1", "ax-mp", "df-bi", "id", "a1i", "mp2", "alrimiv", "2p2e4",
 )
 
-SUITE_ORDER = ("core", "quick", "standard", "full")
+SUITE_ORDER = ("core", "quick", "standard", "full", "long")
 CATEGORIES = ("parse", "verify", "markup", "query", "compress", "write", "pa", "html")
+
+DEFAULT_RUNS = 3
+DEFAULT_WARMUP = 1
+DEFAULT_TIMEOUT_S = 120.0
+LONG_DEFAULT_RUNS = 1
+LONG_DEFAULT_WARMUP = 0
+LONG_DEFAULT_TIMEOUT_S = 3600.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,6 +69,7 @@ class BenchmarkSpec:
     description: str
     expect_substrings: Tuple[str, ...] = ()
     expect_files: Tuple[str, ...] = ()
+    timeout_s: Optional[float] = None
 
 
 def _html_cmds(labels: Sequence[str]) -> str:
@@ -320,6 +328,32 @@ BENCHMARKS: Tuple[BenchmarkSpec, ...] = (
         commands="prove sqrt2irr\nminimize_with *\n_exit_pa\n",
         description="Proof Assistant minimize_with * on sqrt2irr (set.mm)",
         expect_substrings=("Scanning forward through statements...", "Exiting the Proof Assistant"),
+    ),
+    # --- long: standalone multi-minute real-world stress tests ---
+    BenchmarkSpec(
+        name="pa_minimize_areacirc",
+        category="pa",
+        suites=("long",),
+        db="set.mm",
+        commands=(
+            "prove areacirc\n"
+            "minimize */allow */no_new ax-*\n"
+            "save new /compressed\n"
+            "write source out.mm /rewrap\n"
+            "quit\n"
+        ),
+        description=(
+            "Minimize areacirc (/allow * /no_new ax-*), save compressed, "
+            "and rewrap set.mm"
+        ),
+        expect_substrings=(
+            "Scanning forward through statements...",
+            "has been saved internally.",
+            "source statement(s) were written.",
+            "Exiting the Proof Assistant",
+        ),
+        expect_files=("out.mm",),
+        timeout_s=LONG_DEFAULT_TIMEOUT_S,
     ),
 )
 
@@ -818,6 +852,27 @@ def select_benchmarks(
     return selected
 
 
+def resolve_run_settings(
+    suite: str,
+    runs: Optional[int],
+    warmup: Optional[int],
+) -> Tuple[int, int]:
+    default_runs = LONG_DEFAULT_RUNS if suite == "long" else DEFAULT_RUNS
+    default_warmup = LONG_DEFAULT_WARMUP if suite == "long" else DEFAULT_WARMUP
+    return (
+        default_runs if runs is None else runs,
+        default_warmup if warmup is None else warmup,
+    )
+
+
+def resolve_timeout(spec: BenchmarkSpec, cli_timeout: Optional[float]) -> float:
+    if cli_timeout is not None:
+        return cli_timeout
+    if spec.timeout_s is not None:
+        return spec.timeout_s
+    return DEFAULT_TIMEOUT_S
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run performance benchmarks for metamath and compare against clones.",
@@ -838,7 +893,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--suite",
         choices=SUITE_ORDER,
         default="standard",
-        help="Benchmark suite to run (default: standard).",
+        help="Benchmark suite to run (default: standard; 'long' is standalone).",
     )
     parser.add_argument(
         "--category",
@@ -854,20 +909,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runs",
         type=int,
-        default=3,
-        help="Measured iterations per benchmark (default: 3).",
+        default=None,
+        help="Measured iterations per benchmark (default: 3; 1 for --suite long).",
     )
     parser.add_argument(
         "--warmup",
         type=int,
-        default=1,
-        help="Warmup iterations per benchmark (default: 1).",
+        default=None,
+        help="Warmup iterations per benchmark (default: 1; 0 for --suite long).",
     )
     parser.add_argument(
         "--timeout",
         type=float,
-        default=120.0,
-        help="Per-invocation timeout in seconds (default: 120).",
+        default=None,
+        help="Per-invocation timeout in seconds (default: 120, or benchmark-specific timeout such as 3600 for --suite long).",
     )
     parser.add_argument(
         "--db-dir",
@@ -969,11 +1024,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _ = synth_cache
         return 0
 
-    if args.runs < 1:
+    runs, warmup = resolve_run_settings(args.suite, args.runs, args.warmup)
+    if runs < 1:
         print("error: --runs must be >= 1", file=sys.stderr)
         return 2
-    if args.warmup < 0:
+    if warmup < 0:
         print("error: --warmup must be >= 0", file=sys.stderr)
+        return 2
+    if args.timeout is not None and args.timeout <= 0:
+        print("error: --timeout must be > 0", file=sys.stderr)
         return 2
 
     raw_bins: List[str] = list(args.bins)
@@ -1030,58 +1089,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"Running {len(runnable)} benchmark(s) "
-        f"[suite={args.suite}, runs={args.runs}, warmup={args.warmup}, "
+        f"[suite={args.suite}, runs={runs}, warmup={warmup}, "
         f"binaries={', '.join(b.label for b in binaries)}]"
     )
 
     for b, db_path in runnable:
         print(f"\n[{b.name}] ({b.category}, {db_path.name})")
+        timeout_s = resolve_timeout(b, args.timeout)
         for bin_spec in binaries:
-            for w in range(args.warmup):
+            for w in range(warmup):
                 _ = run_single_invocation(
                     bin_spec,
                     b,
                     db_path,
-                    timeout=args.timeout,
+                    timeout=timeout_s,
                     relaxed=args.relaxed,
                     no_check=args.no_check,
                 )
 
         if len(binaries) >= 2 and not args.no_interleave:
-            for it in range(args.runs):
+            for it in range(runs):
                 order = binaries if it % 2 == 0 else list(reversed(binaries))
                 for bin_spec in order:
                     s = run_single_invocation(
                         bin_spec,
                         b,
                         db_path,
-                        timeout=args.timeout,
+                        timeout=timeout_s,
                         relaxed=args.relaxed,
                         no_check=args.no_check,
                     )
                     all_samples[bin_spec.label][b.name].append(s)
                     mark = "ok" if s.ok else f"FAIL:{s.reason}"
                     print(
-                        f"  run {it + 1}/{args.runs} {bin_spec.label:16s} "
+                        f"  run {it + 1}/{runs} {bin_spec.label:16s} "
                         f"wall={s.wall_s:6.3f}s cpu={s.cpu_s:6.3f}s "
                         f"rss={s.max_rss_kib / 1024.0:6.1f}MiB [{mark}]",
                         flush=True,
                     )
         else:
             for bin_spec in binaries:
-                for it in range(args.runs):
+                for it in range(runs):
                     s = run_single_invocation(
                         bin_spec,
                         b,
                         db_path,
-                        timeout=args.timeout,
+                        timeout=timeout_s,
                         relaxed=args.relaxed,
                         no_check=args.no_check,
                     )
                     all_samples[bin_spec.label][b.name].append(s)
                     mark = "ok" if s.ok else f"FAIL:{s.reason}"
                     print(
-                        f"  run {it + 1}/{args.runs} {bin_spec.label:16s} "
+                        f"  run {it + 1}/{runs} {bin_spec.label:16s} "
                         f"wall={s.wall_s:6.3f}s cpu={s.cpu_s:6.3f}s "
                         f"rss={s.max_rss_kib / 1024.0:6.1f}MiB [{mark}]",
                         flush=True,
@@ -1113,9 +1173,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "git_sha": _git_sha(),
         "config": {
             "suite": args.suite,
-            "runs": args.runs,
-            "warmup": args.warmup,
-            "timeout": args.timeout,
+            "runs": runs,
+            "warmup": warmup,
+            "timeout": (
+                args.timeout
+                if args.timeout is not None
+                else (LONG_DEFAULT_TIMEOUT_S if args.suite == "long" else DEFAULT_TIMEOUT_S)
+            ),
             "relaxed": args.relaxed,
             "no_check": args.no_check,
             "interleaved": (len(binaries) >= 2 and not args.no_interleave),

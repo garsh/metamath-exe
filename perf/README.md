@@ -63,7 +63,8 @@ named targets inside multi-binary JSON reports with `--diff report.json:base rep
 
 ## Suites
 
-Suites are cumulative:
+Suites `core`, `quick`, `standard`, and `full` are cumulative; `long` is a
+standalone multi-minute stress suite:
 
 | Suite | Count | Databases | Typical purpose |
 | --- | ---: | --- | --- |
@@ -71,6 +72,7 @@ Suites are cumulative:
 | `quick` | 15 | `core` + `ql.mm`, `nf.mm`, `iset.mm` | Fast real-world iteration loop |
 | `standard` | 23 | `quick` + `set.mm` | Default full comparison baseline |
 | `full` | 27 | `standard` + heavy stress cases | Deep profiling (`write /rewrap`, `show usage *`, `compress nf.mm`, `sqrt2irr`) |
+| `long` | 1 | `set.mm` (standalone) | Multi-minute stress test (`pa_minimize_areacirc`: `minimize */allow */no_new ax-*`, `save new /compressed`, `write source out.mm /rewrap`); defaults to `--runs 1 --warmup 0` and a `3600`s timeout |
 
 Unavailable real databases are skipped with a stderr note. Pass `--db-dir PATH`
 if your `.mm` files live outside the repository root.
