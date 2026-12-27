@@ -315,12 +315,13 @@ type Database struct {
 	usageIndexReady bool
 
 	// Assertion index by leading constant token for Proof Assistant lookup.
-	assertIndexReady bool
-	assertByFirstCon [][]StmtId
-	assertByVarFirst []StmtId
-	syntaxByFirstCon [][]StmtId
-	syntaxByVarFirst []StmtId
-	stmtMatchInfo    []StmtMatchInfo
+	assertIndexReady    bool
+	assertByFirstCon    [][]StmtId
+	assertByVarFirst    []StmtId
+	syntaxByFirstCon    [][]StmtId
+	syntaxByVarFirst    []StmtId
+	stmtMatchInfo       []StmtMatchInfo
+	maxAssertionReqVars int
 }
 
 // NewDatabase allocates and initializes an empty Database.
@@ -392,6 +393,7 @@ func (db *Database) InvalidateAssertionIndex() {
 	db.syntaxByFirstCon = nil
 	db.syntaxByVarFirst = nil
 	db.stmtMatchInfo = nil
+	db.maxAssertionReqVars = 0
 }
 
 // EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token
@@ -404,6 +406,7 @@ func (db *Database) EnsureAssertionIndex() {
 	assertByCon := make([][]StmtId, numToks)
 	syntaxByCon := make([][]StmtId, numToks)
 	matchInfo := make([]StmtMatchInfo, db.NumStatements+1)
+	maxReqVars := 0
 	var assertByVar []StmtId
 	var syntaxByVar []StmtId
 	mathToks := db.MathTokens
@@ -457,6 +460,9 @@ func (db *Database) EnsureAssertionIndex() {
 			LacksDummyMap: lacksDummy,
 			HasEHyps:      hasEHyp,
 		}
+		if rv := len(db.ReqVarSpan(stmt)); rv > maxReqVars {
+			maxReqVars = rv
+		}
 		if fCon >= 0 {
 			assertByCon[fCon] = append(assertByCon[fCon], stmt)
 			if !hasEHyp {
@@ -474,6 +480,7 @@ func (db *Database) EnsureAssertionIndex() {
 	db.syntaxByFirstCon = syntaxByCon
 	db.syntaxByVarFirst = syntaxByVar
 	db.stmtMatchInfo = matchInfo
+	db.maxAssertionReqVars = maxReqVars
 	db.assertIndexReady = true
 }
 

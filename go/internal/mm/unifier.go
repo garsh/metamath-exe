@@ -148,6 +148,25 @@ func NewUnifier(db *Database, ioCtx *ConsoleIO) *Unifier {
 	}
 }
 
+// NewWorkerUnifier clones read-only caches from parent for race-free parallel screening.
+// Caller must have called parent.ensureConstAndBracketCaches() and parent.ensureBracketClass().
+func NewWorkerUnifier(parent *Unifier, ioCtx *ConsoleIO) *Unifier {
+	return &Unifier{
+		db:                parent.db,
+		io:                ioCtx,
+		MinSubstLen:       parent.MinSubstLen,
+		UserMaxUnifTrials: parent.UserMaxUnifTrials,
+		HentyFilter:       parent.HentyFilter,
+		constCacheInit:    parent.constCacheInit,
+		firstConst:        parent.firstConst,
+		lastConst:         parent.lastConst,
+		oneConst:          parent.oneConst,
+		bracketMatchInit:  parent.bracketMatchInit,
+		bracketMatchOn:    parent.bracketMatchOn,
+		bracketClass:      parent.bracketClass,
+	}
+}
+
 func (u *Unifier) ResetDatabaseCache() {
 	u.constCacheInit = false
 	u.firstConst = nil

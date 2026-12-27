@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -2535,7 +2538,7 @@ func (s *session) handleMinimizeWith() {
 	traceTrialFlags := make([]byte, s.db.NumStatements+1)
 	var dummyUnproved []StmtId
 
-	s.pa.SetProveFloatMemo(proveStmt < s.tex.MathboxStmt, proveStmt)
+	s.pa.SetProveFloatMemo(true, proveStmt)
 	defer s.pa.SetProveFloatMemo(false, 0)
 
 	s.io.Print("Bytes refer to compressed proof size, steps to uncompressed length.\n")
@@ -2581,33 +2584,141 @@ func (s *session) handleMinimizeWith() {
 		saveRevert := s.pa.Pip.Clone()
 		oldCompLen = origCompLen
 
+		numWorkers := runtime.GOMAXPROCS(0)
+		useParallel := hasWild && !mayGrow && numWorkers > 1 && len(s.pa.Pip.Proof) >= 64
+		var workers []*ProofAssistant
+		workersSynced := false
+		if useParallel {
+			workers = make([]*ProofAssistant, numWorkers)
+			s.db.EnsureAssertionIndex()
+			s.unifier.ensureConstAndBracketCaches()
+			s.unifier.ensureBracketClass()
+		}
+		const batchSize = 256
+		var batch []StmtId
+		if useParallel {
+			batch = make([]StmtId, 0, batchSize)
+		}
+
+		isEligible := func(k StmtId) (StmtId, byte, string, bool) {
+			if !mathboxFlag && k >= s.tex.MathboxStmt && k < thisMathboxStart {
+				return k, 0, "", false
+			}
+			t := s.db.Statements[k].Type
+			if t != StmtP && t != StmtA {
+				return k, t, "", false
+			}
+			kLbl := s.stmtLabel(k)
+			if !matchAll && !s.db.MatchesLabelList(kLbl, s.cli.FullArg[1], '*', '?') {
+				return k, t, kLbl, false
+			}
+			if exceptPos != 0 && s.db.MatchesLabelList(kLbl, s.cli.FullArg[exceptPos+1], '*', '?') {
+				return k, t, kLbl, false
+			}
+			if forbidList != "" && s.db.MatchesLabelList(kLbl, forbidList, '*', '?') {
+				return k, t, kLbl, false
+			}
+			if !overrideFlag && s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
+				return k, t, kLbl, false
+			}
+			return k, t, kLbl, true
+		}
+
 		kStart, kEnd, kStep := StmtId(1), proveStmt, StmtId(1)
 		if !forwFlag {
 			kStart, kEnd, kStep = proveStmt-1, 0, -1
 		}
-		for k := kStart; (forwFlag && k < kEnd) || (!forwFlag && k > kEnd); k += kStep {
-			if !mathboxFlag && k >= s.tex.MathboxStmt && k < thisMathboxStart {
-				continue
-			}
-			t := s.db.Statements[k].Type
-			if t != StmtP && t != StmtA {
-				continue
-			}
-			kLbl := s.stmtLabel(k)
-			if !matchAll && !s.db.MatchesLabelList(kLbl, s.cli.FullArg[1], '*', '?') {
-				continue
-			}
-			if exceptPos != 0 && s.db.MatchesLabelList(kLbl, s.cli.FullArg[exceptPos+1], '*', '?') {
-				continue
-			}
-			if forbidList != "" && s.db.MatchesLabelList(kLbl, forbidList, '*', '?') {
-				continue
-			}
-			if !overrideFlag && s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
-				continue
-			}
-			if prntStatus == 0 {
-				prntStatus = 1
+		inRange := func(k StmtId) bool {
+			return (forwFlag && k < kEnd) || (!forwFlag && k > kEnd)
+		}
+		for k := kStart; inRange(k); {
+			var t byte
+			var kLbl string
+			if useParallel && len(s.pa.Pip.Proof) >= 64 {
+				batch = batch[:0]
+				scanK := k
+				for inRange(scanK) && len(batch) < batchSize {
+					if _, _, _, ok := isEligible(scanK); ok {
+						batch = append(batch, scanK)
+					}
+					scanK += kStep
+				}
+				if len(batch) == 0 {
+					break
+				}
+				if prntStatus == 0 {
+					prntStatus = 1
+				}
+				if len(batch) >= 8 {
+					s.db.EnsureAssertionIndex()
+					if TokenId(s.db.maxAssertionReqVars)+s.pa.PipDummyVars > s.db.DummyVars {
+						s.pa.DeclareDummyVars(TokenId(s.db.maxAssertionReqVars) + s.pa.PipDummyVars - s.db.DummyVars)
+						workersSynced = false
+					}
+					s.unifier.ensureConstAndBracketCaches()
+					s.unifier.ensureBracketClass()
+					s.pa.ensurePipIndex()
+					if !workersSynced {
+						for wi := 0; wi < numWorkers; wi++ {
+							if workers[wi] == nil {
+								workers[wi] = NewMinimizeWorker(s.pa)
+							} else {
+								workers[wi].SyncMinimizeWorker(s.pa)
+							}
+						}
+						workersSynced = true
+					}
+					var nextIdx atomic.Int32
+					var earliestHit atomic.Int32
+					earliestHit.Store(int32(len(batch)))
+					var wg sync.WaitGroup
+					nW := numWorkers
+					if len(batch) < nW {
+						nW = len(batch)
+					}
+					for wi := 0; wi < nW; wi++ {
+						wg.Add(1)
+						go func(w *ProofAssistant) {
+							defer wg.Done()
+							for {
+								idx := nextIdx.Add(1) - 1
+								if idx >= earliestHit.Load() {
+									return
+								}
+								cand := batch[idx]
+								if w.ScreenCandidate(cand, proveStmt) {
+									for {
+										cur := earliestHit.Load()
+										if idx >= cur || earliestHit.CompareAndSwap(cur, idx) {
+											break
+										}
+									}
+									return
+								}
+							}
+						}(workers[wi])
+					}
+					wg.Wait()
+					hit := int(earliestHit.Load())
+					if hit >= len(batch) {
+						k = scanK
+						continue
+					}
+					k = batch[hit]
+				} else {
+					k = batch[0]
+				}
+				_, t, kLbl, _ = isEligible(k)
+			} else {
+				var ok bool
+				_, t, kLbl, ok = isEligible(k)
+				if !ok {
+					k += kStep
+					continue
+				}
+				if prntStatus == 0 {
+					prntStatus = 1
+				}
 			}
 
 			m := len(s.pa.Pip.Proof)
@@ -2621,6 +2732,7 @@ func (s *session) handleMinimizeWith() {
 			changed := s.pa.MinimizeProof(k, proveStmt, mayGrow)
 			n := len(s.pa.Pip.Proof)
 			if !changed || (mayGrow && slices.Equal(s.pa.Pip.Proof, beforePf)) {
+				k += kStep
 				continue
 			}
 
@@ -2628,6 +2740,8 @@ func (s *session) handleMinimizeWith() {
 				if s.cmds.TraceProof(k, false, false, forbidList, "", true, false) != 0 {
 					s.pa.Pip = saveRevert.Clone()
 					s.pa.InvalidatePipIndex()
+					workersSynced = false
+					k += kStep
 					continue
 				}
 			}
@@ -2663,6 +2777,8 @@ func (s *session) handleMinimizeWith() {
 			if !okAxioms {
 				s.pa.Pip = saveRevert.Clone()
 				s.pa.InvalidatePipIndex()
+				workersSynced = false
+				k += kStep
 				continue
 			}
 
@@ -2681,6 +2797,8 @@ func (s *session) handleMinimizeWith() {
 					}
 					s.pa.Pip = saveRevert.Clone()
 					s.pa.InvalidatePipIndex()
+					workersSynced = false
+					k += kStep
 					continue
 				}
 			}
@@ -2688,6 +2806,8 @@ func (s *session) handleMinimizeWith() {
 			if hasReqDv && !verifyTrialDisjoint(newComp) {
 				s.pa.Pip = saveRevert.Clone()
 				s.pa.InvalidatePipIndex()
+				workersSynced = false
+				k += kStep
 				continue
 			}
 
@@ -2738,6 +2858,8 @@ func (s *session) handleMinimizeWith() {
 			prntStatus = 2
 			s.pa.ProofChangedFlag = true
 			saveRevert = s.pa.Pip.Clone()
+			workersSynced = false
+			k += kStep
 		}
 
 		if s.pa.ProofChangedFlag && pass == 2 {

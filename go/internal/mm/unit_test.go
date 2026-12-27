@@ -296,3 +296,72 @@ func TestAssertionIndexAndProveFloatMemo(t *testing.T) {
 		t.Fatalf("corrupted memo cache: %v != %v", pf3, pf1)
 	}
 }
+
+func TestParallelMinimizeWorkerParity(t *testing.T) {
+	db := NewDatabase()
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	parser := NewParser(db, ioCtx)
+	verifier := NewVerifier(db, parser, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+	pa := NewProofAssistant(db, parser, verifier, unifier, ioCtx)
+
+	db.SourceBuf = "$c |- ( -> ) wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"ax-1 $a |- ( p -> ( q -> p ) ) $. " +
+		"lem $p wff ( p -> p ) $= wp wp wi $. " +
+		"th0 $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. " +
+		"th1 $p |- ( p -> ( p -> p ) ) $= wp wp ax-1 $. " +
+		"th2 $p |- ( p -> ( ( p -> p ) -> p ) ) $= wp wp wp wi ax-1 $. \n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	minSubstZero := false
+	parser.ParseStatements(&minSubstZero)
+	db.EnsureAssertionIndex()
+	unifier.ensureConstAndBracketCaches()
+	unifier.ensureBracketClass()
+	if TokenId(db.maxAssertionReqVars)+pa.PipDummyVars > db.DummyVars {
+		pa.DeclareDummyVars(TokenId(db.maxAssertionReqVars) + pa.PipDummyVars - db.DummyVars)
+	}
+	unifier.ensureBracketClass()
+
+	goal := db.LookupLabel("th2")
+	db.ProveStatement = goal
+	if parser.ParseProof(goal) != 0 {
+		t.Fatal("ParseProof failed")
+	}
+	pa.InitProofStruct(db.WrkProof.ProofString, goal)
+	pa.ensurePipIndex()
+
+	cands := []StmtId{db.LookupLabel("ax-1"), db.LookupLabel("lem"), db.LookupLabel("th0"), db.LookupLabel("th1")}
+	workers := make([]*ProofAssistant, len(cands))
+	for i := range workers {
+		workers[i] = NewMinimizeWorker(pa)
+	}
+	done := make(chan bool, len(cands))
+	for i, c := range cands {
+		go func(worker *ProofAssistant, cand StmtId) {
+			done <- worker.ScreenCandidate(cand, goal)
+		}(workers[i], c)
+	}
+	for range cands {
+		<-done
+	}
+	w1 := workers[0]
+	// Run sequential sanity check on same candidates.
+	for _, c := range cands {
+		got := w1.ScreenCandidate(c, goal)
+		want := pa.MinimizeProof(c, goal, false)
+		if got != want {
+			t.Fatalf("cand %d: ScreenCandidate=%v, MinimizeProof=%v", c, got, want)
+		}
+		if want {
+			break
+		}
+	}
+}

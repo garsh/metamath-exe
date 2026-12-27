@@ -154,6 +154,7 @@ type ProofAssistant struct {
 	pfDepth            int
 	pfTrials           int
 	pfMaxDepthExceeded bool
+	pfSawMathbox       bool
 	qmfMark            []uint32
 	qmfGen             uint32
 	newVarMark         []uint32
@@ -188,6 +189,60 @@ type ProofAssistant struct {
 	rsState      UnifyState
 	checkState   UnifyState
 	pfStates     []UnifyState
+
+	// Worker-only isolation flags for parallel ScreenCandidate.
+	isMinimizeWorker    bool
+	workerNeedsFallback bool
+}
+
+// NewMinimizeWorker builds a worker ProofAssistant sharing read-only Database, Pip, and pipIdx
+// with parent, using isolated scratch buffers and quiet ConsoleIO for race-free speculative screening.
+func NewMinimizeWorker(parent *ProofAssistant) *ProofAssistant {
+	wio := NewConsoleIO()
+	wio.OutputToString = true
+	w := &ProofAssistant{
+		db:                parent.db,
+		unifier:           NewWorkerUnifier(parent.unifier, wio),
+		io:                wio,
+		InDiffMathboxesFn: parent.InDiffMathboxesFn,
+		GetMathboxUserFn:  parent.GetMathboxUserFn,
+		Pip:               parent.Pip,
+		pipIdx:            parent.pipIdx,
+		pipIndexValid:     parent.pipIndexValid,
+		PipDummyVars:      parent.PipDummyVars,
+		UserMaxProveFloat: parent.UserMaxProveFloat,
+		qmfGen:            1,
+		newVarGen:         1,
+		pfMemoEnabled:     parent.pfMemoEnabled,
+		pfMemoStmt:        parent.pfMemoStmt,
+		isMinimizeWorker:  true,
+	}
+	return w
+}
+
+// SyncMinimizeWorker refreshes the worker's read-only view of parent's proof snapshot and caches.
+func (w *ProofAssistant) SyncMinimizeWorker(parent *ProofAssistant) {
+	w.Pip = parent.Pip
+	w.pipIdx = parent.pipIdx
+	w.pipIndexValid = parent.pipIndexValid
+	w.PipDummyVars = parent.PipDummyVars
+	w.pfMemoEnabled = parent.pfMemoEnabled
+	w.pfMemoStmt = parent.pfMemoStmt
+	if len(w.pfMemo) > 0 {
+		clear(w.pfMemo)
+	}
+	w.unifier.MinSubstLen = parent.unifier.MinSubstLen
+	w.unifier.UserMaxUnifTrials = parent.unifier.UserMaxUnifTrials
+	w.unifier.HentyFilter = parent.unifier.HentyFilter
+	w.unifier.constCacheInit = parent.unifier.constCacheInit
+	w.unifier.firstConst = parent.unifier.firstConst
+	w.unifier.lastConst = parent.unifier.lastConst
+	w.unifier.oneConst = parent.unifier.oneConst
+	w.unifier.bracketMatchInit = parent.unifier.bracketMatchInit
+	w.unifier.bracketMatchOn = parent.unifier.bracketMatchOn
+	w.unifier.bracketClass = parent.unifier.bracketClass
+	w.workerNeedsFallback = false
+	w.io.PrintString.Reset()
 }
 
 func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
@@ -378,6 +433,10 @@ func (pa *ProofAssistant) lacksDummyVarMapping(stmtNum StmtId) bool {
 
 func (pa *ProofAssistant) mapReqVarsToDummyVars(stmtNum StmtId, numVars int) {
 	if TokenId(numVars)+pa.PipDummyVars > pa.db.DummyVars {
+		if pa.isMinimizeWorker {
+			pa.workerNeedsFallback = true
+			return
+		}
 		pa.DeclareDummyVars(TokenId(numVars) + pa.PipDummyVars - pa.db.DummyVars)
 	}
 	nToks := len(pa.db.MathTokens)
@@ -1347,6 +1406,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 	if pa.pfDepth == 0 {
 		pa.pfTrials = 0
 		pa.pfMaxDepthExceeded = false
+		pa.pfSawMathbox = false
 	} else {
 		pa.pfTrials++
 	}
@@ -1396,7 +1456,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		}
 	}
 	storeMemo := func(res ProofString) ProofString {
-		if useMemo && !pa.pfMaxDepthExceeded && pa.pfTrials <= pa.UserMaxProveFloat {
+		if useMemo && !pa.pfSawMathbox && !pa.pfMaxDepthExceeded && pa.pfTrials <= pa.UserMaxProveFloat {
 			if pa.pfMemo == nil {
 				pa.pfMemo = make(map[uint64][]pfMemoEntry, 1024)
 			}
@@ -1630,7 +1690,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 				proof = append(proof, hp...)
 			}
 
-			if pa.db.GetMarkupFlag(stmt, MarkupUsageDiscouraged) {
+			if !pa.isMinimizeWorker && pa.db.GetMarkupFlag(stmt, MarkupUsageDiscouraged) {
 				switch overrideFlag {
 				case 0:
 					pa.io.Bug(1869)
@@ -1643,6 +1703,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 				}
 			}
 			if mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(stmt, pa.db.ProveStatement) {
+				pa.pfSawMathbox = true
 				mboxUser := ""
 				if pa.GetMathboxUserFn != nil {
 					mboxUser = pa.GetMathboxUserFn(stmt)
@@ -1812,6 +1873,138 @@ func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, 
 	return 1
 }
 
+// findMinimizeStep scans candidate steps for repStatemNum and returns the first
+// valid replacement step (step >= 0) without mutating Pip.
+func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) (int, int, ProofString) {
+	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
+	minReplLen := 1 + len(pa.db.ReqHypSpan(repStatemNum))
+	repFirst := repInfo.FirstCon
+	repSecond := repInfo.SecondCon
+	repLast := repInfo.LastCon
+	repMask := repInfo.ConstMask
+	repMinLen := int(repInfo.MinLen)
+	minSubstPositive := pa.unifier.MinSubstLen > 0
+	repFirstIsCon := repFirst >= 0
+
+	plen := len(pa.Pip.Proof)
+	pa.ensurePipIndex()
+	idx := pa.pipIdx
+	numUnique := len(idx.uniqueTarget)
+	if len(pa.stmtMatchStamp) < numUnique {
+		pa.stmtMatchStamp = make([]uint32, numUnique)
+		pa.stmtMatchVal = make([]byte, numUnique)
+	}
+	pa.stmtMatchGen++
+	if pa.stmtMatchGen == 0 {
+		clear(pa.stmtMatchStamp)
+		pa.stmtMatchGen = 1
+	}
+	gen := pa.stmtMatchGen
+	stamp := pa.stmtMatchStamp
+	cachedVal := pa.stmtMatchVal
+
+	var conSteps, varSteps []int
+	if repFirstIsCon {
+		conSteps = idx.stepsByFirstCon[repFirst]
+		varSteps = idx.stepsByVarFirst
+	}
+	ci, vi := 0, 0
+	scanStep := plen - 1
+	for {
+		var step int
+		if repFirstIsCon {
+			if vi >= len(varSteps) {
+				if ci >= len(conSteps) {
+					break
+				}
+				step = conSteps[ci]
+				ci++
+			} else if ci >= len(conSteps) {
+				step = varSteps[vi]
+				vi++
+			} else if conSteps[ci] > varSteps[vi] {
+				step = conSteps[ci]
+				ci++
+			} else {
+				step = varSteps[vi]
+				vi++
+			}
+		} else {
+			if scanStep < 0 {
+				break
+			}
+			step = scanStep
+			scanStep--
+			if idx.stepHasDummy[step] {
+				continue
+			}
+		}
+
+		sublen := idx.stepSublen[step]
+		if !allowGrowthFlag && sublen <= minReplLen {
+			continue
+		}
+
+		uid := idx.stepUniqueId[step]
+		var match byte
+		if uid >= 0 && len(pa.Pip.User[step]) == 0 {
+			if stamp[uid] == gen {
+				match = cachedVal[uid]
+			} else {
+				uf := idx.uniqueFirstCon[uid]
+				us := idx.uniqueSecondCon[uid]
+				ul := idx.uniqueLastCon[uid]
+				if (uf >= 0 && repFirst >= 0 && uf != repFirst) ||
+					(us >= 0 && repSecond >= 0 && us != repSecond) ||
+					(ul >= 0 && repLast >= 0 && ul != repLast) ||
+					(minSubstPositive && len(idx.uniqueTarget[uid]) < repMinLen) ||
+					(repMask&^idx.uniqueConstMask[uid]) != 0 {
+					match = 0
+				} else {
+					match = pa.CheckStmtMatch(repStatemNum, step)
+				}
+				stamp[uid] = gen
+				cachedVal[uid] = match
+			}
+		} else {
+			match = pa.CheckStmtMatch(repStatemNum, step)
+		}
+		if match == 0 {
+			continue
+		}
+		var newSub ProofString
+		if pa.Pip.Proof[step] != repStatemNum || !allowGrowthFlag {
+			newSub = pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
+		}
+		if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+			return step, sublen, nil
+		}
+		if len(newSub) == 0 || slices.Contains(newSub, ProofUnknown) {
+			continue
+		}
+		if sublen > len(newSub) || allowGrowthFlag {
+			return step, sublen, newSub
+		}
+	}
+	return -1, 0, nil
+}
+
+// ScreenCandidate performs a read-only speculative check for repStatemNum in worker mode.
+// It returns true if repStatemNum can shorten the proof or would emit a diagnostic.
+func (pa *ProofAssistant) ScreenCandidate(repStatemNum, prvStatemNum StmtId) bool {
+	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
+		return false
+	}
+	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
+	if repInfo.MinLen == 0 || repInfo.LacksDummyMap {
+		return false
+	}
+	pa.workerNeedsFallback = false
+	pa.io.PrintString.Reset()
+	step, _, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, false)
+	return step >= 0 && (len(newSub) > 0 || pa.workerNeedsFallback || pa.io.PrintString.Len() > 0)
+}
+
 // MinimizeProof tries to shorten the in-progress proof by replacing subproofs
 // with repStatemNum. It reports whether the proof was modified.
 func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) bool {
@@ -1827,129 +2020,24 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 	if allowGrowthFlag {
 		startingPlen = len(pa.Pip.Proof)
 	}
-	minReplLen := 1 + len(pa.db.ReqHypSpan(repStatemNum))
-	repFirst := repInfo.FirstCon
-	repSecond := repInfo.SecondCon
-	repLast := repInfo.LastCon
-	repMask := repInfo.ConstMask
-	repMinLen := int(repInfo.MinLen)
-	minSubstPositive := pa.unifier.MinSubstLen > 0
-	repFirstIsCon := repFirst >= 0
 	changed := false
 	for {
 		plen := len(pa.Pip.Proof)
-		pa.ensurePipIndex()
-		idx := pa.pipIdx
-		numUnique := len(idx.uniqueTarget)
-		if len(pa.stmtMatchStamp) < numUnique {
-			pa.stmtMatchStamp = make([]uint32, numUnique)
-			pa.stmtMatchVal = make([]byte, numUnique)
-		}
-		pa.stmtMatchGen++
-		if pa.stmtMatchGen == 0 {
-			clear(pa.stmtMatchStamp)
-			pa.stmtMatchGen = 1
-		}
-		gen := pa.stmtMatchGen
-		stamp := pa.stmtMatchStamp
-		cachedVal := pa.stmtMatchVal
-
-		var conSteps, varSteps []int
-		if repFirstIsCon {
-			conSteps = idx.stepsByFirstCon[repFirst]
-			varSteps = idx.stepsByVarFirst
-		}
-		ci, vi := 0, 0
-		scanStep := plen - 1
-		foundFlag := false
-		for {
-			var step int
-			if repFirstIsCon {
-				if vi >= len(varSteps) {
-					if ci >= len(conSteps) {
-						break
-					}
-					step = conSteps[ci]
-					ci++
-				} else if ci >= len(conSteps) {
-					step = varSteps[vi]
-					vi++
-				} else if conSteps[ci] > varSteps[vi] {
-					step = conSteps[ci]
-					ci++
-				} else {
-					step = varSteps[vi]
-					vi++
-				}
-			} else {
-				if scanStep < 0 {
-					break
-				}
-				step = scanStep
-				scanStep--
-				if idx.stepHasDummy[step] {
-					continue
-				}
-			}
-
-			sublen := idx.stepSublen[step]
-			if !allowGrowthFlag && sublen <= minReplLen {
-				continue
-			}
-
-			uid := idx.stepUniqueId[step]
-			var match byte
-			if uid >= 0 && len(pa.Pip.User[step]) == 0 {
-				if stamp[uid] == gen {
-					match = cachedVal[uid]
-				} else {
-					uf := idx.uniqueFirstCon[uid]
-					us := idx.uniqueSecondCon[uid]
-					ul := idx.uniqueLastCon[uid]
-					if (uf >= 0 && repFirst >= 0 && uf != repFirst) ||
-						(us >= 0 && repSecond >= 0 && us != repSecond) ||
-						(ul >= 0 && repLast >= 0 && ul != repLast) ||
-						(minSubstPositive && len(idx.uniqueTarget[uid]) < repMinLen) ||
-						(repMask&^idx.uniqueConstMask[uid]) != 0 {
-						match = 0
-					} else {
-						match = pa.CheckStmtMatch(repStatemNum, step)
-					}
-					stamp[uid] = gen
-					cachedVal[uid] = match
-				}
-			} else {
-				match = pa.CheckStmtMatch(repStatemNum, step)
-			}
-			if match == 0 {
-				continue
-			}
-			var newSub ProofString
-			if pa.Pip.Proof[step] != repStatemNum || !allowGrowthFlag {
-				newSub = pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
-			}
-			if len(newSub) == 0 || slices.Contains(newSub, ProofUnknown) {
-				continue
-			}
-			if sublen > len(newSub) || allowGrowthFlag {
-				if pa.Pip.Proof[step] == ProofUnknown {
-					if !allowGrowthFlag {
-						pa.io.Bug(1831)
-					}
-				} else {
-					pa.DeleteSubProof(step)
-				}
-				insertStep := step - sublen + 1
-				pa.AddSubProof(newSub, insertStep)
-				pa.AssignKnownSteps(insertStep, len(newSub))
-				foundFlag = true
-				changed = true
-				break
-			}
-		}
-		if !foundFlag {
+		step, sublen, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
+		if step < 0 {
 			break
 		}
+		if pa.Pip.Proof[step] == ProofUnknown {
+			if !allowGrowthFlag {
+				pa.io.Bug(1831)
+			}
+		} else {
+			pa.DeleteSubProof(step)
+		}
+		insertStep := step - sublen + 1
+		pa.AddSubProof(newSub, insertStep)
+		pa.AssignKnownSteps(insertStep, len(newSub))
+		changed = true
 		if allowGrowthFlag && plen > maxGrowthFactor*startingPlen {
 			pa.io.Print("Suppressed excessive MAY_GROW growth.\n")
 			break
