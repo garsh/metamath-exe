@@ -1176,13 +1176,19 @@ func (db *Database) GetMarkupFlag(statemNum StmtId, mode byte) bool {
 	if db.commentSearched[statemNum] == 0 {
 		t := db.Statements[statemNum].Type
 		if t == StmtA || t == StmtP {
-			descr := db.GetDescription(statemNum)
-			descr = Edit(descr, EditDiscardCtrl|EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
-			if strings.Contains(descr, db.ProofDiscouragedMarkup) {
-				db.proofDiscouraged[statemNum] = 1
-			}
-			if strings.Contains(descr, db.UsageDiscouragedMarkup) {
-				db.usageDiscouraged[statemNum] = 1
+			if db.ProofDiscouragedMarkup == ProofDiscouragedMarkup &&
+				db.UsageDiscouragedMarkup == UsageDiscouragedMarkup &&
+				!strings.Contains(db.StmtMeta[statemNum].LabelSection.View(db.SourceBuf), "discouraged") {
+				// Fast zero-alloc skip: neither standard markup tag can match.
+			} else {
+				descr := db.GetDescription(statemNum)
+				descr = Edit(descr, EditDiscardCtrl|EditDiscardLeadingBlanks|EditReduceBlanks|EditDiscardTrailingBlanks)
+				if strings.Contains(descr, db.ProofDiscouragedMarkup) {
+					db.proofDiscouraged[statemNum] = 1
+				}
+				if strings.Contains(descr, db.UsageDiscouragedMarkup) {
+					db.usageDiscouraged[statemNum] = 1
+				}
 			}
 		}
 		db.commentSearched[statemNum] = 1

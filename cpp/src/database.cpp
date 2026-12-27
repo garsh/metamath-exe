@@ -662,11 +662,18 @@ bool Database::getMarkupFlag(StmtId statemNum, char mode) {
   if (!commentSearched_[idx]) {
     const char type = statements[idx].type;
     if (type == kStmtA || type == kStmtP) {
-      std::string descr = getDescription(statemNum);
-      descr = edit(descr, EditFlags::kDiscardCtrl | EditFlags::kDiscardLeadingBlanks |
-                              EditFlags::kReduceBlanks | EditFlags::kDiscardTrailingBlanks);
-      proofDiscouraged_[idx] = (descr.find(proofDiscouragedMarkup) != std::string::npos) ? 1 : 0;
-      usageDiscouraged_[idx] = (descr.find(usageDiscouragedMarkup) != std::string::npos) ? 1 : 0;
+      if (proofDiscouragedMarkup == kProofDiscouragedMarkup &&
+          usageDiscouragedMarkup == kUsageDiscouragedMarkup &&
+          stmtMeta[idx].labelSection.view(sourceBuf).find("discouraged") == std::string_view::npos) {
+        proofDiscouraged_[idx] = 0;
+        usageDiscouraged_[idx] = 0;
+      } else {
+        std::string descr = getDescription(statemNum);
+        descr = edit(descr, EditFlags::kDiscardCtrl | EditFlags::kDiscardLeadingBlanks |
+                                EditFlags::kReduceBlanks | EditFlags::kDiscardTrailingBlanks);
+        proofDiscouraged_[idx] = (descr.find(proofDiscouragedMarkup) != std::string::npos) ? 1 : 0;
+        usageDiscouraged_[idx] = (descr.find(usageDiscouragedMarkup) != std::string::npos) ? 1 : 0;
+      }
     }
     commentSearched_[idx] = 1;
   }

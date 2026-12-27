@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -2271,23 +2273,13 @@ class Session {
       }
 
       ProofInProgress saveRevert = pa_.pip;
+      std::shared_ptr<const PipIndex> saveRevertPipIdx;
       oldCompLen = origCompLen;
 
       const unsigned int hw = std::thread::hardware_concurrency();
       const std::size_t numWorkers = hw > 0 ? static_cast<std::size_t>(hw) : 1;
       const bool useParallel =
           hasWild && !mayGrow && numWorkers > 1 && pa_.pip.proof.size() >= 64;
-      std::vector<std::unique_ptr<MinimizeWorker>> workers;
-      bool workersSynced = false;
-      if (useParallel) {
-        workers.resize(numWorkers);
-        db_.ensureAssertionIndex();
-        unifier_.ensureConstAndBracketCaches();
-        unifier_.ensureBracketClass();
-      }
-      constexpr std::size_t kBatchSize = 256;
-      std::vector<StmtId> batch;
-      if (useParallel) batch.reserve(kBatchSize);
 
       auto isEligible = [&](StmtId k, char& outType) -> bool {
         if (!mathboxFlag && k >= tex_.mathboxStmt && k < thisMathboxStart) return false;
@@ -2312,20 +2304,148 @@ class Session {
         return forwFlag ? (k < kEnd) : (k > kEnd);
       };
 
+      // Pre-collect eligible candidates for the pass when running in parallel.
+      std::vector<StmtId> eligible;
+      std::size_t eligPos = 0;
+      std::vector<std::unique_ptr<MinimizeWorker>> workers;
+      std::vector<ProofAssistant::MinimizeHit> workerHits;
+      bool workersSynced = false;
+
+      // Persistent thread pool (keeps glibc tcache hot across hits and batches).
+      struct MinPool {
+        std::vector<std::thread> threads;
+        std::mutex mu;
+        std::condition_variable cvStart;
+        std::condition_variable cvDone;
+        uint64_t epoch = 0;
+        std::size_t doneCount = 0;
+        std::size_t activeWorkers = 0;
+        bool stop = false;
+        const std::vector<StmtId>* cands = nullptr;
+        std::size_t startIdx = 0;
+        StmtId targetStmt = 0;
+        std::atomic<std::size_t> nextIdx{0};
+        std::atomic<std::size_t> earliestHit{0};
+        std::atomic<std::size_t> hitWorker{0};
+        std::vector<std::unique_ptr<MinimizeWorker>>* workers = nullptr;
+        std::vector<ProofAssistant::MinimizeHit>* hits = nullptr;
+
+        ~MinPool() {
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++epoch;
+          }
+          cvStart.notify_all();
+          for (std::thread& th : threads) {
+            if (th.joinable()) th.join();
+          }
+        }
+
+        void start(std::size_t nW) {
+          threads.reserve(nW);
+          for (std::size_t wi = 0; wi < nW; ++wi) {
+            threads.emplace_back([this, wi]() {
+              uint64_t myEpoch = 0;
+              for (;;) {
+                std::unique_lock<std::mutex> lk(mu);
+                cvStart.wait(lk, [&]() { return epoch != myEpoch; });
+                myEpoch = epoch;
+                if (stop) return;
+                if (wi >= activeWorkers) {
+                  continue;
+                }
+                const auto& candVec = *cands;
+                const std::size_t total = candVec.size();
+                const StmtId tgt = targetStmt;
+                MinimizeWorker& w = *(*workers)[wi];
+                ProofAssistant::MinimizeHit& myHit = (*hits)[wi];
+                lk.unlock();
+
+                for (;;) {
+                  const std::size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                  if (idx >= total || idx >= earliestHit.load(std::memory_order_acquire)) break;
+                  const StmtId cand = candVec[idx];
+                  ProofAssistant::MinimizeHit localHit;
+                  if (w.screenCandidate(cand, tgt, &localHit)) {
+                    std::size_t cur = earliestHit.load(std::memory_order_relaxed);
+                    while (idx < cur &&
+                           !earliestHit.compare_exchange_weak(
+                               cur, idx, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    }
+                    if (idx == earliestHit.load(std::memory_order_acquire)) {
+                      // Store hit safely under mutex so winning worker preserves it.
+                      std::lock_guard<std::mutex> hlk(mu);
+                      if (idx == earliestHit.load(std::memory_order_relaxed)) {
+                        myHit = std::move(localHit);
+                        hitWorker.store(wi, std::memory_order_relaxed);
+                      }
+                    }
+                    break;
+                  }
+                }
+
+                {
+                  std::lock_guard<std::mutex> dlk(mu);
+                  if (++doneCount == activeWorkers) {
+                    cvDone.notify_one();
+                  }
+                }
+              }
+            });
+          }
+        }
+
+        std::size_t run(const std::vector<StmtId>& candVec, std::size_t start, StmtId tgt,
+                        std::size_t nW, std::vector<std::unique_ptr<MinimizeWorker>>& ws,
+                        std::vector<ProofAssistant::MinimizeHit>& hs) {
+          const std::size_t total = candVec.size();
+          for (auto& h : hs) h.clear();
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            cands = &candVec;
+            startIdx = start;
+            targetStmt = tgt;
+            activeWorkers = nW;
+            doneCount = 0;
+            workers = &ws;
+            hits = &hs;
+            nextIdx.store(start, std::memory_order_relaxed);
+            earliestHit.store(total, std::memory_order_relaxed);
+            hitWorker.store(nW, std::memory_order_relaxed);
+            ++epoch;
+          }
+          cvStart.notify_all();
+          std::unique_lock<std::mutex> lk(mu);
+          cvDone.wait(lk, [&]() { return doneCount == activeWorkers; });
+          return earliestHit.load(std::memory_order_acquire);
+        }
+      };
+
+      std::unique_ptr<MinPool> pool;
+      if (useParallel) {
+        eligible.reserve(static_cast<std::size_t>(proveStmt) / 3);
+        for (StmtId sk = kStart; inRange(sk); sk += kStep) {
+          char tmpT = 0;
+          if (isEligible(sk, tmpT)) eligible.push_back(sk);
+        }
+        workers.resize(numWorkers);
+        workerHits.resize(numWorkers);
+        db_.ensureAssertionIndex();
+        unifier_.ensureConstAndBracketCaches();
+        unifier_.ensureBracketClass();
+        pool = std::make_unique<MinPool>();
+        pool->start(numWorkers);
+      }
+
       for (StmtId k = kStart; inRange(k);) {
         char t = 0;
+        ProofAssistant::MinimizeHit firstHit;
         if (useParallel && pa_.pip.proof.size() >= 64) {
-          batch.clear();
-          StmtId scanK = k;
-          while (inRange(scanK) && batch.size() < kBatchSize) {
-            char tmpT = 0;
-            if (isEligible(scanK, tmpT)) batch.push_back(scanK);
-            scanK += kStep;
-          }
-          if (batch.empty()) break;
+          if (eligPos >= eligible.size()) break;
           if (prntStatus == 0) prntStatus = 1;
-
-          if (batch.size() >= 8) {
+          const std::size_t rem = eligible.size() - eligPos;
+          if (rem >= 8) {
             db_.ensureAssertionIndex();
             const long needDummies = db_.maxAssertionReqVars() + pa_.pipDummyVars;
             if (needDummies > db_.dummyVars) {
@@ -2346,41 +2466,21 @@ class Session {
               workersSynced = true;
             }
 
-            std::atomic<int> nextIdx{0};
-            std::atomic<int> earliestHit{static_cast<int>(batch.size())};
-            const std::size_t nW = std::min(numWorkers, batch.size());
-            std::vector<std::thread> threads;
-            threads.reserve(nW);
-            for (std::size_t wi = 0; wi < nW; ++wi) {
-              threads.emplace_back([&, wi]() {
-                MinimizeWorker& w = *workers[wi];
-                for (;;) {
-                  const int idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                  if (idx >= earliestHit.load(std::memory_order_acquire)) return;
-                  const StmtId cand = batch[static_cast<std::size_t>(idx)];
-                  if (w.screenCandidate(cand, proveStmt)) {
-                    int cur = earliestHit.load(std::memory_order_relaxed);
-                    while (idx < cur &&
-                           !earliestHit.compare_exchange_weak(
-                               cur, idx, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    }
-                    return;
-                  }
-                }
-              });
+            const std::size_t nW = std::min(numWorkers, rem);
+            const std::size_t hit = pool->run(eligible, eligPos, proveStmt, nW, workers, workerHits);
+            if (hit >= eligible.size()) {
+              break;
             }
-            for (std::thread& th : threads) th.join();
-
-            const int hit = earliestHit.load(std::memory_order_acquire);
-            if (hit >= static_cast<int>(batch.size())) {
-              k = scanK;
-              continue;
+            k = eligible[hit];
+            eligPos = hit + 1;
+            const std::size_t hwIdx = pool->hitWorker.load(std::memory_order_relaxed);
+            if (hwIdx < nW && workerHits[hwIdx].valid) {
+              firstHit = std::move(workerHits[hwIdx]);
             }
-            k = batch[static_cast<std::size_t>(hit)];
           } else {
-            k = batch[0];
+            k = eligible[eligPos++];
           }
-          isEligible(k, t);
+          t = db_.statements[static_cast<std::size_t>(k)].type;
         } else {
           if (!isEligible(k, t)) {
             k += kStep;
@@ -2390,13 +2490,17 @@ class Session {
         }
         const std::string& kLbl = stmtLabel(k);
 
+        if (useParallel) {
+          saveRevertPipIdx = pa_.pipIdxSnapshot();
+        }
         const long m = static_cast<long>(pa_.pip.proof.size());
         // MAY_GROW can replace a subproof with different steps of the same
         // length, so only that path needs the before-image. The default path
         // commits a replacement only when the subproof gets shorter.
         ProofString beforePf;
         if (mayGrow) beforePf = pa_.pip.proof;
-        const bool changed = pa_.minimizeProof(k, proveStmt, mayGrow);
+        const bool changed = pa_.minimizeProof(k, proveStmt, mayGrow,
+                                               firstHit.valid ? &firstHit : nullptr);
         const long n = static_cast<long>(pa_.pip.proof.size());
         if (!changed || (mayGrow && pa_.pip.proof == beforePf)) {
           k += kStep;
@@ -2406,8 +2510,12 @@ class Session {
         if (!forbidList.empty() && t == kStmtP) {
           if (cmds_.traceProof(k, false, false, forbidList, "", true, false) != 0) {
             pa_.pip = saveRevert;
-            pa_.invalidatePipIndex();
-            workersSynced = false;
+            if (saveRevertPipIdx) {
+              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+            } else {
+              pa_.invalidatePipIndex();
+              workersSynced = false;
+            }
             k += kStep;
             continue;
           }
@@ -2439,8 +2547,12 @@ class Session {
         }
         if (!okAxioms) {
           pa_.pip = saveRevert;
-          pa_.invalidatePipIndex();
-          workersSynced = false;
+          if (saveRevertPipIdx) {
+            pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+          } else {
+            pa_.invalidatePipIndex();
+            workersSynced = false;
+          }
           k += kStep;
           continue;
         }
@@ -2459,8 +2571,12 @@ class Session {
                         oldCompLen, newCompLen);
             }
             pa_.pip = saveRevert;
-            pa_.invalidatePipIndex();
-            workersSynced = false;
+            if (saveRevertPipIdx) {
+              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+            } else {
+              pa_.invalidatePipIndex();
+              workersSynced = false;
+            }
             k += kStep;
             continue;
           }
@@ -2468,8 +2584,12 @@ class Session {
 
         if (hasReqDv && !verifyTrialDisjoint(newComp)) {
           pa_.pip = saveRevert;
-          pa_.invalidatePipIndex();
-          workersSynced = false;
+          if (saveRevertPipIdx) {
+            pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+          } else {
+            pa_.invalidatePipIndex();
+            workersSynced = false;
+          }
           k += kStep;
           continue;
         }

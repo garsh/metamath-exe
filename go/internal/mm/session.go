@@ -2582,22 +2582,20 @@ func (s *session) handleMinimizeWith() {
 		}
 
 		saveRevert := s.pa.Pip.Clone()
+		var saveRevertPipIdx *pipIndex
 		oldCompLen = origCompLen
 
 		numWorkers := runtime.GOMAXPROCS(0)
 		useParallel := hasWild && !mayGrow && numWorkers > 1 && len(s.pa.Pip.Proof) >= 64
 		var workers []*ProofAssistant
+		var workerHits []MinimizeHit
 		workersSynced := false
 		if useParallel {
 			workers = make([]*ProofAssistant, numWorkers)
+			workerHits = make([]MinimizeHit, numWorkers)
 			s.db.EnsureAssertionIndex()
 			s.unifier.ensureConstAndBracketCaches()
 			s.unifier.ensureBracketClass()
-		}
-		const batchSize = 256
-		var batch []StmtId
-		if useParallel {
-			batch = make([]StmtId, 0, batchSize)
 		}
 
 		isEligible := func(k StmtId) (StmtId, byte, string, bool) {
@@ -2631,25 +2629,31 @@ func (s *session) handleMinimizeWith() {
 		inRange := func(k StmtId) bool {
 			return (forwFlag && k < kEnd) || (!forwFlag && k > kEnd)
 		}
+
+		var eligible []StmtId
+		eligPos := 0
+		if useParallel {
+			eligible = make([]StmtId, 0, int(proveStmt)/3)
+			for sk := kStart; inRange(sk); sk += kStep {
+				if _, _, _, ok := isEligible(sk); ok {
+					eligible = append(eligible, sk)
+				}
+			}
+		}
+
 		for k := kStart; inRange(k); {
 			var t byte
 			var kLbl string
+			var firstHit MinimizeHit
 			if useParallel && len(s.pa.Pip.Proof) >= 64 {
-				batch = batch[:0]
-				scanK := k
-				for inRange(scanK) && len(batch) < batchSize {
-					if _, _, _, ok := isEligible(scanK); ok {
-						batch = append(batch, scanK)
-					}
-					scanK += kStep
-				}
-				if len(batch) == 0 {
+				if eligPos >= len(eligible) {
 					break
 				}
 				if prntStatus == 0 {
 					prntStatus = 1
 				}
-				if len(batch) >= 8 {
+				rem := len(eligible) - eligPos
+				if rem >= 8 {
 					s.db.EnsureAssertionIndex()
 					if TokenId(s.db.maxAssertionReqVars)+s.pa.PipDummyVars > s.db.DummyVars {
 						s.pa.DeclareDummyVars(TokenId(s.db.maxAssertionReqVars) + s.pa.PipDummyVars - s.db.DummyVars)
@@ -2668,47 +2672,66 @@ func (s *session) handleMinimizeWith() {
 						}
 						workersSynced = true
 					}
-					var nextIdx atomic.Int32
-					var earliestHit atomic.Int32
-					earliestHit.Store(int32(len(batch)))
-					var wg sync.WaitGroup
 					nW := numWorkers
-					if len(batch) < nW {
-						nW = len(batch)
+					if rem < nW {
+						nW = rem
 					}
 					for wi := 0; wi < nW; wi++ {
+						workerHits[wi] = MinimizeHit{}
+					}
+					var nextIdx atomic.Int32
+					nextIdx.Store(int32(eligPos))
+					var earliestHit atomic.Int32
+					earliestHit.Store(int32(len(eligible)))
+					var hitMu sync.Mutex
+					var hitWorker int
+					var wg sync.WaitGroup
+					for wi := 0; wi < nW; wi++ {
 						wg.Add(1)
-						go func(w *ProofAssistant) {
+						go func(workerIdx int, w *ProofAssistant) {
 							defer wg.Done()
 							for {
-								idx := nextIdx.Add(1) - 1
-								if idx >= earliestHit.Load() {
+								idx := int(nextIdx.Add(1) - 1)
+								if idx >= len(eligible) || idx >= int(earliestHit.Load()) {
 									return
 								}
-								cand := batch[idx]
-								if w.ScreenCandidate(cand, proveStmt) {
+								cand := eligible[idx]
+								if ok, localHit := w.ScreenCandidateHit(cand, proveStmt); ok {
 									for {
-										cur := earliestHit.Load()
-										if idx >= cur || earliestHit.CompareAndSwap(cur, idx) {
+										cur := int(earliestHit.Load())
+										if idx >= cur || earliestHit.CompareAndSwap(int32(cur), int32(idx)) {
 											break
 										}
+									}
+									if idx == int(earliestHit.Load()) {
+										hitMu.Lock()
+										if idx == int(earliestHit.Load()) {
+											workerHits[workerIdx] = localHit
+											hitWorker = workerIdx
+										}
+										hitMu.Unlock()
 									}
 									return
 								}
 							}
-						}(workers[wi])
+						}(wi, workers[wi])
 					}
 					wg.Wait()
 					hit := int(earliestHit.Load())
-					if hit >= len(batch) {
-						k = scanK
-						continue
+					if hit >= len(eligible) {
+						break
 					}
-					k = batch[hit]
+					k = eligible[hit]
+					eligPos = hit + 1
+					if workerHits[hitWorker].Valid {
+						firstHit = workerHits[hitWorker]
+					}
 				} else {
-					k = batch[0]
+					k = eligible[eligPos]
+					eligPos++
 				}
-				_, t, kLbl, _ = isEligible(k)
+				t = s.db.Statements[k].Type
+				kLbl = s.stmtLabel(k)
 			} else {
 				var ok bool
 				_, t, kLbl, ok = isEligible(k)
@@ -2721,6 +2744,9 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 
+			if useParallel {
+				saveRevertPipIdx = s.pa.PipIdxSnapshot()
+			}
 			m := len(s.pa.Pip.Proof)
 			// MAY_GROW can replace a subproof with different steps of the same
 			// length, so only that path needs the before-image. The default path
@@ -2729,18 +2755,32 @@ func (s *session) handleMinimizeWith() {
 			if mayGrow {
 				beforePf = slices.Clone(s.pa.Pip.Proof)
 			}
-			changed := s.pa.MinimizeProof(k, proveStmt, mayGrow)
+			changed := s.pa.MinimizeProofWithFirstHit(k, proveStmt, mayGrow, firstHit)
 			n := len(s.pa.Pip.Proof)
 			if !changed || (mayGrow && slices.Equal(s.pa.Pip.Proof, beforePf)) {
 				k += kStep
 				continue
 			}
 
-			if forbidList != "" && t == StmtP {
-				if s.cmds.TraceProof(k, false, false, forbidList, "", true, false) != 0 {
-					s.pa.Pip = saveRevert.Clone()
+			restoreOnRevert := func() {
+				s.pa.Pip = saveRevert.Clone()
+				if saveRevertPipIdx != nil {
+					s.pa.RestorePipIndexSnapshot(saveRevertPipIdx)
+					for wi := 0; wi < numWorkers; wi++ {
+						if workers[wi] != nil {
+							workers[wi].Pip = s.pa.Pip
+							workers[wi].pipIdx = saveRevertPipIdx
+						}
+					}
+				} else {
 					s.pa.InvalidatePipIndex()
 					workersSynced = false
+				}
+			}
+
+			if forbidList != "" && t == StmtP {
+				if s.cmds.TraceProof(k, false, false, forbidList, "", true, false) != 0 {
+					restoreOnRevert()
 					k += kStep
 					continue
 				}
@@ -2775,9 +2815,7 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 			if !okAxioms {
-				s.pa.Pip = saveRevert.Clone()
-				s.pa.InvalidatePipIndex()
-				workersSynced = false
+				restoreOnRevert()
 				k += kStep
 				continue
 			}
@@ -2795,18 +2833,14 @@ func (s *session) handleMinimizeWith() {
 						s.io.Print("    but compressed size:  old = %d bytes, new = %d bytes\n",
 							oldCompLen, newCompLen)
 					}
-					s.pa.Pip = saveRevert.Clone()
-					s.pa.InvalidatePipIndex()
-					workersSynced = false
+					restoreOnRevert()
 					k += kStep
 					continue
 				}
 			}
 
 			if hasReqDv && !verifyTrialDisjoint(newComp) {
-				s.pa.Pip = saveRevert.Clone()
-				s.pa.InvalidatePipIndex()
-				workersSynced = false
+				restoreOnRevert()
 				k += kStep
 				continue
 			}

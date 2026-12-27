@@ -106,11 +106,13 @@ func (p *ProofInProgress) Clear() {
 }
 
 func (p *ProofInProgress) Clone() ProofInProgress {
+	// Inner []TokenId elements are replaced wholesale (never mutated in place),
+	// so shallow-cloning the outer slice headers is exact and cuts RSS sharply.
 	return ProofInProgress{
 		Proof:  slices.Clone(p.Proof),
-		Target: cloneMathSlice(p.Target),
-		Source: cloneMathSlice(p.Source),
-		User:   cloneMathSlice(p.User),
+		Target: slices.Clone(p.Target),
+		Source: slices.Clone(p.Source),
+		User:   slices.Clone(p.User),
 	}
 }
 
@@ -2192,23 +2194,64 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 
 // ScreenCandidate performs a read-only speculative check for repStatemNum in worker mode.
 // It returns true if repStatemNum can shorten the proof or would emit a diagnostic.
+// PipIdxSnapshot returns the current valid immutable pipIndex pointer (or nil).
+func (pa *ProofAssistant) PipIdxSnapshot() *pipIndex {
+	if pa.pipIndexValid {
+		return pa.pipIdx
+	}
+	return nil
+}
+
+// RestorePipIndexSnapshot restores a previously saved immutable pipIndex snapshot.
+func (pa *ProofAssistant) RestorePipIndexSnapshot(snap *pipIndex) {
+	pa.pipIdx = snap
+	pa.pipIndexValid = snap != nil
+}
+
+// MinimizeHit holds a pre-computed first replacement returned by ScreenCandidateHit.
+type MinimizeHit struct {
+	Valid  bool
+	Step   int
+	Sublen int
+	NewSub ProofString
+}
+
+// ScreenCandidate performs a read-only speculative check for repStatemNum in worker mode.
+// It returns true if repStatemNum can shorten the proof or would emit a diagnostic.
 func (pa *ProofAssistant) ScreenCandidate(repStatemNum, prvStatemNum StmtId) bool {
+	ok, _ := pa.ScreenCandidateHit(repStatemNum, prvStatemNum)
+	return ok
+}
+
+// ScreenCandidateHit performs a read-only speculative check and returns the winning replacement.
+func (pa *ProofAssistant) ScreenCandidateHit(repStatemNum, prvStatemNum StmtId) (bool, MinimizeHit) {
 	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
-		return false
+		return false, MinimizeHit{}
 	}
 	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
 	if repInfo.MinLen == 0 || repInfo.LacksDummyMap {
-		return false
+		return false, MinimizeHit{}
 	}
 	pa.workerNeedsFallback = false
 	pa.io.PrintString.Reset()
-	step, _, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, false)
-	return step >= 0 && (len(newSub) > 0 || pa.workerNeedsFallback || pa.io.PrintString.Len() > 0)
+	step, sublen, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, false)
+	if step < 0 {
+		return false, MinimizeHit{}
+	}
+	if len(newSub) > 0 && !pa.workerNeedsFallback && pa.io.PrintString.Len() == 0 {
+		return true, MinimizeHit{Valid: true, Step: step, Sublen: sublen, NewSub: newSub}
+	}
+	return pa.workerNeedsFallback || pa.io.PrintString.Len() > 0, MinimizeHit{}
 }
 
 // MinimizeProof tries to shorten the in-progress proof by replacing subproofs
 // with repStatemNum. It reports whether the proof was modified.
 func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) bool {
+	return pa.MinimizeProofWithFirstHit(repStatemNum, prvStatemNum, allowGrowthFlag, MinimizeHit{})
+}
+
+// MinimizeProofWithFirstHit applies an optional precomputed first hit before continuing to scan.
+func (pa *ProofAssistant) MinimizeProofWithFirstHit(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool, firstHit MinimizeHit) bool {
 	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
 		return false
 	}
@@ -2222,11 +2265,21 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 		startingPlen = len(pa.Pip.Proof)
 	}
 	changed := false
+	usedFirst := false
 	for {
 		plen := len(pa.Pip.Proof)
-		step, sublen, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
-		if step < 0 {
-			break
+		var step, sublen int
+		var newSub ProofString
+		if !usedFirst && firstHit.Valid && len(firstHit.NewSub) > 0 {
+			usedFirst = true
+			step = firstHit.Step
+			sublen = firstHit.Sublen
+			newSub = firstHit.NewSub
+		} else {
+			step, sublen, newSub = pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
+			if step < 0 {
+				break
+			}
 		}
 		if pa.Pip.Proof[step] == ProofUnknown {
 			if !allowGrowthFlag {
@@ -2322,7 +2375,7 @@ func (pa *ProofAssistant) AssignKnownSteps(startStep, sbProofLen int) {
 
 	assignTargets := func() {
 		for pos := startStep; pos < startStep+sbProofLen-1; pos++ {
-			pa.Pip.Target[pos] = slices.Clone(pa.Pip.Source[pos])
+			pa.Pip.Target[pos] = pa.Pip.Source[pos]
 		}
 	}
 
@@ -2339,7 +2392,7 @@ func (pa *ProofAssistant) AssignKnownSteps(startStep, sbProofLen int) {
 		}
 		t := pa.db.Statements[stmt].Type
 		if t == StmtE || t == StmtF {
-			pa.Pip.Source[pos] = slices.Clone(pa.db.MathSpan(stmt))
+			pa.Pip.Source[pos] = pa.db.MathSpan(stmt)
 			stack = append(stack, pos)
 			continue
 		}

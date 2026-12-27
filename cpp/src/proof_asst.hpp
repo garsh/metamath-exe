@@ -149,17 +149,34 @@ class ProofAssistant {
                         std::span<const TokenId> mString,
                         bool dummyVarFlag) const;
 
+  // Pre-computed first replacement returned by MinimizeWorker::screenCandidate.
+  struct MinimizeHit {
+    bool valid = false;
+    long step = -1;
+    long sublen = 0;
+    ProofString newSub;
+    void clear() { valid = false; step = -1; sublen = 0; newSub.clear(); }
+  };
+
   // Shorten proof by replacing subproofs using repStatemNum.
   // Returns true when the in-progress proof was modified.
-  bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag);
+  bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
+                     MinimizeHit* firstHit = nullptr);
 
   // Proof-in-progress index and syntax-only ProveFloating memoization controls.
   void invalidatePipIndex();
   void ensurePipIndex();
+  std::shared_ptr<const PipIndex> pipIdxSnapshot() const noexcept {
+    return pipIndexValid_ ? pipIdx_ : nullptr;
+  }
+  void restorePipIndexSnapshot(std::shared_ptr<const PipIndex> snap) noexcept {
+    pipIdx_ = std::move(snap);
+    pipIndexValid_ = (pipIdx_ != nullptr);
+  }
   void setProveFloatMemo(bool enabled, StmtId stmt);
 
   // Read-only speculative check (used by MinimizeWorker threads).
-  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum);
+  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum, MinimizeHit* outHit = nullptr);
   std::unique_ptr<MinimizeWorker> makeMinimizeWorker() const;
 
   // Initialize pip.source[step] and pip.target of its hypotheses using new dummy variables.
@@ -331,8 +348,9 @@ struct MinimizeWorker {
 
   explicit MinimizeWorker(const ProofAssistant& parent);
   void syncFrom(const ProofAssistant& parent);
-  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum) {
-    return pa.screenCandidate(repStatemNum, prvStatemNum);
+  bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum,
+                       ProofAssistant::MinimizeHit* outHit = nullptr) {
+    return pa.screenCandidate(repStatemNum, prvStatemNum, outHit);
   }
 };
 

@@ -2029,7 +2029,9 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
   return false;
 }
 
-bool ProofAssistant::screenCandidate(StmtId repStatemNum, StmtId prvStatemNum) {
+bool ProofAssistant::screenCandidate(StmtId repStatemNum, StmtId prvStatemNum,
+                                     MinimizeHit* outHit) {
+  if (outHit) outHit->clear();
   if (repStatemNum < 1 || repStatemNum > db_.numStatements) return false;
   const auto& repInfo = db_.stmtMatchInfo()[static_cast<std::size_t>(repStatemNum)];
   if (repInfo.minLen == 0 || repInfo.lacksDummyMap) return false;
@@ -2040,12 +2042,22 @@ bool ProofAssistant::screenCandidate(StmtId repStatemNum, StmtId prvStatemNum) {
   if (!findMinimizeStep(repStatemNum, prvStatemNum, false, step, sublen, newSub)) {
     return false;
   }
-  return !newSub.empty() || workerNeedsFallback_ || !io_.printString.empty();
+  if (!newSub.empty() && !workerNeedsFallback_ && io_.printString.empty()) {
+    if (outHit) {
+      outHit->valid = true;
+      outHit->step = step;
+      outHit->sublen = sublen;
+      outHit->newSub = std::move(newSub);
+    }
+    return true;
+  }
+  return workerNeedsFallback_ || !io_.printString.empty();
 }
 
 bool ProofAssistant::minimizeProof(StmtId repStatemNum,
                                    StmtId prvStatemNum,
-                                   bool allowGrowthFlag) {
+                                   bool allowGrowthFlag,
+                                   MinimizeHit* firstHit) {
   if (repStatemNum < 1 || repStatemNum > db_.numStatements) return false;
   db_.ensureAssertionIndex();
   const auto& repInfo = db_.stmtMatchInfo()[static_cast<std::size_t>(repStatemNum)];
@@ -2053,12 +2065,20 @@ bool ProofAssistant::minimizeProof(StmtId repStatemNum,
 
   const std::size_t startingPlen = allowGrowthFlag ? pip.proof.size() : 0;
   bool changed = false;
+  bool usedFirstHit = false;
 
   while (true) {
     const std::size_t plen = pip.proof.size();
     long step = -1, sublen = 0;
     ProofString newSubProof;
-    if (!findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag, step, sublen, newSubProof)) {
+    if (!usedFirstHit && firstHit && firstHit->valid && !firstHit->newSub.empty()) {
+      usedFirstHit = true;
+      step = firstHit->step;
+      sublen = firstHit->sublen;
+      newSubProof = std::move(firstHit->newSub);
+      firstHit->clear();
+    } else if (!findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag,
+                                 step, sublen, newSubProof)) {
       break;
     }
     const std::size_t uStep = static_cast<std::size_t>(step);
