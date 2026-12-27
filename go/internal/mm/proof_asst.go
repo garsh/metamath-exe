@@ -170,6 +170,22 @@ type ProofAssistant struct {
 	pfMemoEnabled  bool
 	pfMemoStmt     StmtId
 	pfMemo         map[uint64][]pfMemoEntry
+
+	// Per-ProofAssistant dummy variable map (avoids mutating db.MathTokens[v].Tmp).
+	varDummyMap []TokenId
+
+	// Reusable scratch slices for non-recursive ReplaceStatement calls.
+	rsScheme     MathString
+	rsHypList    []MathString
+	rsHypSortMap []int
+	rsHypProofs  []ProofString
+	rsHypState   []UnifyState
+	rsHypReEntry []byte
+	rsHypStep    []int
+	rsHypSubst   []MathString
+	rsHasFloat   []bool
+	rsTryLater   []bool
+	rsState      UnifyState
 }
 
 func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
@@ -205,6 +221,7 @@ func (pa *ProofAssistant) ResetAll() {
 	pa.schemeBuf = nil
 	pa.pfMemoEnabled = false
 	pa.pfMemoStmt = 0
+	pa.varDummyMap = nil
 	pa.InvalidatePipIndex()
 }
 
@@ -361,24 +378,33 @@ func (pa *ProofAssistant) mapReqVarsToDummyVars(stmtNum StmtId, numVars int) {
 	if TokenId(numVars)+pa.PipDummyVars > pa.db.DummyVars {
 		pa.DeclareDummyVars(TokenId(numVars) + pa.PipDummyVars - pa.db.DummyVars)
 	}
+	nToks := len(pa.db.MathTokens)
+	if len(pa.varDummyMap) < nToks {
+		grown := make([]TokenId, nToks)
+		copy(grown, pa.varDummyMap)
+		pa.varDummyMap = grown
+	}
 	reqVars := pa.db.ReqVarSpan(stmtNum)
 	count := numVars
 	if len(reqVars) < count {
 		count = len(reqVars)
 	}
+	base := pa.db.DummyVarBase + 1 + pa.PipDummyVars
 	for v := 0; v < count; v++ {
 		vTok := reqVars[v]
-		if vTok >= 0 && int(vTok) < len(pa.db.MathTokens) {
-			pa.db.MathTokens[vTok].Tmp = pa.db.DummyVarBase + 1 + pa.PipDummyVars + TokenId(v)
+		if vTok >= 0 && int(vTok) < nToks {
+			pa.varDummyMap[vTok] = base + TokenId(v)
 		}
 	}
 }
 
 func (pa *ProofAssistant) applyDummyMap(tokens MathString) {
 	nToks := len(pa.db.MathTokens)
+	vmap := pa.varDummyMap
+	mathToks := pa.db.MathTokens
 	for i, sym := range tokens {
-		if sym >= 0 && int(sym) < nToks && pa.db.MathTokens[sym].TokenType == TokVar {
-			tokens[i] = pa.db.MathTokens[sym].Tmp
+		if sym >= 0 && int(sym) < nToks && mathToks[sym].TokenType == TokVar {
+			tokens[i] = vmap[sym]
 		}
 	}
 }
@@ -597,17 +623,32 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 	schReqHyps := len(replReqHyps)
 	reqVars := len(pa.db.ReqVarSpan(replStatemNum))
 
-	scheme := slices.Clone(pa.db.MathSpan(replStatemNum))
+	replMath := pa.db.MathSpan(replStatemNum)
+	pa.rsScheme = append(pa.rsScheme[:0], replMath...)
+	scheme := pa.rsScheme
 	pa.mapReqVarsToDummyVars(replStatemNum, reqVars)
 	pa.applyDummyMap(scheme)
 
-	hypList := make([]MathString, schReqHyps)
-	hypSortMap := make([]int, schReqHyps)
-	hypProofList := make([]ProofString, schReqHyps)
+	if cap(pa.rsHypList) < schReqHyps {
+		pa.rsHypList = make([]MathString, schReqHyps)
+		pa.rsHypSortMap = make([]int, schReqHyps)
+		pa.rsHypProofs = make([]ProofString, schReqHyps)
+		pa.rsHypState = make([]UnifyState, schReqHyps)
+		pa.rsHypReEntry = make([]byte, schReqHyps)
+		pa.rsHypStep = make([]int, schReqHyps)
+		pa.rsHypSubst = make([]MathString, schReqHyps)
+		pa.rsHasFloat = make([]bool, schReqHyps)
+		pa.rsTryLater = make([]bool, schReqHyps)
+	}
+	hypList := pa.rsHypList[:schReqHyps]
+	hypSortMap := pa.rsHypSortMap[:schReqHyps]
+	hypProofList := pa.rsHypProofs[:schReqHyps]
 	for hyp := 0; hyp < schReqHyps; hyp++ {
-		hypList[hyp] = slices.Clone(pa.db.MathSpan(replReqHyps[hyp]))
+		hm := pa.db.MathSpan(replReqHyps[hyp])
+		hypList[hyp] = append(hypList[hyp][:0], hm...)
 		pa.applyDummyMap(hypList[hyp])
 		hypSortMap[hyp] = hyp
+		hypProofList[hyp] = nil
 	}
 
 	schEHyps := 0
@@ -632,21 +673,27 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 	}
 
 	const (
-		hypFresh byte = 1
-		hypReEntry byte = 2
+		hypFresh          byte = 1
+		hypReEntry        byte = 2
 		hypFromProveFloat byte = 3
 	)
-	hypStateVectorList := make([]UnifyState, schReqHyps)
-	hypReEntryFlagList := make([]byte, schReqHyps)
-	for i := range hypReEntryFlagList {
+	hypStateVectorList := pa.rsHypState[:schReqHyps]
+	hypReEntryFlagList := pa.rsHypReEntry[:schReqHyps]
+	hypStepList := pa.rsHypStep[:schReqHyps]
+	hypMakeSubstList := pa.rsHypSubst[:schReqHyps]
+	hasFloatingProof := pa.rsHasFloat[:schReqHyps]
+	tryFloatingProofLater := pa.rsTryLater[:schReqHyps]
+	for i := 0; i < schReqHyps; i++ {
+		hypStateVectorList[i].Clear()
 		hypReEntryFlagList[i] = hypFresh
+		hypStepList[i] = 0
+		hypMakeSubstList[i] = hypMakeSubstList[i][:0]
+		hasFloatingProof[i] = false
+		tryFloatingProofLater[i] = false
 	}
-	hypStepList := make([]int, schReqHyps)
-	hypMakeSubstList := make([]MathString, schReqHyps)
-	hasFloatingProof := make([]bool, schReqHyps)
-	tryFloatingProofLater := make([]bool, schReqHyps)
 
-	var stateVector UnifyState
+	stateVector := &pa.rsState
+	stateVector.Clear()
 	pa.unifier.UnifTrialCount = 1
 	reEntryFlag := false
 
@@ -654,9 +701,10 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 	reqHyps := len(provReqHyps)
 	nToks := len(pa.db.MathTokens)
 	numMathToks := pa.db.NumMathTokens
+	useIndexedHyp := subProofFlag && pa.pipIndexValid && pa.pipIdx != nil
 
 	for {
-		tmpFlag := pa.unifier.UnifyH(scheme, prfMath, &stateVector, reEntryFlag)
+		tmpFlag := pa.unifier.UnifyH(scheme, prfMath, stateVector, reEntryFlag)
 		if tmpFlag == 0 {
 			break
 		}
@@ -671,7 +719,7 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 		for hyp := 0; hyp < schReqHyps; hyp++ {
 			mapped := hypSortMap[hyp]
 			var dummyVarFlag bool
-			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnif(hypList[mapped], &stateVector)
+			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnif(hypList[mapped], stateVector)
 			hasFloatingProof[hyp] = false
 			tryFloatingProofLater[hyp] = false
 
@@ -713,7 +761,28 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 				pa.io.Bug(1826)
 			}
 
+			hSubst := hypMakeSubstList[mapped]
+			var groundBucket []int
+			groundBucketPos := 0
+			useGroundBucket := useIndexedHyp && !dummyVarFlag && hypReEntryFlagList[mapped] == hypFresh
+			if useGroundBucket {
+				// Only scan matching steps >= scanLowerBound if provReqHyps don't match first.
+				groundBucket = pa.pipIdx.targetSteps[hashMath(hSubst)]
+				groundBucketPos = sort.SearchInts(groundBucket, scanLowerBound)
+			}
+
 			for ; trialStep < scanUpperBound; trialStep++ {
+				if useGroundBucket && hypReEntryFlagList[mapped] == hypFresh && trialStep >= scanLowerBound {
+					for groundBucketPos < len(groundBucket) && groundBucket[groundBucketPos] < trialStep {
+						groundBucketPos++
+					}
+					if groundBucketPos >= len(groundBucket) || groundBucket[groundBucketPos] >= scanUpperBound {
+						break
+					}
+					trialStep = groundBucket[groundBucketPos]
+					groundBucketPos++
+				}
+
 				var hypTestPtr []TokenId
 				hypOrSubproofFlag := false
 				if trialStep < scanLowerBound {
@@ -733,7 +802,6 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 					}
 				}
 
-				hSubst := hypMakeSubstList[mapped]
 				if !dummyVarFlag && !slices.Equal(hypTestPtr, hSubst) {
 					continue
 				}
@@ -770,16 +838,29 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 
 				if hypReEntryFlagList[mapped] == hypFresh {
 					dup := false
-					for i := scanLowerBound - reqHyps; i < trialStep; i++ {
-						var prev []TokenId
-						if i < scanLowerBound {
-							prev = pa.db.MathSpan(provReqHyps[i-(scanLowerBound-reqHyps)])
-						} else {
-							prev = pa.Pip.Target[i]
-						}
-						if slices.Equal(hypTestPtr, prev) {
+					if useIndexedHyp && trialStep >= scanLowerBound {
+						if pa.pipIdx.prevSameTarget[trialStep] >= scanLowerBound {
 							dup = true
-							break
+						} else {
+							for rIdx := 0; rIdx < reqHyps; rIdx++ {
+								if slices.Equal(hypTestPtr, pa.db.MathSpan(provReqHyps[rIdx])) {
+									dup = true
+									break
+								}
+							}
+						}
+					} else {
+						for i := scanLowerBound - reqHyps; i < trialStep; i++ {
+							var prev []TokenId
+							if i < scanLowerBound {
+								prev = pa.db.MathSpan(provReqHyps[i-(scanLowerBound-reqHyps)])
+							} else {
+								prev = pa.Pip.Target[i]
+							}
+							if slices.Equal(hypTestPtr, prev) {
+								dup = true
+								break
+							}
 						}
 					}
 					if dup {
