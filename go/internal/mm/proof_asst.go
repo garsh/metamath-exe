@@ -186,6 +186,8 @@ type ProofAssistant struct {
 	rsHasFloat   []bool
 	rsTryLater   []bool
 	rsState      UnifyState
+	checkState   UnifyState
+	pfStates     []UnifyState
 }
 
 func NewProofAssistant(db *Database, parser *Parser, verifier *Verifier, unifier *Unifier, ioCtx *ConsoleIO) *ProofAssistant {
@@ -1247,7 +1249,7 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 		return 0
 	}
 
-	var stateVector UnifyState
+	stateVector := &pa.checkState
 	targetFlag := byte(0)
 	userFlag := byte(1)
 
@@ -1261,10 +1263,10 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 			return 0
 		}
 		pa.unifier.UnifTrialCount = 1
-		targetFlag = pa.unifier.UnifyH(target, mString, &stateVector, false)
+		targetFlag = pa.unifier.Unify(target, mString, stateVector, false)
 		if len(pa.Pip.User[step]) > 0 {
 			pa.unifier.UnifTrialCount = 1
-			userFlag = pa.unifier.UnifyH(pa.Pip.User[step], mString, &stateVector, false)
+			userFlag = pa.unifier.Unify(pa.Pip.User[step], mString, stateVector, false)
 		}
 	} else {
 		nToks := len(pa.db.MathTokens)
@@ -1300,10 +1302,10 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 		}
 		scheme := pa.mappedScheme(statemNum, mString)
 		pa.unifier.UnifTrialCount = 1
-		targetFlag = pa.unifier.UnifyH(target, scheme, &stateVector, false)
+		targetFlag = pa.unifier.Unify(target, scheme, stateVector, false)
 		if len(pa.Pip.User[step]) > 0 {
 			pa.unifier.UnifTrialCount = 1
-			userFlag = pa.unifier.UnifyH(pa.Pip.User[step], scheme, &stateVector, false)
+			userFlag = pa.unifier.Unify(pa.Pip.User[step], scheme, stateVector, false)
 		}
 	}
 
@@ -1462,7 +1464,13 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 	}
 	mMask := pa.db.MathConstMask(mString)
 
-	var stateVector UnifyState
+	if len(pa.pfStates) < pa.pfDepth {
+		grown := make([]UnifyState, pa.pfDepth)
+		copy(grown, pa.pfStates)
+		pa.pfStates = grown
+	}
+	stateVector := &pa.pfStates[pa.pfDepth-1]
+	stateVector.Clear()
 	for {
 		var stmt StmtId
 		if useIndex {
@@ -1568,7 +1576,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		pa.unifier.UnifTrialCount = 1
 		reEntryFlag := false
 		for {
-			tmpFlag := pa.unifier.UnifyH(scheme, mString, &stateVector, reEntryFlag)
+			tmpFlag := pa.unifier.UnifyH(scheme, mString, stateVector, reEntryFlag)
 			if tmpFlag == 0 {
 				break
 			}
@@ -1583,7 +1591,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 			failedHyp := 0
 			for hyp := 0; hyp < schReqHyps; hyp++ {
 				mapped := hypOrdMap[hyp]
-				subst, newVar := pa.unifier.MakeSubstUnif(hypList[mapped], &stateVector)
+				subst, newVar := pa.unifier.MakeSubstUnif(hypList[mapped], stateVector)
 				if newVar {
 					pa.io.Bug(1808)
 					breakFlag = true
