@@ -119,6 +119,10 @@ bool test_str_util_basic() {
   CHECK(instr(1, "ababa", "ba") == 2);
   CHECK(rinstr("ababa", "ba") == 4);
   CHECK(edit("  a   b\tc  ", EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks | EditFlags::kReduceBlanks) == "a b c");
+  CHECK(edit("a b c", EditFlags::kDiscardLeadingBlanks | EditFlags::kDiscardTrailingBlanks | EditFlags::kReduceBlanks) == "a b c");
+  CHECK(edit("ABC", EditFlags::kUpperCase) == "ABC");
+  CHECK(edit("AbC", EditFlags::kUpperCase) == "ABC");
+  CHECK(edit(std::string("ab\0CD", 5), EditFlags::kUpperCase) == "AB");
   CHECK(edit("abc[x]", EditFlags::kUpperCase | EditFlags::kBracketsToParens) == "ABC(X)");
   CHECK(edit("\t\t\t\t", EditFlags::kUntab) == std::string(32, ' '));
   // Parity-cleared tab ('\211' & 0x7f == '\t') must untab cleanly without overflow.

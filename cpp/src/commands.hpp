@@ -145,6 +145,8 @@ class Commands {
   // Returns vector sized numStatements+1: [0] = 1 if any use, [stmt] = 1 if stmt uses statemNum.
   std::vector<uint8_t> traceUsage(StmtId statemNum, bool recursiveFlag,
                                   StmtId cutoffStmt);
+  // Parse each proof once and record direct statement references.
+  void ensureUsageIndex();
 
   // Source reading/writing/erasing
   void writeSource(char reformatFlag, bool splitFlag, bool noVersioningFlag,
@@ -198,6 +200,9 @@ class Commands {
   std::string printStringForUsedBy;
 
  private:
+  std::vector<uint8_t> traceUsageIndexed(StmtId statemNum, bool recursiveFlag,
+                                         StmtId cutoffStmt) const;
+
   void traceProofTreeRec(StmtId statemNum, bool essentialFlag, long endIndent,
                          long recursDepth, std::vector<StmtId>& stmtFoundList,
                          long& indentShift);

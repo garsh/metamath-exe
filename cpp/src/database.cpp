@@ -56,6 +56,9 @@ void Database::clear() {
   shortenDateList_.clear();
   mostRecentDateList_.clear();
   contribErrList_.clear();
+  contribNormStmt_ = 0;
+  contribNorm_.clear();
+  invalidateUsageIndex();
 }
 
 void Database::resetMarkupCache() {
@@ -569,6 +572,8 @@ std::string Database::getContrib(StmtId stmtNum, char mode, ConsoleIO& io) {
     shortenDateList_.clear();
     mostRecentDateList_.clear();
     contribErrList_.clear();
+    contribNormStmt_ = 0;
+    contribNorm_.clear();
     return {};
   }
 
@@ -590,18 +595,29 @@ std::string Database::getContrib(StmtId stmtNum, char mode, ConsoleIO& io) {
 
   if (mode == kGcResetStmt) {
     contribErrList_[idx] = 0;
+    if (contribNormStmt_ == stmtNum) {
+      contribNormStmt_ = 0;
+      contribNorm_.clear();
+    }
     return {};
   }
 
   const bool needCheck = (mode == kGcErrorCheckSilent || mode == kGcErrorCheckPrint);
   if (contribErrList_[idx] == 0 || needCheck) {
-    std::string descr = getDescription(stmtNum);
-    // Replace LF with space and collapse spaces
-    for (char& c : descr) {
-      if (c == '\n') c = ' ';
+    std::string descr;
+    if (contribNormStmt_ == stmtNum) {
+      descr = contribNorm_;
+    } else {
+      descr = getDescription(stmtNum);
+      // Replace LF with space and collapse spaces
+      for (char& c : descr) {
+        if (c == '\n') c = ' ';
+      }
+      descr = edit(descr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
+                              EditFlags::kDiscardTrailingBlanks);
+      contribNorm_ = descr;
+      contribNormStmt_ = stmtNum;
     }
-    descr = edit(descr, EditFlags::kDiscardLeadingBlanks | EditFlags::kReduceBlanks |
-                            EditFlags::kDiscardTrailingBlanks);
 
     auto extractField = [&](std::string_view tag, std::string& who, std::string& dt,
                             long& tagPos, bool last) -> bool {

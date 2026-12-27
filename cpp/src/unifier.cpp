@@ -12,29 +12,76 @@ void Unifier::resetDatabaseCache() {
   oneConst_.clear();
   bracketMatchInit_ = false;
   bracketMatchOn_ = true;
+  bracketClass_.clear();
+  unkMark_.clear();
+  unkMarkGen_ = 1;
 }
 
-bool Unifier::hasBracketMismatch(std::span<const TokenId> m) const noexcept {
+namespace {
+
+constexpr uint8_t kBrOpenParen = 1;
+constexpr uint8_t kBrCloseParen = 2;
+constexpr uint8_t kBrOpenBrace = 3;
+constexpr uint8_t kBrCloseBrace = 4;
+constexpr uint8_t kBrOpenBracket = 5;
+constexpr uint8_t kBrCloseBracket = 6;
+constexpr uint8_t kBrOpenAngle = 7;
+constexpr uint8_t kBrCloseAngle = 8;
+constexpr uint8_t kBrOpenUnder = 9;
+constexpr uint8_t kBrCloseUnder = 10;
+
+uint8_t bracketClassOf(std::string_view name) noexcept {
+  if (name.size() == 1) {
+    switch (name[0]) {
+      case '(': return kBrOpenParen;
+      case ')': return kBrCloseParen;
+      case '{': return kBrOpenBrace;
+      case '}': return kBrCloseBrace;
+      case '[': return kBrOpenBracket;
+      case ']': return kBrCloseBracket;
+      default: return 0;
+    }
+  }
+  if (name.size() == 2) {
+    if (name[0] == '<' && name[1] == '.') return kBrOpenAngle;
+    if (name[0] == '>' && name[1] == '.') return kBrCloseAngle;
+    if (name[0] == '[' && name[1] == '_') return kBrOpenUnder;
+    if (name[0] == ']' && name[1] == '_') return kBrCloseUnder;
+  }
+  return 0;
+}
+
+}  // namespace
+
+void Unifier::ensureBracketClass() {
+  const auto& toks = db_.mathTokens;
+  // Names are immutable once assigned, so a table of this length stays valid.
+  if (!bracketClass_.empty() && bracketClass_.size() == toks.size()) return;
+  bracketClass_.resize(toks.size());
+  for (std::size_t i = 0; i < toks.size(); ++i) {
+    bracketClass_[i] = bracketClassOf(toks[i].tokenName);
+  }
+}
+
+bool Unifier::hasBracketMismatch(std::span<const TokenId> m) {
+  ensureBracketClass();
+  const auto& cls = bracketClass_;
   long pCount = 0, bCount = 0, kCount = 0, tCount = 0, uCount = 0;
   bool pBad = false, bBad = false, kBad = false, tBad = false, uBad = false;
   for (TokenId tok : m) {
-    if (tok < 0 || static_cast<std::size_t>(tok) >= db_.mathTokens.size()) continue;
-    const std::string& s = db_.mathTokens[static_cast<std::size_t>(tok)].tokenName;
-    if (s.size() == 1) {
-      switch (s[0]) {
-        case '(': ++pCount; break;
-        case ')': if (--pCount < 0) pBad = true; break;
-        case '{': ++bCount; break;
-        case '}': if (--bCount < 0) bBad = true; break;
-        case '[': ++kCount; break;
-        case ']': if (--kCount < 0) kBad = true; break;
-        default: break;
-      }
-    } else if (s.size() == 2) {
-      if (s[0] == '<' && s[1] == '.') ++tCount;
-      else if (s[0] == '>' && s[1] == '.') { if (--tCount < 0) tBad = true; }
-      else if (s[0] == '[' && s[1] == '_') ++uCount;
-      else if (s[0] == ']' && s[1] == '_') { if (--uCount < 0) uBad = true; }
+    if (tok < 0 || static_cast<std::size_t>(tok) >= cls.size()) continue;
+    switch (cls[static_cast<std::size_t>(tok)]) {
+      case kBrOpenParen: ++pCount; break;
+      case kBrCloseParen: if (--pCount < 0) pBad = true; break;
+      case kBrOpenBrace: ++bCount; break;
+      case kBrCloseBrace: if (--bCount < 0) bBad = true; break;
+      case kBrOpenBracket: ++kCount; break;
+      case kBrCloseBracket: if (--kCount < 0) kBad = true; break;
+      case kBrOpenAngle: ++tCount; break;
+      case kBrCloseAngle: if (--tCount < 0) tBad = true; break;
+      case kBrOpenUnder: ++uCount; break;
+      case kBrCloseUnder: if (--uCount < 0) uBad = true; break;
+      default: break;
     }
   }
   return pBad || pCount != 0 || bBad || bCount != 0 || kBad || kCount != 0 ||
@@ -152,8 +199,21 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
   if (!reEntry) {
     state.clear();
     state.unkVars.reserve(schemeA.size() + schemeB.size());
+    // First-seen order must match the previous linear scan.
+    const std::size_t nToks = db_.mathTokens.size();
+    if (unkMark_.size() < nToks) {
+      unkMark_.assign(nToks, 0);
+      unkMarkGen_ = 1;
+    }
+    if (++unkMarkGen_ == 0) {
+      std::fill(unkMark_.begin(), unkMark_.end(), 0);
+      unkMarkGen_ = 1;
+    }
+    const uint32_t gen = unkMarkGen_;
     auto addUnk = [&](TokenId t) {
-      if (t > sep && std::find(state.unkVars.begin(), state.unkVars.end(), t) == state.unkVars.end()) {
+      if (t > sep && static_cast<std::size_t>(t) < unkMark_.size() &&
+          unkMark_[static_cast<std::size_t>(t)] != gen) {
+        unkMark_[static_cast<std::size_t>(t)] = gen;
         state.unkVars.push_back(t);
       }
     };

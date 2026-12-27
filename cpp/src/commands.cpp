@@ -621,6 +621,7 @@ void Commands::typeStatement(StmtId showStmt, bool briefFlag, bool commentOnlyFl
           std::string pfStr = db_.cvtRToString(pf, false, 0, io_);
           SectionSlice savedProofSec = mutMeta.proofSection;
           mutMeta.proofSection.setOwned(std::move(pfStr));
+          db_.invalidateUsageIndex();
 
           typeProof(showStmt, false, 0, 0, 0, false, true, false, false, false,
                     true, 0, false, true, true);
@@ -2104,8 +2105,83 @@ double Commands::countStepsRec(StmtId statemNum, bool essentialFlag,
   return stepCount;
 }
 
+void Commands::ensureUsageIndex() {
+  if (db_.hasUsageIndex()) return;
+  const int n = db_.numStatements;
+  std::vector<std::vector<StmtId>> users(static_cast<std::size_t>(n) + 1);
+  std::vector<uint32_t> mark(static_cast<std::size_t>(n) + 1, 0);
+  uint32_t gen = 1;
+  for (StmtId stmt = 1; stmt <= db_.numStatements; ++stmt) {
+    if (db_.statements[static_cast<std::size_t>(stmt)].type != kStmtP) continue;
+    std::span<const StmtId> proof;
+    if (parser_.parseProof(stmt) > 1) {
+      // Same as the unindexed scan: a severe error contributes no references.
+      proof = {};
+    } else {
+      proof = db_.wrkProof.proofString;
+    }
+    if (++gen == 0) {
+      std::fill(mark.begin(), mark.end(), 0);
+      gen = 1;
+    }
+    for (StmtId s : proof) {
+      // Only an earlier real statement can be reported. The forward scan
+      // starts at the target and walks later proofs, so a future or local
+      // reference (negative id) must not create an edge.
+      if (s < 1 || s > n || s >= stmt) continue;
+      if (mark[static_cast<std::size_t>(s)] == gen) continue;
+      mark[static_cast<std::size_t>(s)] = gen;
+      users[static_cast<std::size_t>(s)].push_back(stmt);
+    }
+  }
+  db_.adoptUsageIndex(std::move(users));
+}
+
+std::vector<uint8_t> Commands::traceUsageIndexed(StmtId statemNum, bool recursiveFlag,
+                                                 StmtId cutoffStmt) const {
+  const StmtId n = db_.numStatements;
+  if (cutoffStmt == 0 || cutoffStmt > n) cutoffStmt = n;
+  std::vector<uint8_t> used(static_cast<std::size_t>(n) + 1, 0);
+  const auto& users = db_.usageDirect();
+  if (statemNum < 1 || static_cast<std::size_t>(statemNum) >= users.size()) return used;
+  if (!recursiveFlag) {
+    bool anyUsed = false;
+    for (StmtId s : users[static_cast<std::size_t>(statemNum)]) {
+      if (s > cutoffStmt) break;
+      used[static_cast<std::size_t>(s)] = 1;
+      anyUsed = true;
+    }
+    if (anyUsed) used[0] = 1;
+    return used;
+  }
+  // Edges point from a referenced statement to a later proof, which is the
+  // same reachability as the forward scan that marks a proof when any step
+  // is already used.
+  std::vector<uint8_t> seen(static_cast<std::size_t>(n) + 1, 0);
+  std::vector<StmtId> queue;
+  queue.reserve(16);
+  seen[static_cast<std::size_t>(statemNum)] = 1;
+  queue.push_back(statemNum);
+  bool anyUsed = false;
+  for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+    const StmtId u = queue[qi];
+    if (static_cast<std::size_t>(u) >= users.size()) continue;
+    for (StmtId s : users[static_cast<std::size_t>(u)]) {
+      if (s > cutoffStmt) break;
+      if (seen[static_cast<std::size_t>(s)] != 0) continue;
+      seen[static_cast<std::size_t>(s)] = 1;
+      used[static_cast<std::size_t>(s)] = 1;
+      anyUsed = true;
+      queue.push_back(s);
+    }
+  }
+  if (anyUsed) used[0] = 1;
+  return used;
+}
+
 std::vector<uint8_t> Commands::traceUsage(StmtId statemNum, bool recursiveFlag,
                                           StmtId cutoffStmt) {
+  if (db_.hasUsageIndex()) return traceUsageIndexed(statemNum, recursiveFlag, cutoffStmt);
   const char stType = db_.statements[static_cast<std::size_t>(statemNum)].type;
   const bool notEFRec = (stType != kStmtE && stType != kStmtF && !recursiveFlag);
   const std::string& targetLabel = db_.stmtMeta[static_cast<std::size_t>(statemNum)].labelName;

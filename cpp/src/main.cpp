@@ -1354,6 +1354,7 @@ class Session {
     if (cli_.switchPos("DIRECT") != 0) recursiveFlag = false;
 
     cli_.showStatement = 0;
+    cmds_.ensureUsageIndex();
     for (StmtId i = 1; i <= db_.numStatements; ++i) {
       const std::string& lbl = stmtLabel(i);
       if (lbl.empty()) continue;
@@ -1610,6 +1611,7 @@ class Session {
           if (!endsWith(saved, " $.\n")) io_.bug(1128);
           saved.resize(saved.size() - 3);
           db_.stmtMeta[static_cast<std::size_t>(outStmt)].proofSection.setOwned(std::move(saved));
+          db_.invalidateUsageIndex();
           if (!pipFlag) {
             if (!(fastFlag && labelMatch == "*")) {
               io_.printLongLine("The proof of \"" + stmtLabel(outStmt) +
@@ -2200,6 +2202,7 @@ class Session {
     const bool mathboxFlag = cli_.switchPos("INCLUDE_MATHBOXES") != 0;
     const bool overrideFlag = (cli_.switchPos("OVERRIDE") != 0) || !db_.globalDiscouragement;
     const bool hasWild = cli_.fullArg[1].find_first_of("*?~%,") != std::string::npos;
+    const bool matchAll = cli_.fullArg[1] == "*";
 
     pa_.proofChangedFlag = false;
     tex_.assignMathboxInfo();
@@ -2227,6 +2230,7 @@ class Session {
     auto verifyTrialDisjoint = [&](const std::string& compProof) -> bool {
       SectionSlice saved = db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection;
       db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection.setOwned(" " + compProof + " $.");
+      db_.invalidateUsageIndex();
       io_.outputToString = true;
       io_.printString.clear();
       parser_.parseProof(proveStmt);
@@ -2266,7 +2270,7 @@ class Session {
         const char t = db_.statements[static_cast<std::size_t>(k)].type;
         if (t != kStmtP && t != kStmtA) continue;
         const std::string& kLbl = stmtLabel(k);
-        if (!db_.matchesLabelList(kLbl, cli_.fullArg[1])) continue;
+        if (!matchAll && !db_.matchesLabelList(kLbl, cli_.fullArg[1])) continue;
         if (exceptPos && db_.matchesLabelList(kLbl, cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)])) {
           continue;
         }
@@ -2275,10 +2279,14 @@ class Session {
         if (prntStatus == 0) prntStatus = 1;
 
         const long m = static_cast<long>(pa_.pip.proof.size());
-        const ProofString beforePf = pa_.pip.proof;
-        pa_.minimizeProof(k, proveStmt, mayGrow);
+        // MAY_GROW can replace a subproof with different steps of the same
+        // length, so only that path needs the before-image. The default path
+        // commits a replacement only when the subproof gets shorter.
+        ProofString beforePf;
+        if (mayGrow) beforePf = pa_.pip.proof;
+        const bool changed = pa_.minimizeProof(k, proveStmt, mayGrow);
         const long n = static_cast<long>(pa_.pip.proof.size());
-        if (pa_.pip.proof == beforePf) continue;
+        if (!changed || (mayGrow && pa_.pip.proof == beforePf)) continue;
 
         if (!forbidList.empty() && t == kStmtP) {
           if (cmds_.traceProof(k, false, false, forbidList, "", true, false) != 0) {
@@ -2292,6 +2300,7 @@ class Session {
               db_, squishProof(db_, saveRevert.proof, io_), proveStmt, false, io_);
           SectionSlice saved = db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection;
           db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection.setOwned(" " + baseComp + " $.");
+          db_.invalidateUsageIndex();
           cmds_.traceProofWork(proveStmt, true, "", traceProofFlags, dummyUnproved);
           db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection = std::move(saved);
         }

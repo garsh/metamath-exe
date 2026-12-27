@@ -178,6 +178,7 @@ struct WorkingProof {
   // Source token spans for diagnostics (relative to proof section or sourceBuf).
   std::vector<TokenSpan> tokenSpans;
   std::vector<TokenSpan> stepSpans;
+  std::vector<TokenSpan> labelSpans;  // reused across compressed proofs
   std::vector<bool> localLabelFlag;
 
   // Proof step array (stmtId > 0, or kProofUnknown, or -(step + 1000) for local label ref).
@@ -206,6 +207,7 @@ struct WorkingProof {
     errorSeverity = 0;
     tokenSpans.clear();
     stepSpans.clear();
+    labelSpans.clear();
     localLabelFlag.clear();
     proofString.clear();
     rpnStack.clear();
@@ -224,6 +226,7 @@ struct WorkingProof {
     cleanMathStrings();
     tokenSpans.shrink_to_fit();
     stepSpans.shrink_to_fit();
+    labelSpans.shrink_to_fit();
     localLabelFlag.shrink_to_fit();
     proofString.shrink_to_fit();
     rpnStack.shrink_to_fit();
@@ -294,6 +297,18 @@ class Database {
   void resetMarkupCache();
   std::string getContrib(StmtId stmtNum, char mode, ConsoleIO& io);
   void getProofDate(StmtId stmtNum, std::string& date1, std::string& date2) const;
+
+  // show-usage reference cache. Drop it when a stored proof changes.
+  void invalidateUsageIndex() {
+    usageDirect_.clear();
+    usageIndexReady_ = false;
+  }
+  bool hasUsageIndex() const noexcept { return usageIndexReady_; }
+  const std::vector<std::vector<StmtId>>& usageDirect() const noexcept { return usageDirect_; }
+  void adoptUsageIndex(std::vector<std::vector<StmtId>> users) {
+    usageDirect_ = std::move(users);
+    usageIndexReady_ = true;
+  }
 
   // Core helper to append a slice into Database pools.
   void setMathString(StmtId stmt, std::span<const TokenId> tokens);
@@ -370,6 +385,15 @@ class Database {
   std::vector<std::string> shortenDateList_;
   std::vector<std::string> mostRecentDateList_;
   std::vector<uint8_t> contribErrList_;
+  // Last normalized contribution description, so a second getContrib on the
+  // same statement does not rebuild it.
+  StmtId contribNormStmt_ = 0;
+  std::string contribNorm_;
+
+  // usageDirect_[stmt] lists later $p statements whose proof directly
+  // references stmt, in ascending order. Built once per read database.
+  std::vector<std::vector<StmtId>> usageDirect_;
+  bool usageIndexReady_ = false;
 };
 
 // Free helper functions from mmdata.c (matching/knapsack).

@@ -2070,8 +2070,8 @@ char Parser::parseCompressedProof(StmtId statemNum) {
   }
   ++pos;
 
-  // Read label list inside (...)
-  std::vector<TokenSpan> labelSpans;
+  // labelSpans is reset by clearForProof and reused across proofs.
+  std::vector<TokenSpan>& labelSpans = wp.labelSpans;
   while (true) {
     if (pos < sec.size()) pos += whiteSpaceLen(sec.substr(pos));
     const std::size_t tlen = proofTokenLenInSection(sec, pos);

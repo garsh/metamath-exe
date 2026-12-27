@@ -124,7 +124,8 @@ class ProofAssistant {
                         bool dummyVarFlag) const;
 
   // Shorten proof by replacing subproofs using repStatemNum.
-  void minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag);
+  // Returns true when the in-progress proof was modified.
+  bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag);
 
   // Initialize pip.source[step] and pip.target of its hypotheses using new dummy variables.
   void initStep(long step);
@@ -223,6 +224,9 @@ class ProofAssistant {
   mutable uint32_t qmfGen_ = 1;
   std::vector<uint32_t> newVarMark_;
   uint32_t newVarGen_ = 1;
+
+  // Reused by checkStmtMatch for dummy-variable remaps.
+  MathString schemeBuf_;
 };
 
 }  // namespace mm

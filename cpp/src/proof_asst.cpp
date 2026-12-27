@@ -80,6 +80,7 @@ void ProofAssistant::resetAll() {
   qmfGen_ = 1;
   newVarMark_.clear();
   newVarGen_ = 1;
+  schemeBuf_.clear();
 }
 
 bool ProofAssistant::lacksDummyVarMapping(StmtId stmtNum) const noexcept {
@@ -1005,15 +1006,23 @@ char ProofAssistant::checkStmtMatch(StmtId statemNum, long step) {
 
     if (lacksDummyVarMapping(statemNum)) return 0;
 
-    MathString scheme(mString.begin(), mString.end());
+    // Constant-set reject: a candidate conclusion that contains a constant
+    // absent from the step target cannot unify. Endpoint checks above already
+    // ran; quickMatchFilter repeats them and adds the set test.
+    if ((type == kStmtA || type == kStmtP) &&
+        quickMatchFilter(statemNum, target, false) == 0) {
+      return 0;
+    }
+
+    schemeBuf_.assign(mString.begin(), mString.end());
     mapReqVarsToDummyVars(statemNum, static_cast<long>(db_.reqVarSpan(statemNum).size()));
-    applyDummyMap(scheme);
+    applyDummyMap(schemeBuf_);
 
     unifier_.unifTrialCount = 1;
-    targetFlag = unifier_.unifyH(target, scheme, stateVector, false);
+    targetFlag = unifier_.unifyH(target, schemeBuf_, stateVector, false);
     if (!pip.user[uStep].empty()) {
       unifier_.unifTrialCount = 1;
-      userFlag = unifier_.unifyH(pip.user[uStep], scheme, stateVector, false);
+      userFlag = unifier_.unifyH(pip.user[uStep], schemeBuf_, stateVector, false);
     }
   }
 
@@ -1343,11 +1352,12 @@ char ProofAssistant::quickMatchFilter(StmtId trialStmt,
   return 1;
 }
 
-void ProofAssistant::minimizeProof(StmtId repStatemNum,
+bool ProofAssistant::minimizeProof(StmtId repStatemNum,
                                    StmtId prvStatemNum,
                                    bool allowGrowthFlag) {
   const std::size_t startingPlen = allowGrowthFlag ? pip.proof.size() : 0;
   const TokenId numMathToks = db_.numMathTokens;
+  bool changed = false;
 
   while (true) {
     const long plen = static_cast<long>(pip.proof.size());
@@ -1385,6 +1395,7 @@ void ProofAssistant::minimizeProof(StmtId repStatemNum,
         addSubProof(newSubProof, insertStep);
         assignKnownSteps(insertStep, static_cast<long>(newSubProof.size()));
         foundFlag = true;
+        changed = true;
         break;
       }
     }
@@ -1397,6 +1408,7 @@ void ProofAssistant::minimizeProof(StmtId repStatemNum,
       break;
     }
   }
+  return changed;
 }
 
 void ProofAssistant::initStep(long step) {

@@ -97,7 +97,8 @@ class Unifier {
 
  private:
   void ensureConstAndBracketCaches();
-  bool hasBracketMismatch(std::span<const TokenId> m) const noexcept;
+  void ensureBracketClass();
+  bool hasBracketMismatch(std::span<const TokenId> m);
   void hentyNormalize(const UnifyState& state, HentyEntry& out) const;
   bool hentyMatch(const UnifyState& state, const HentyEntry& entry) const noexcept;
 
@@ -111,6 +112,12 @@ class Unifier {
 
   bool bracketMatchInit_ = false;
   bool bracketMatchOn_ = true;
+
+  // bracketClass_[token] is a small opcode for the bracket-matching heuristic.
+  // Rebuilt when the math-token table grows (dummy variables).
+  std::vector<uint8_t> bracketClass_;
+  std::vector<uint32_t> unkMark_;
+  uint32_t unkMarkGen_ = 1;
 };
 
 }  // namespace mm
