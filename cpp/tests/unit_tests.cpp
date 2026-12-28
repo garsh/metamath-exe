@@ -581,6 +581,77 @@ bool test_axiom_trace_and_disjoint_check() {
   return true;
 }
 
+bool test_minimize_cand_index_depth_and_fallback() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Unifier unifier(db, io);
+
+  // 1. Bracket-matching ON: same constant "/\" at depth 1 vs depth 2 must hash to distinct buckets.
+  db.sourceBuf =
+      "$c |- ( ) -> /\\ wff $. $v p q r $. "
+      "wp $f wff p $. wq $f wff q $. wr $f wff r $. "
+      "wi $a wff ( p -> q ) $. "
+      "wa $a wff ( p /\\ q ) $. "
+      "c1 $a |- ( p /\\ q ) $. "
+      "c2 $a |- ( ( p /\\ q ) -> r ) $. "
+      "${ eh.1 $e |- ( p /\\ q ) $. c3 $a |- r $. $}\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+
+  unifier.ensureConstAndBracketCaches();
+  unifier.ensureBracketClass();
+  CHECK(unifier.bracketMatchOn());
+  db.ensureMinimizeCandIndex(unifier.bracketClassRef(), unifier.bracketMatchOn());
+
+  const TokenId tokAnd = db.mathTokenFirst["/\\"];
+  std::vector<uint16_t> d1, d2;
+  const StmtId c1 = db.lookupLabel("c1");
+  const StmtId c2 = db.lookupLabel("c2");
+  Database::computeBracketDepths(db.mathSpan(c1), unifier.bracketClassRef(), true, d1);
+  Database::computeBracketDepths(db.mathSpan(c2), unifier.bracketClassRef(), true, d2);
+  uint16_t depthC1 = Database::kDepthUnknown, depthC2 = Database::kDepthUnknown;
+  for (std::size_t i = 0; i < db.mathSpan(c1).size(); ++i) {
+    if (db.mathSpan(c1)[i] == tokAnd) depthC1 = d1[i];
+  }
+  for (std::size_t i = 0; i < db.mathSpan(c2).size(); ++i) {
+    if (db.mathSpan(c2)[i] == tokAnd) depthC2 = d2[i];
+  }
+  CHECK(depthC1 == 1);
+  CHECK(depthC2 == 2);
+  CHECK(Database::packConDepthKey(tokAnd, depthC1) != Database::packConDepthKey(tokAnd, depthC2));
+  CHECK(db.minimizeCandIndex().ready);
+  CHECK(!db.minimizeCandIndex().buckets.empty());
+
+  // 2. Bracket-matching OFF (unbalanced bracket in $a): depths collapse to 0.
+  db.clear();
+  unifier.resetDatabaseCache();
+  db.sourceBuf =
+      "$c |- ( ) wff $. $v p $. "
+      "wp $f wff p $. "
+      "bad_br $a wff ( p $. "
+      "ax $a |- ( p $.\n";
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+  unifier.ensureConstAndBracketCaches();
+  unifier.ensureBracketClass();
+  CHECK(!unifier.bracketMatchOn());
+  db.ensureMinimizeCandIndex(unifier.bracketClassRef(), unifier.bracketMatchOn());
+  std::vector<uint16_t> dOff;
+  Database::computeBracketDepths(db.mathSpan(db.lookupLabel("ax")),
+                                 unifier.bracketClassRef(), false, dOff);
+  for (uint16_t d : dOff) CHECK(d == 0);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -599,6 +670,7 @@ int main() {
   runTest(test_const_run_subsequence_filter, "pa::const_run_subsequence_filter");
   runTest(test_fast_init_proof_struct_parity, "pa::fast_init_proof_struct_parity");
   runTest(test_axiom_trace_and_disjoint_check, "pa::axiom_trace_and_disjoint_check");
+  runTest(test_minimize_cand_index_depth_and_fallback, "pa::minimize_cand_index_depth_and_fallback");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

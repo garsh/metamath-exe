@@ -663,3 +663,81 @@ func TestAxiomTraceAndDisjointCheck(t *testing.T) {
 		t.Fatal("expected pDvBad Fail")
 	}
 }
+
+func TestMinimizeCandIndexDepthAndFallback(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+
+	db.SourceBuf = "$c |- ( ) -> /\\ wff $. $v p q r $. " +
+		"wp $f wff p $. wq $f wff q $. wr $f wff r $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"wa $a wff ( p /\\ q ) $. " +
+		"c1 $a |- ( p /\\ q ) $. " +
+		"c2 $a |- ( ( p /\\ q ) -> r ) $. " +
+		"${ eh.1 $e |- ( p /\\ q ) $. c3 $a |- r $. $}\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+
+	unifier.ensureConstAndBracketCaches()
+	unifier.ensureBracketClass()
+	if !unifier.BracketMatchOn() {
+		t.Fatal("expected bracket matching ON")
+	}
+	db.EnsureMinimizeCandIndex(unifier.BracketClass(), unifier.BracketMatchOn())
+
+	tokAnd := db.MathTokenFirst["/\\"]
+	c1 := db.LookupLabel("c1")
+	c2 := db.LookupLabel("c2")
+	d1 := ComputeBracketDepths(db.MathSpan(c1), unifier.BracketClass(), true, nil)
+	d2 := ComputeBracketDepths(db.MathSpan(c2), unifier.BracketClass(), true, nil)
+	depthC1, depthC2 := DepthUnknown, DepthUnknown
+	for i, tok := range db.MathSpan(c1) {
+		if tok == tokAnd {
+			depthC1 = d1[i]
+		}
+	}
+	for i, tok := range db.MathSpan(c2) {
+		if tok == tokAnd {
+			depthC2 = d2[i]
+		}
+	}
+	if depthC1 != 1 || depthC2 != 2 {
+		t.Fatalf("expected depths (1,2), got (%d,%d)", depthC1, depthC2)
+	}
+	if !db.MinCandIdx().Ready || len(db.MinCandIdx().Buckets) == 0 {
+		t.Fatal("expected non-empty MinimizeCandIndex")
+	}
+
+	// Unbalanced bracket disables bracketMatchOn and collapses all depths to 0.
+	db.Clear()
+	unifier.ResetDatabaseCache()
+	db.SourceBuf = "$c |- ( ) wff $. $v p $. wp $f wff p $. bad_br $a wff ( p $. ax $a |- ( p $.\n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+	unifier.ensureConstAndBracketCaches()
+	unifier.ensureBracketClass()
+	if unifier.BracketMatchOn() {
+		t.Fatal("expected bracket matching OFF")
+	}
+	db.EnsureMinimizeCandIndex(unifier.BracketClass(), unifier.BracketMatchOn())
+	dOff := ComputeBracketDepths(db.MathSpan(db.LookupLabel("ax")), unifier.BracketClass(), false, nil)
+	for _, d := range dOff {
+		if d != 0 {
+			t.Fatalf("expected depth 0 when bracketMatchOn=false, got %d", d)
+		}
+	}
+}

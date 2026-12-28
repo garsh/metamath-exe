@@ -182,6 +182,12 @@ func (u *Unifier) ResetDatabaseCache() {
 	u.unkMarkGen = 1
 }
 
+// BracketMatchOn reports whether the bracket-matching unification heuristic is active.
+func (u *Unifier) BracketMatchOn() bool { return u.bracketMatchOn }
+
+// BracketClass returns the read-only per-token bracket opcode table.
+func (u *Unifier) BracketClass() []byte { return u.bracketClass }
+
 // Bracket opcodes for the matching heuristic.
 const (
 	brOpenParen    byte = 1

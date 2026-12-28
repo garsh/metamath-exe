@@ -427,6 +427,56 @@ struct StmtMatchInfo {
   // Propagates any pending incremental changes forward in topological order.
   void propagateAxiomTrace(StmtId startStmt = 1);
 
+  // Bracket-depth helper constants and utilities (mirroring Unifier bracket opcodes 1..10).
+  static constexpr uint16_t kDepthUnknown = 0xFFFF;
+  static inline uint64_t packConDepthKey(TokenId tok, uint16_t depth) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(tok)) << 16) |
+           static_cast<uint64_t>(depth);
+  }
+  static inline uint64_t hashConDepthBit(TokenId tok, uint16_t depth) noexcept {
+    const uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(tok)) * 2654435761ULL) ^
+                       (static_cast<uint64_t>(depth) * 40503ULL);
+    return uint64_t{1} << (h & 63U);
+  }
+  static void computeBracketDepths(std::span<const TokenId> ms,
+                                   const std::vector<uint8_t>& bracketClass,
+                                   bool bracketMatchOn,
+                                   std::vector<uint16_t>& outDepths);
+
+  // Disjoint rarest-(con, depth) bucket index for wildcard MINIMIZE_WITH / MINIMIZE_ALL.
+  struct CandEntry {
+    uint64_t conclMask = 0;
+    uint64_t depthConclMask = 0;
+    uint64_t eHypMask = 0;
+    StmtId stmt = 0;
+    TokenId rareCon2 = -1;
+    TokenId rareECon = -1;
+    uint32_t conclConsOff = 0;
+    uint32_t eHypConsOff = 0;
+    uint16_t conclConsLen = 0;
+    uint16_t eHypConsLen = 0;
+    uint16_t minReplLen = 0;
+    uint8_t keyFromEHyp = 0;
+  };
+  struct MinimizeCandIndex {
+    bool ready = false;
+    bool bracketMatchOn = false;
+    FlatHashMap<uint64_t, uint32_t> keyToBucket;
+    std::vector<std::vector<CandEntry>> buckets;
+    std::vector<CandEntry> fallback;
+    std::vector<TokenId> consPool;
+    void clear() {
+      ready = false;
+      bracketMatchOn = false;
+      keyToBucket.clear();
+      buckets.clear();
+      fallback.clear();
+      consPool.clear();
+    }
+  };
+  void ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass, bool bracketMatchOn);
+  const MinimizeCandIndex& minimizeCandIndex() const noexcept { return minCandIdx_; }
+
   // Core helper to append a slice into Database pools.
   void setMathString(StmtId stmt, std::span<const TokenId> tokens);
   void setReqHypList(StmtId stmt, std::span<const StmtId> hyps);
@@ -535,6 +585,9 @@ struct StmtMatchInfo {
 
   // Transitive essential-axiom bitset index (built lazily by Commands::ensureAxiomTraceIndex).
   AxiomTraceIndex axiomTrace_;
+
+  // Disjoint rarest-(con, depth) candidate index for wildcard minimization.
+  MinimizeCandIndex minCandIdx_;
 };
 
 // Free helper functions from mmdata.c (matching/knapsack).

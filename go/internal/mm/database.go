@@ -328,7 +328,132 @@ type Database struct {
 
 	// Transitive essential-axiom bitset index (built lazily by Commands.EnsureAxiomTraceIndex).
 	axiomTrace AxiomTraceIndex
+
+	// Disjoint rarest-(con, depth) candidate index for wildcard minimization.
+	minCandIdx MinimizeCandIndex
 }
+
+// DepthUnknown marks an overflowed or negative bracket-depth state (unconstrained).
+const DepthUnknown uint16 = 0xFFFF
+
+// PackConDepthKey packs a constant token ID and bracket depth into a uint64 key.
+func PackConDepthKey(tok TokenId, depth uint16) uint64 {
+	return (uint64(uint32(tok)) << 16) | uint64(depth)
+}
+
+// HashConDepthBit maps a (constant token, bracket depth) pair to a 64-bit Bloom bit.
+func HashConDepthBit(tok TokenId, depth uint16) uint64 {
+	h := (uint64(uint32(tok)) * 2654435761) ^ (uint64(depth) * 40503)
+	return uint64(1) << (h & 63)
+}
+
+// ComputeBracketDepths computes packed bracket depth immediately BEFORE each token in ms.
+func ComputeBracketDepths(ms []TokenId, bracketClass []byte, bracketMatchOn bool, out []uint16) []uint16 {
+	n := len(ms)
+	if cap(out) < n {
+		out = make([]uint16, n)
+	} else {
+		out = out[:n]
+	}
+	if !bracketMatchOn {
+		clear(out)
+		return out
+	}
+	bcSz := len(bracketClass)
+	var p, b, k, t, u int
+	bad := false
+	for i, tok := range ms {
+		if bad || p < 0 || b < 0 || k < 0 || t < 0 || u < 0 ||
+			p >= 15 || b >= 7 || k >= 7 || t >= 7 || u >= 7 {
+			out[i] = DepthUnknown
+		} else {
+			out[i] = uint16(p | (b << 4) | (k << 7) | (t << 10) | (u << 13))
+		}
+		if tok < 0 || int(tok) >= bcSz {
+			continue
+		}
+		c := bracketClass[tok]
+		if c == 0 {
+			continue
+		}
+		switch c {
+		case 1:
+			p++
+		case 2:
+			p--
+			if p < 0 {
+				bad = true
+			}
+		case 3:
+			b++
+		case 4:
+			b--
+			if b < 0 {
+				bad = true
+			}
+		case 5:
+			k++
+		case 6:
+			k--
+			if k < 0 {
+				bad = true
+			}
+		case 7:
+			t++
+		case 8:
+			t--
+			if t < 0 {
+				bad = true
+			}
+		case 9:
+			u++
+		case 10:
+			u--
+			if u < 0 {
+				bad = true
+			}
+		}
+	}
+	return out
+}
+
+// CandEntry is a compact pointer-free entry in MinimizeCandIndex.
+type CandEntry struct {
+	ConclMask      uint64
+	DepthConclMask uint64
+	EHypMask       uint64
+	Stmt           StmtId
+	RareCon2       TokenId
+	RareECon       TokenId
+	ConclConsOff   uint32
+	EHypConsOff    uint32
+	ConclConsLen   uint16
+	EHypConsLen    uint16
+	MinReplLen     uint16
+	KeyFromEHyp    byte
+}
+
+// MinimizeCandIndex stores disjoint rarest-(con, depth) buckets of assertions.
+type MinimizeCandIndex struct {
+	Ready          bool
+	BracketMatchOn bool
+	KeyToBucket    map[uint64]uint32
+	Buckets        [][]CandEntry
+	Fallback       []CandEntry
+	ConsPool       []TokenId
+}
+
+func (m *MinimizeCandIndex) Clear() {
+	m.Ready = false
+	m.BracketMatchOn = false
+	m.KeyToBucket = nil
+	m.Buckets = nil
+	m.Fallback = nil
+	m.ConsPool = nil
+}
+
+// MinCandIdx returns the Database's MinimizeCandIndex.
+func (db *Database) MinCandIdx() *MinimizeCandIndex { return &db.minCandIdx }
 
 // AxiomTraceIndex stores precomputed transitive essential-axiom bitsets per assertion ($a/$p).
 type AxiomTraceIndex struct {
@@ -461,6 +586,7 @@ func (db *Database) InvalidateAssertionIndex() {
 	db.syntaxByVarFirst = nil
 	db.stmtMatchInfo = nil
 	db.maxAssertionReqVars = 0
+	db.minCandIdx.Clear()
 }
 
 // EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token
@@ -795,6 +921,260 @@ func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
 		}
 	}
 	ax.NeedsPropagate = false
+}
+
+// EnsureMinimizeCandIndex builds disjoint rarest-(con, depth) assertion buckets once per DB.
+func (db *Database) EnsureMinimizeCandIndex(bracketClass []byte, bracketMatchOn bool) {
+	db.EnsureAssertionIndex()
+	idx := &db.minCandIdx
+	if idx.Ready && idx.BracketMatchOn == bracketMatchOn {
+		return
+	}
+	idx.Clear()
+	idx.BracketMatchOn = bracketMatchOn
+	idx.KeyToBucket = make(map[uint64]uint32, int(db.NumMathTokens)*2+16)
+
+	nToks := int(db.NumMathTokens)
+	isVar := db.TokenIsVar
+	isVarLen := len(isVar)
+	mathToks := db.MathTokens
+	isCon := func(tok TokenId) bool {
+		if tok < 0 || int(tok) >= nToks {
+			return false
+		}
+		if int(tok) < isVarLen {
+			return isVar[tok] == 0
+		}
+		return mathToks[tok].TokenType == TokCon
+	}
+
+	type rawInfo struct {
+		stmt           StmtId
+		minReplLen     uint16
+		conclMask      uint64
+		depthConclMask uint64
+		eHypMask       uint64
+		conclOff       uint32
+		conclLen       uint16
+		eHypOff        uint32
+		eHypLen        uint16
+		cKeyOff        uint32
+		cKeyLen        uint16
+		eKeyOff        uint32
+		eKeyLen        uint16
+	}
+
+	conFreq := make([]uint32, nToks)
+	keyFreq := make(map[uint64]uint32, nToks*4+16)
+	var keyPool []uint64
+	raws := make([]rawInfo, 0, int(db.NumStatements)/2)
+	var depths []uint16
+	conSeen := make([]uint32, nToks)
+	conGen := uint32(0)
+	var tmpKeys []uint64
+	consPool := idx.ConsPool
+
+	for s := StmtId(1); s <= db.NumStatements; s++ {
+		stType := db.Statements[s].Type
+		if stType != StmtA && stType != StmtP {
+			continue
+		}
+		mi := &db.stmtMatchInfo[s]
+		if mi.MinLen == 0 || mi.LacksDummyMap {
+			continue
+		}
+		reqHyps := db.ReqHypSpan(s)
+		ms := db.MathSpan(s)
+		depths = ComputeBracketDepths(ms, bracketClass, bracketMatchOn, depths)
+
+		minRepl := 1 + len(reqHyps)
+		if minRepl > 65535 {
+			minRepl = 65535
+		}
+		ri := rawInfo{
+			stmt:       s,
+			minReplLen: uint16(minRepl),
+			conclMask:  mi.ConstMask,
+		}
+
+		conGen++
+		if conGen == 0 {
+			clear(conSeen)
+			conGen = 1
+		}
+		ri.conclOff = uint32(len(consPool))
+		tmpKeys = tmpKeys[:0]
+		for i, tok := range ms {
+			if !isCon(tok) {
+				continue
+			}
+			if conSeen[tok] != conGen {
+				conSeen[tok] = conGen
+				consPool = append(consPool, tok)
+				conFreq[tok]++
+			}
+			d := depths[i]
+			if d != DepthUnknown {
+				if bracketMatchOn {
+					ri.depthConclMask |= HashConDepthBit(tok, d)
+				}
+				tmpKeys = append(tmpKeys, PackConDepthKey(tok, d))
+			}
+		}
+		cLen := len(consPool) - int(ri.conclOff)
+		if cLen > 65535 {
+			cLen = 65535
+		}
+		ri.conclLen = uint16(cLen)
+		if len(tmpKeys) > 1 {
+			slices.Sort(tmpKeys)
+			tmpKeys = slices.Compact(tmpKeys)
+		}
+		ckLen := len(tmpKeys)
+		if ckLen > 65535 {
+			ckLen = 65535
+		}
+		ri.cKeyOff = uint32(len(keyPool))
+		ri.cKeyLen = uint16(ckLen)
+		keyPool = append(keyPool, tmpKeys[:ckLen]...)
+		for i := 0; i < ckLen; i++ {
+			keyFreq[tmpKeys[i]]++
+		}
+
+		conGen++
+		if conGen == 0 {
+			clear(conSeen)
+			conGen = 1
+		}
+		ri.eHypOff = uint32(len(consPool))
+		tmpKeys = tmpKeys[:0]
+		for _, h := range reqHyps {
+			if db.Statements[h].Type != StmtE {
+				continue
+			}
+			hms := db.MathSpan(h)
+			depths = ComputeBracketDepths(hms, bracketClass, bracketMatchOn, depths)
+			for i, tok := range hms {
+				if !isCon(tok) {
+					continue
+				}
+				if conSeen[tok] != conGen {
+					conSeen[tok] = conGen
+					consPool = append(consPool, tok)
+					ri.eHypMask |= uint64(1) << (uint64(tok) & 63)
+				}
+				d := depths[i]
+				if d != DepthUnknown {
+					tmpKeys = append(tmpKeys, PackConDepthKey(tok, d))
+				}
+			}
+		}
+		eLen := len(consPool) - int(ri.eHypOff)
+		if eLen > 65535 {
+			eLen = 65535
+		}
+		ri.eHypLen = uint16(eLen)
+		if len(tmpKeys) > 1 {
+			slices.Sort(tmpKeys)
+			tmpKeys = slices.Compact(tmpKeys)
+		}
+		ekLen := len(tmpKeys)
+		if ekLen > 65535 {
+			ekLen = 65535
+		}
+		ri.eKeyOff = uint32(len(keyPool))
+		ri.eKeyLen = uint16(ekLen)
+		keyPool = append(keyPool, tmpKeys[:ekLen]...)
+		for i := 0; i < ekLen; i++ {
+			keyFreq[tmpKeys[i]]++
+		}
+		raws = append(raws, ri)
+	}
+	idx.ConsPool = consPool
+
+	for _, ri := range raws {
+		hasBest := false
+		var bestKey uint64
+		bestFreq := ^uint32(0)
+		var bestFromE byte
+
+		for i := 0; i < int(ri.cKeyLen); i++ {
+			key := keyPool[int(ri.cKeyOff)+i]
+			f := keyFreq[key]
+			if !hasBest || f < bestFreq {
+				hasBest = true
+				bestKey = key
+				bestFreq = f
+				bestFromE = 0
+			}
+		}
+		for i := 0; i < int(ri.eKeyLen); i++ {
+			key := keyPool[int(ri.eKeyOff)+i]
+			f := keyFreq[key]
+			if !hasBest || f < bestFreq {
+				hasBest = true
+				bestKey = key
+				bestFreq = f
+				bestFromE = 1
+			}
+		}
+
+		bestTok := TokenId(-1)
+		if hasBest {
+			bestTok = TokenId(bestKey >> 16)
+		}
+		rareCon2 := TokenId(-1)
+		rc2Freq := ^uint32(0)
+		for i := 0; i < int(ri.conclLen); i++ {
+			tok := consPool[int(ri.conclOff)+i]
+			if bestFromE == 0 && tok == bestTok {
+				continue
+			}
+			if f := conFreq[tok]; f < rc2Freq {
+				rc2Freq = f
+				rareCon2 = tok
+			}
+		}
+		rareECon := TokenId(-1)
+		reFreq := ^uint32(0)
+		for i := 0; i < int(ri.eHypLen); i++ {
+			tok := consPool[int(ri.eHypOff)+i]
+			if bestFromE == 1 && tok == bestTok {
+				continue
+			}
+			if f := conFreq[tok]; f < reFreq {
+				reFreq = f
+				rareECon = tok
+			}
+		}
+
+		entry := CandEntry{
+			ConclMask:      ri.conclMask,
+			DepthConclMask: ri.depthConclMask,
+			EHypMask:       ri.eHypMask,
+			Stmt:           ri.stmt,
+			RareCon2:       rareCon2,
+			RareECon:       rareECon,
+			ConclConsOff:   ri.conclOff,
+			EHypConsOff:    ri.eHypOff,
+			ConclConsLen:   ri.conclLen,
+			EHypConsLen:    ri.eHypLen,
+			MinReplLen:     ri.minReplLen,
+			KeyFromEHyp:    bestFromE,
+		}
+		if !hasBest {
+			idx.Fallback = append(idx.Fallback, entry)
+		} else {
+			bid, ok := idx.KeyToBucket[bestKey]
+			if !ok {
+				bid = uint32(len(idx.Buckets))
+				idx.KeyToBucket[bestKey] = bid
+				idx.Buckets = append(idx.Buckets, nil)
+			}
+			idx.Buckets[bid] = append(idx.Buckets[bid], entry)
+		}
+	}
+	idx.Ready = true
 }
 
 // InvalidateUsageIndex drops the show-usage reference cache.

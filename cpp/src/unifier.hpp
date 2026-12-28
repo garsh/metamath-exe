@@ -81,6 +81,10 @@ class Unifier {
   void resetDatabaseCache();
   void ensureConstAndBracketCaches();
   void ensureBracketClass();
+  bool bracketMatchOn() const noexcept { return bracketMatchOn_; }
+  const std::vector<uint8_t>& bracketClassRef() const noexcept {
+    return sharedBracketClass_ ? *sharedBracketClass_ : bracketClass_;
+  }
 
   // Substitutes bindings from state into trialScheme.
   MathString makeSubstUnif(bool& newVarFlag, std::span<const TokenId> trialScheme,
@@ -129,9 +133,6 @@ class Unifier {
   }
   const std::vector<uint8_t>& oneConstRef() const noexcept {
     return sharedOneConst_ ? *sharedOneConst_ : oneConst_;
-  }
-  const std::vector<uint8_t>& bracketClassRef() const noexcept {
-    return sharedBracketClass_ ? *sharedBracketClass_ : bracketClass_;
   }
 
   Database& db_;

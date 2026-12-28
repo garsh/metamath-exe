@@ -75,6 +75,7 @@ void Database::invalidateAssertionIndex() {
   syntaxByVarFirst_.clear();
   stmtMatchInfo_.clear();
   maxAssertionReqVars_ = 0;
+  minCandIdx_.clear();
 }
 
 uint64_t Database::mathConstMask(std::span<const TokenId> m) const noexcept {
@@ -340,6 +341,268 @@ void Database::propagateAxiomTrace(StmtId startStmt) {
     }
   }
   ax.needsPropagate = false;
+}
+
+void Database::computeBracketDepths(std::span<const TokenId> ms,
+                                    const std::vector<uint8_t>& bracketClass,
+                                    bool bracketMatchOn,
+                                    std::vector<uint16_t>& outDepths) {
+  const std::size_t n = ms.size();
+  outDepths.resize(n);
+  if (!bracketMatchOn) {
+    std::fill(outDepths.begin(), outDepths.end(), uint16_t{0});
+    return;
+  }
+  const std::size_t bcSz = bracketClass.size();
+  int p = 0, b = 0, k = 0, t = 0, u = 0;
+  bool bad = false;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (bad || p < 0 || b < 0 || k < 0 || t < 0 || u < 0 ||
+        p >= 15 || b >= 7 || k >= 7 || t >= 7 || u >= 7) {
+      outDepths[i] = kDepthUnknown;
+    } else {
+      outDepths[i] = static_cast<uint16_t>(
+          p | (b << 4) | (k << 7) | (t << 10) | (u << 13));
+    }
+    const TokenId tok = ms[i];
+    if (tok < 0 || static_cast<std::size_t>(tok) >= bcSz) continue;
+    const uint8_t c = bracketClass[static_cast<std::size_t>(tok)];
+    if (c == 0) continue;
+    switch (c) {
+      case 1: ++p; break;
+      case 2: if (--p < 0) bad = true; break;
+      case 3: ++b; break;
+      case 4: if (--b < 0) bad = true; break;
+      case 5: ++k; break;
+      case 6: if (--k < 0) bad = true; break;
+      case 7: ++t; break;
+      case 8: if (--t < 0) bad = true; break;
+      case 9: ++u; break;
+      case 10: if (--u < 0) bad = true; break;
+      default: break;
+    }
+  }
+}
+
+void Database::ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass,
+                                       bool bracketMatchOn) {
+  ensureAssertionIndex();
+  if (minCandIdx_.ready && minCandIdx_.bracketMatchOn == bracketMatchOn) return;
+
+  minCandIdx_.clear();
+  minCandIdx_.bracketMatchOn = bracketMatchOn;
+  const std::size_t nToks = static_cast<std::size_t>(numMathTokens);
+  const uint8_t* isVar = tokenIsVar.data();
+  const std::size_t isVarSz = tokenIsVar.size();
+  auto isCon = [&](TokenId tok) noexcept {
+    if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) return false;
+    const std::size_t ut = static_cast<std::size_t>(tok);
+    return ut < isVarSz ? (isVar[ut] == 0) : (mathTokens[ut].tokenType == kTokCon);
+  };
+
+  struct RawInfo {
+    StmtId stmt = 0;
+    uint16_t minReplLen = 0;
+    uint64_t conclMask = 0;
+    uint64_t depthConclMask = 0;
+    uint64_t eHypMask = 0;
+    uint32_t conclOff = 0;
+    uint16_t conclLen = 0;
+    uint32_t eHypOff = 0;
+    uint16_t eHypLen = 0;
+    uint32_t cKeyOff = 0;
+    uint16_t cKeyLen = 0;
+    uint32_t eKeyOff = 0;
+    uint16_t eKeyLen = 0;
+  };
+
+  std::vector<uint32_t> conFreq(nToks, 0);
+  FlatHashMap<uint64_t, uint32_t> keyFreq;
+  keyFreq.reserve(nToks * 4 + 16);
+  std::vector<uint64_t> keyPool;
+  std::vector<RawInfo> raws;
+  raws.reserve(static_cast<std::size_t>(numStatements) / 2);
+
+  std::vector<uint16_t> depths;
+  std::vector<uint32_t> conSeen(nToks, 0);
+  uint32_t conGen = 0;
+  std::vector<uint64_t> tmpKeys;
+  auto& consPool = minCandIdx_.consPool;
+
+  for (StmtId s = 1; s <= numStatements; ++s) {
+    const std::size_t us = static_cast<std::size_t>(s);
+    const char stType = statements[us].type;
+    if (stType != kStmtA && stType != kStmtP) continue;
+    const auto& mi = stmtMatchInfo_[us];
+    if (mi.minLen == 0 || mi.lacksDummyMap) continue;
+
+    const auto reqHyps = reqHypSpan(s);
+    const auto ms = mathSpan(s);
+    computeBracketDepths(ms, bracketClass, bracketMatchOn, depths);
+
+    RawInfo ri;
+    ri.stmt = s;
+    ri.minReplLen = static_cast<uint16_t>(std::min<std::size_t>(1 + reqHyps.size(), 65535));
+    ri.conclMask = mi.constMask;
+
+    // Conclusion constants & (con, depth) keys.
+    if (++conGen == 0) {
+      std::fill(conSeen.begin(), conSeen.end(), 0);
+      conGen = 1;
+    }
+    ri.conclOff = static_cast<uint32_t>(consPool.size());
+    tmpKeys.clear();
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+      const TokenId tok = ms[i];
+      if (!isCon(tok)) continue;
+      const std::size_t ut = static_cast<std::size_t>(tok);
+      if (conSeen[ut] != conGen) {
+        conSeen[ut] = conGen;
+        consPool.push_back(tok);
+        ++conFreq[ut];
+      }
+      const uint16_t d = depths[i];
+      if (d != kDepthUnknown) {
+        if (bracketMatchOn) ri.depthConclMask |= hashConDepthBit(tok, d);
+        tmpKeys.push_back(packConDepthKey(tok, d));
+      }
+    }
+    ri.conclLen = static_cast<uint16_t>(std::min<std::size_t>(consPool.size() - ri.conclOff, 65535));
+    if (tmpKeys.size() > 1) {
+      std::sort(tmpKeys.begin(), tmpKeys.end());
+      tmpKeys.erase(std::unique(tmpKeys.begin(), tmpKeys.end()), tmpKeys.end());
+    }
+    ri.cKeyOff = static_cast<uint32_t>(keyPool.size());
+    ri.cKeyLen = static_cast<uint16_t>(std::min<std::size_t>(tmpKeys.size(), 65535));
+    keyPool.insert(keyPool.end(), tmpKeys.begin(), tmpKeys.begin() + ri.cKeyLen);
+    for (std::size_t i = 0; i < ri.cKeyLen; ++i) {
+      ++keyFreq[tmpKeys[i]];
+    }
+
+    // $e hypothesis constants & (con, depth) keys.
+    if (++conGen == 0) {
+      std::fill(conSeen.begin(), conSeen.end(), 0);
+      conGen = 1;
+    }
+    ri.eHypOff = static_cast<uint32_t>(consPool.size());
+    tmpKeys.clear();
+    for (StmtId h : reqHyps) {
+      if (statements[static_cast<std::size_t>(h)].type != kStmtE) continue;
+      const auto hms = mathSpan(h);
+      computeBracketDepths(hms, bracketClass, bracketMatchOn, depths);
+      for (std::size_t i = 0; i < hms.size(); ++i) {
+        const TokenId tok = hms[i];
+        if (!isCon(tok)) continue;
+        const std::size_t ut = static_cast<std::size_t>(tok);
+        if (conSeen[ut] != conGen) {
+          conSeen[ut] = conGen;
+          consPool.push_back(tok);
+          ri.eHypMask |= uint64_t{1} << (static_cast<uint64_t>(tok) & 63U);
+        }
+        const uint16_t d = depths[i];
+        if (d != kDepthUnknown) {
+          tmpKeys.push_back(packConDepthKey(tok, d));
+        }
+      }
+    }
+    ri.eHypLen = static_cast<uint16_t>(std::min<std::size_t>(consPool.size() - ri.eHypOff, 65535));
+    if (tmpKeys.size() > 1) {
+      std::sort(tmpKeys.begin(), tmpKeys.end());
+      tmpKeys.erase(std::unique(tmpKeys.begin(), tmpKeys.end()), tmpKeys.end());
+    }
+    ri.eKeyOff = static_cast<uint32_t>(keyPool.size());
+    ri.eKeyLen = static_cast<uint16_t>(std::min<std::size_t>(tmpKeys.size(), 65535));
+    keyPool.insert(keyPool.end(), tmpKeys.begin(), tmpKeys.begin() + ri.eKeyLen);
+    for (std::size_t i = 0; i < ri.eKeyLen; ++i) {
+      ++keyFreq[tmpKeys[i]];
+    }
+
+    raws.push_back(ri);
+  }
+
+  // Assign each assertion to exactly one disjoint bucket keyed by its rarest (con, depth).
+  for (const RawInfo& ri : raws) {
+    bool hasBest = false;
+    uint64_t bestKey = 0;
+    uint32_t bestFreq = UINT32_MAX;
+    uint8_t bestFromE = 0;
+
+    for (std::size_t i = 0; i < ri.cKeyLen; ++i) {
+      const uint64_t key = keyPool[ri.cKeyOff + i];
+      const uint32_t f = keyFreq[key];
+      if (!hasBest || f < bestFreq) {
+        hasBest = true;
+        bestKey = key;
+        bestFreq = f;
+        bestFromE = 0;
+      }
+    }
+    for (std::size_t i = 0; i < ri.eKeyLen; ++i) {
+      const uint64_t key = keyPool[ri.eKeyOff + i];
+      const uint32_t f = keyFreq[key];
+      if (!hasBest || f < bestFreq) {
+        hasBest = true;
+        bestKey = key;
+        bestFreq = f;
+        bestFromE = 1;
+      }
+    }
+
+    const TokenId bestTok = hasBest ? static_cast<TokenId>(bestKey >> 16) : -1;
+    TokenId rareCon2 = -1;
+    uint32_t rc2Freq = UINT32_MAX;
+    for (std::size_t i = 0; i < ri.conclLen; ++i) {
+      const TokenId tok = consPool[ri.conclOff + i];
+      if (bestFromE == 0 && tok == bestTok) continue;
+      const uint32_t f = conFreq[static_cast<std::size_t>(tok)];
+      if (f < rc2Freq) {
+        rc2Freq = f;
+        rareCon2 = tok;
+      }
+    }
+    TokenId rareECon = -1;
+    uint32_t reFreq = UINT32_MAX;
+    for (std::size_t i = 0; i < ri.eHypLen; ++i) {
+      const TokenId tok = consPool[ri.eHypOff + i];
+      if (bestFromE == 1 && tok == bestTok) continue;
+      const uint32_t f = conFreq[static_cast<std::size_t>(tok)];
+      if (f < reFreq) {
+        reFreq = f;
+        rareECon = tok;
+      }
+    }
+
+    CandEntry entry;
+    entry.conclMask = ri.conclMask;
+    entry.depthConclMask = ri.depthConclMask;
+    entry.eHypMask = ri.eHypMask;
+    entry.stmt = ri.stmt;
+    entry.rareCon2 = rareCon2;
+    entry.rareECon = rareECon;
+    entry.conclConsOff = ri.conclOff;
+    entry.eHypConsOff = ri.eHypOff;
+    entry.conclConsLen = ri.conclLen;
+    entry.eHypConsLen = ri.eHypLen;
+    entry.minReplLen = ri.minReplLen;
+    entry.keyFromEHyp = bestFromE;
+
+    if (!hasBest) {
+      minCandIdx_.fallback.push_back(entry);
+    } else {
+      auto it = minCandIdx_.keyToBucket.find(bestKey);
+      uint32_t bid = 0;
+      if (it == minCandIdx_.keyToBucket.end()) {
+        bid = static_cast<uint32_t>(minCandIdx_.buckets.size());
+        minCandIdx_.keyToBucket.emplace(bestKey, bid);
+        minCandIdx_.buckets.emplace_back();
+      } else {
+        bid = it->second;
+      }
+      minCandIdx_.buckets[bid].push_back(entry);
+    }
+  }
+
+  minCandIdx_.ready = true;
 }
 
 void Database::resetMarkupCache() {

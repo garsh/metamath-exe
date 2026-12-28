@@ -2779,7 +2779,238 @@ func (s *session) handleMinimizeWith() {
 				})
 			}
 			eligible = slices.Compact(eligible)
-		} else if useParallel {
+		}
+		useEligibleList := exactLabelList || useParallel || (hasWild && !mayGrow && !s.db.HasDuplicateLabels)
+		useCandIndex := false
+		var candHasCon []byte
+		var candHasHypCon []byte
+		var candConclMask, candDepthMask, candHypMask uint64
+		var candBucketMaxSl []int32
+		var candActiveBuckets []uint32
+		var candDepthBuf []uint16
+		var candUidMaxSl []int32
+		var bcRef []byte
+		bmOn := false
+
+		scanTargetKeys := func() bool {
+			expanded := false
+			ci := s.db.MinCandIdx()
+			pidx := s.pa.PipIdxSnapshot()
+			nToks := int(s.db.NumMathTokens)
+			isVar := s.db.TokenIsVar
+			isVarLen := len(isVar)
+			mathToks := s.db.MathTokens
+			isCon := func(tok TokenId) bool {
+				if tok < 0 || int(tok) >= nToks {
+					return false
+				}
+				if int(tok) < isVarLen {
+					return isVar[tok] == 0
+				}
+				return mathToks[tok].TokenType == TokCon
+			}
+			if len(candHasCon) != nToks {
+				candHasCon = make([]byte, nToks)
+				candHasHypCon = make([]byte, nToks)
+				candBucketMaxSl = make([]int32, len(ci.Buckets))
+				for i := range candBucketMaxSl {
+					candBucketMaxSl[i] = -1
+				}
+				candActiveBuckets = candActiveBuckets[:0]
+				candConclMask, candDepthMask, candHypMask = 0, 0, 0
+				expanded = true
+			}
+			numU := len(pidx.uniqueTarget)
+			if cap(candUidMaxSl) < numU {
+				candUidMaxSl = make([]int32, numU)
+			} else {
+				candUidMaxSl = candUidMaxSl[:numU]
+				clear(candUidMaxSl)
+			}
+			for step := 0; step < len(s.pa.Pip.Proof); step++ {
+				if pidx.stepHasDummy[step] {
+					continue
+				}
+				uid := pidx.stepUniqueId[step]
+				if uid < 0 {
+					continue
+				}
+				sl := int32(pidx.stepSublen[step])
+				if sl > candUidMaxSl[uid] {
+					candUidMaxSl[uid] = sl
+				}
+			}
+			for uid := 0; uid < numU; uid++ {
+				slen := candUidMaxSl[uid]
+				if slen == 0 {
+					continue
+				}
+				tgt := pidx.uniqueTarget[uid]
+				candDepthBuf = ComputeBracketDepths(tgt, bcRef, bmOn, candDepthBuf)
+				for i, tok := range tgt {
+					if !isCon(tok) {
+						continue
+					}
+					if candHasCon[tok] == 0 {
+						candHasCon[tok] = 1
+						expanded = true
+					}
+					if candHasHypCon[tok] == 0 {
+						candHasHypCon[tok] = 1
+						expanded = true
+					}
+					bit := uint64(1) << (uint64(tok) & 63)
+					candConclMask |= bit
+					candHypMask |= bit
+					d := candDepthBuf[i]
+					if d != DepthUnknown {
+						if bmOn {
+							candDepthMask |= HashConDepthBit(tok, d)
+						}
+						if bid, ok := ci.KeyToBucket[PackConDepthKey(tok, d)]; ok {
+							if candBucketMaxSl[bid] < 0 {
+								candActiveBuckets = append(candActiveBuckets, bid)
+								candBucketMaxSl[bid] = slen
+								expanded = true
+							} else if slen > candBucketMaxSl[bid] {
+								candBucketMaxSl[bid] = slen
+								expanded = true
+							}
+						}
+					}
+				}
+			}
+			for _, h := range s.db.ReqHypSpan(proveStmt) {
+				hms := s.db.MathSpan(h)
+				candDepthBuf = ComputeBracketDepths(hms, bcRef, bmOn, candDepthBuf)
+				for i, tok := range hms {
+					if !isCon(tok) {
+						continue
+					}
+					candHasHypCon[tok] = 1
+					candHypMask |= uint64(1) << (uint64(tok) & 63)
+					d := candDepthBuf[i]
+					if d != DepthUnknown {
+						if bid, ok := ci.KeyToBucket[PackConDepthKey(tok, d)]; ok {
+							if candBucketMaxSl[bid] < 0 {
+								candActiveBuckets = append(candActiveBuckets, bid)
+								candBucketMaxSl[bid] = 0
+								expanded = true
+							}
+						}
+					}
+				}
+			}
+			return expanded
+		}
+
+		fillFromCandIndex := func(afterStmt StmtId, useAfter bool, out []StmtId) []StmtId {
+			ci := s.db.MinCandIdx()
+			consData := ci.ConsPool
+			out = out[:0]
+			checkEntry := func(e *CandEntry, bMaxSl int32) {
+				if e.Stmt >= proveStmt {
+					return
+				}
+				if useAfter {
+					if (forwFlag && e.Stmt <= afterStmt) || (!forwFlag && e.Stmt >= afterStmt) {
+						return
+					}
+				}
+				if e.KeyFromEHyp == 0 && bMaxSl <= int32(e.MinReplLen) {
+					return
+				}
+				if e.RareCon2 >= 0 && candHasCon[e.RareCon2] == 0 {
+					return
+				}
+				if e.RareECon >= 0 && candHasHypCon[e.RareECon] == 0 {
+					return
+				}
+				if e.ConclMask&^candConclMask != 0 {
+					return
+				}
+				if bmOn && e.DepthConclMask&^candDepthMask != 0 {
+					return
+				}
+				if e.EHypMask&^candHypMask != 0 {
+					return
+				}
+				if useFastAxiomTrace && !s.db.CandidateAxiomsOk(e.Stmt, targetAxWords, targetAxP0, targetAxP1) {
+					return
+				}
+				for i := uint16(0); i < e.ConclConsLen; i++ {
+					if candHasCon[consData[int(e.ConclConsOff)+int(i)]] == 0 {
+						return
+					}
+				}
+				for i := uint16(0); i < e.EHypConsLen; i++ {
+					if candHasHypCon[consData[int(e.EHypConsOff)+int(i)]] == 0 {
+						return
+					}
+				}
+				if _, _, _, ok := isEligible(e.Stmt); !ok {
+					return
+				}
+				out = append(out, e.Stmt)
+			}
+			for _, bid := range candActiveBuckets {
+				bMaxSl := candBucketMaxSl[bid]
+				b := ci.Buckets[bid]
+				for i := range b {
+					if b[i].Stmt >= proveStmt {
+						break
+					}
+					checkEntry(&b[i], bMaxSl)
+				}
+			}
+			for i := range ci.Fallback {
+				if ci.Fallback[i].Stmt >= proveStmt {
+					break
+				}
+				checkEntry(&ci.Fallback[i], int32(1<<30))
+			}
+			if forwFlag {
+				slices.Sort(out)
+			} else {
+				slices.SortFunc(out, func(a, b StmtId) int {
+					if a > b {
+						return -1
+					}
+					if a < b {
+						return 1
+					}
+					return 0
+				})
+			}
+			return out
+		}
+
+		if !exactLabelList && hasWild && !mayGrow && !s.db.HasDuplicateLabels {
+			s.db.EnsureAssertionIndex()
+			s.unifier.ensureConstAndBracketCaches()
+			s.unifier.ensureBracketClass()
+			bmOn = s.unifier.BracketMatchOn()
+			bcRef = s.unifier.BracketClass()
+			s.db.EnsureMinimizeCandIndex(bcRef, bmOn)
+			s.pa.ensurePipIndex()
+			if pass == 1 && origPipIdx == nil && !s.pa.ProofChangedFlag {
+				origPipIdx = s.pa.PipIdxSnapshot()
+			}
+			if p := s.pa.PipIdxSnapshot(); p != nil && len(p.dummySteps) == 0 {
+				useCandIndex = true
+				scanTargetKeys()
+				eligible = fillFromCandIndex(0, false, eligible)
+				if len(eligible) == 0 && prntStatus == 0 {
+					for sk := StmtId(1); sk < proveStmt; sk++ {
+						if _, _, _, ok := isEligible(sk); ok {
+							prntStatus = 1
+							break
+						}
+					}
+				}
+			}
+		}
+		if !exactLabelList && !useCandIndex && useEligibleList {
 			eligible = make([]StmtId, 0, int(proveStmt)/3)
 			for sk := kStart; inRange(sk); sk += kStep {
 				if _, _, _, ok := isEligible(sk); ok {
@@ -2787,7 +3018,6 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 		}
-		useEligibleList := exactLabelList || useParallel
 		tinyExactSkip := exactLabelList && !mayGrow && len(eligible) <= 4
 
 		for k := kStart; inRange(k); {
@@ -3057,6 +3287,24 @@ func (s *session) handleMinimizeWith() {
 			s.pa.ProofChangedFlag = true
 			saveRevert = s.pa.Pip.Clone()
 			workersSynced = false
+			if useCandIndex {
+				s.pa.ensurePipIndex()
+				if len(s.pa.PipIdxSnapshot().dummySteps) == 0 {
+					if scanTargetKeys() {
+						eligible = fillFromCandIndex(k, true, eligible)
+						eligPos = 0
+					}
+				} else {
+					useCandIndex = false
+					eligible = eligible[:0]
+					for sk := k + kStep; inRange(sk); sk += kStep {
+						if _, _, _, ok := isEligible(sk); ok {
+							eligible = append(eligible, sk)
+						}
+					}
+					eligPos = 0
+				}
+			}
 			k += kStep
 		}
 

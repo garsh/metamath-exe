@@ -2558,8 +2558,191 @@ class Session {
         }
         eligible.erase(std::unique(eligible.begin(), eligible.end()), eligible.end());
       }
-      const bool useEligibleList = exactLabelList || useParallel;
-      if (useParallel && !exactLabelList) {
+      const bool useEligibleList = exactLabelList || useParallel || (hasWild && !mayGrow && !db_.hasDuplicateLabels);
+      bool useCandIndex = false;
+      std::vector<uint8_t> candHasCon;
+      std::vector<uint8_t> candHasHypCon;
+      uint64_t candConclMask = 0;
+      uint64_t candDepthMask = 0;
+      uint64_t candHypMask = 0;
+      std::vector<int32_t> candBucketMaxSl;
+      std::vector<uint32_t> candActiveBuckets;
+      std::vector<uint16_t> candDepthBuf;
+      std::vector<int32_t> candUidMaxSl;
+      const auto& bcRef = unifier_.bracketClassRef();
+      bool bmOn = false;
+
+      auto scanTargetKeys = [&](bool& outExpanded) {
+        outExpanded = false;
+        const auto& ci = db_.minimizeCandIndex();
+        const PipIndex& pidx = *pa_.pipIdxSnapshot();
+        const std::size_t nToks = static_cast<std::size_t>(db_.numMathTokens);
+        const uint8_t* isVar = db_.tokenIsVar.data();
+        const std::size_t isVarSz = db_.tokenIsVar.size();
+        auto isCon = [&](TokenId tok) noexcept {
+          if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) return false;
+          const std::size_t ut = static_cast<std::size_t>(tok);
+          return ut < isVarSz ? (isVar[ut] == 0) : (db_.mathTokens[ut].tokenType == kTokCon);
+        };
+        if (candHasCon.size() != nToks) {
+          candHasCon.assign(nToks, 0);
+          candHasHypCon.assign(nToks, 0);
+          candBucketMaxSl.assign(ci.buckets.size(), -1);
+          candActiveBuckets.clear();
+          candConclMask = 0;
+          candDepthMask = 0;
+          candHypMask = 0;
+          outExpanded = true;
+        }
+        const std::size_t numU = pidx.uniqueRepStep.size();
+        candUidMaxSl.assign(numU, 0);
+        for (std::size_t step = 0; step < pa_.pip.proof.size(); ++step) {
+          if (pidx.stepHasDummy[step]) continue;
+          const int32_t uid = pidx.stepUniqueId[step];
+          if (uid < 0) continue;
+          const int32_t sl = static_cast<int32_t>(pidx.stepSublen[step]);
+          if (sl > candUidMaxSl[static_cast<std::size_t>(uid)]) {
+            candUidMaxSl[static_cast<std::size_t>(uid)] = sl;
+          }
+        }
+        for (std::size_t uid = 0; uid < numU; ++uid) {
+          const int32_t slen = candUidMaxSl[uid];
+          if (slen == 0) continue;
+          const std::span<const TokenId> tgt =
+              pa_.pip.target[static_cast<std::size_t>(pidx.uniqueRepStep[uid])];
+          Database::computeBracketDepths(tgt, bcRef, bmOn, candDepthBuf);
+          for (std::size_t i = 0; i < tgt.size(); ++i) {
+            const TokenId tok = tgt[i];
+            if (!isCon(tok)) continue;
+            const std::size_t ut = static_cast<std::size_t>(tok);
+            if (!candHasCon[ut]) {
+              candHasCon[ut] = 1;
+              outExpanded = true;
+            }
+            if (!candHasHypCon[ut]) {
+              candHasHypCon[ut] = 1;
+              outExpanded = true;
+            }
+            const uint64_t bit = uint64_t{1} << (static_cast<uint64_t>(tok) & 63U);
+            candConclMask |= bit;
+            candHypMask |= bit;
+            const uint16_t d = candDepthBuf[i];
+            if (d != Database::kDepthUnknown) {
+              if (bmOn) candDepthMask |= Database::hashConDepthBit(tok, d);
+              auto it = ci.keyToBucket.find(Database::packConDepthKey(tok, d));
+              if (it != ci.keyToBucket.end()) {
+                const uint32_t bid = it->second;
+                if (candBucketMaxSl[bid] < 0) {
+                  candActiveBuckets.push_back(bid);
+                  candBucketMaxSl[bid] = slen;
+                  outExpanded = true;
+                } else if (slen > candBucketMaxSl[bid]) {
+                  candBucketMaxSl[bid] = slen;
+                  outExpanded = true;
+                }
+              }
+            }
+          }
+        }
+        for (StmtId h : db_.reqHypSpan(proveStmt)) {
+          const auto hms = db_.mathSpan(h);
+          Database::computeBracketDepths(hms, bcRef, bmOn, candDepthBuf);
+          for (std::size_t i = 0; i < hms.size(); ++i) {
+            const TokenId tok = hms[i];
+            if (!isCon(tok)) continue;
+            const std::size_t ut = static_cast<std::size_t>(tok);
+            candHasHypCon[ut] = 1;
+            candHypMask |= uint64_t{1} << (static_cast<uint64_t>(tok) & 63U);
+            const uint16_t d = candDepthBuf[i];
+            if (d != Database::kDepthUnknown) {
+              auto it = ci.keyToBucket.find(Database::packConDepthKey(tok, d));
+              if (it != ci.keyToBucket.end()) {
+                const uint32_t bid = it->second;
+                if (candBucketMaxSl[bid] < 0) {
+                  candActiveBuckets.push_back(bid);
+                  candBucketMaxSl[bid] = 0;
+                  outExpanded = true;
+                }
+              }
+            }
+          }
+        }
+      };
+
+      auto fillFromCandIndex = [&](StmtId afterStmt, bool useAfter, std::vector<StmtId>& out) {
+        const auto& ci = db_.minimizeCandIndex();
+        const TokenId* consData = ci.consPool.data();
+        out.clear();
+        auto checkEntry = [&](const Database::CandEntry& e, int32_t bMaxSl) {
+          if (e.stmt >= proveStmt) return;
+          if (useAfter) {
+            if (forwFlag ? (e.stmt <= afterStmt) : (e.stmt >= afterStmt)) return;
+          }
+          if (!e.keyFromEHyp && bMaxSl <= static_cast<int32_t>(e.minReplLen)) return;
+          if (e.rareCon2 >= 0 && !candHasCon[static_cast<std::size_t>(e.rareCon2)]) return;
+          if (e.rareECon >= 0 && !candHasHypCon[static_cast<std::size_t>(e.rareECon)]) return;
+          if ((e.conclMask & ~candConclMask) != 0) return;
+          if (bmOn && (e.depthConclMask & ~candDepthMask) != 0) return;
+          if ((e.eHypMask & ~candHypMask) != 0) return;
+          if (useFastAxiomTrace &&
+              !db_.candidateAxiomsOk(e.stmt, targetAxWords, targetAxP0, targetAxP1)) {
+            return;
+          }
+          for (uint16_t i = 0; i < e.conclConsLen; ++i) {
+            if (!candHasCon[static_cast<std::size_t>(consData[e.conclConsOff + i])]) return;
+          }
+          for (uint16_t i = 0; i < e.eHypConsLen; ++i) {
+            if (!candHasHypCon[static_cast<std::size_t>(consData[e.eHypConsOff + i])]) return;
+          }
+          char tmpT = 0;
+          if (!isEligible(e.stmt, tmpT)) return;
+          out.push_back(e.stmt);
+        };
+        for (uint32_t bid : candActiveBuckets) {
+          const int32_t bMaxSl = candBucketMaxSl[bid];
+          for (const auto& e : ci.buckets[bid]) {
+            if (e.stmt >= proveStmt) break;
+            checkEntry(e, bMaxSl);
+          }
+        }
+        for (const auto& e : ci.fallback) {
+          if (e.stmt >= proveStmt) break;
+          checkEntry(e, INT32_MAX);
+        }
+        if (forwFlag) {
+          std::sort(out.begin(), out.end());
+        } else {
+          std::sort(out.begin(), out.end(), std::greater<StmtId>());
+        }
+      };
+
+      if (!exactLabelList && hasWild && !mayGrow && !db_.hasDuplicateLabels) {
+        db_.ensureAssertionIndex();
+        unifier_.ensureConstAndBracketCaches();
+        unifier_.ensureBracketClass();
+        bmOn = unifier_.bracketMatchOn();
+        db_.ensureMinimizeCandIndex(unifier_.bracketClassRef(), bmOn);
+        pa_.ensurePipIndex();
+        if (pass == 1 && !origPipIdx && !pa_.proofChangedFlag) {
+          origPipIdx = pa_.pipIdxSnapshot();
+        }
+        if (pa_.pipIdxSnapshot() && pa_.pipIdxSnapshot()->dummySteps.empty()) {
+          useCandIndex = true;
+          bool dummyExp = false;
+          scanTargetKeys(dummyExp);
+          fillFromCandIndex(0, false, eligible);
+          if (eligible.empty() && prntStatus == 0) {
+            for (StmtId sk = 1; sk < proveStmt; ++sk) {
+              char tmpT = 0;
+              if (isEligible(sk, tmpT)) {
+                prntStatus = 1;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!exactLabelList && !useCandIndex && useEligibleList) {
         eligible.reserve(static_cast<std::size_t>(proveStmt) / 3);
         for (StmtId sk = kStart; inRange(sk); sk += kStep) {
           char tmpT = 0;
@@ -2791,6 +2974,28 @@ class Session {
         pa_.proofChangedFlag = true;
         saveRevert = pa_.pip;
         workersSynced = false;
+        if (useCandIndex) {
+          pa_.ensurePipIndex();
+          if (pa_.pipIdxSnapshot()->dummySteps.empty()) {
+            bool expanded = false;
+            scanTargetKeys(expanded);
+            if (expanded) {
+              std::vector<StmtId> refreshed;
+              fillFromCandIndex(k, true, refreshed);
+              eligible = std::move(refreshed);
+              eligPos = 0;
+            }
+          } else {
+            // Unexpected dummy step appeared; finish remainder linearly.
+            useCandIndex = false;
+            eligible.clear();
+            for (StmtId sk = k + kStep; inRange(sk); sk += kStep) {
+              char tmpT = 0;
+              if (isEligible(sk, tmpT)) eligible.push_back(sk);
+            }
+            eligPos = 0;
+          }
+        }
         k += kStep;
       }
 
