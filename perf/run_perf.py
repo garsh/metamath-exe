@@ -216,6 +216,15 @@ BENCHMARKS: Tuple[BenchmarkSpec, ...] = (
         description="Render 9 HTML statement pages from iset.mm",
         expect_files=("wi.html", "ax-1.html", "mp2.html", "alrimiv.html"),
     ),
+    BenchmarkSpec(
+        name="minimize_all_ql",
+        category="pa",
+        suites=("quick", "standard", "full"),
+        db="ql.mm",
+        commands="minimize_all * /allow * /no_new ax-* /brief\n",
+        description="Built-in MINIMIZE_ALL * across all theorems in ql.mm",
+        expect_substrings=("MINIMIZE_ALL: checked ",),
+    ),
     # --- standard: adds flagship set.mm benchmarks ---
     BenchmarkSpec(
         name="parse_set",
@@ -291,6 +300,24 @@ BENCHMARKS: Tuple[BenchmarkSpec, ...] = (
         description="Proof Assistant minimize_with * on infpnlem2 (set.mm)",
         expect_substrings=("Scanning forward through statements...", "Exiting the Proof Assistant"),
     ),
+    BenchmarkSpec(
+        name="minimize_all_nf",
+        category="pa",
+        suites=("standard", "full"),
+        db="nf.mm",
+        commands="minimize_all * /allow * /no_new ax-* /brief\n",
+        description="Built-in MINIMIZE_ALL * across all theorems in nf.mm",
+        expect_substrings=("MINIMIZE_ALL: checked ",),
+    ),
+    BenchmarkSpec(
+        name="minimize_all_set_single",
+        category="pa",
+        suites=("standard", "full"),
+        db="set.mm",
+        commands="minimize_all * /with mp2 /allow * /no_new ax-* /dry_run /brief\n",
+        description="Built-in MINIMIZE_ALL * /with mp2 dry run on set.mm",
+        expect_substrings=("MINIMIZE_ALL: checked ",),
+    ),
     # --- full: adds heavy stress cases ---
     BenchmarkSpec(
         name="write_rewrap_set",
@@ -329,6 +356,16 @@ BENCHMARKS: Tuple[BenchmarkSpec, ...] = (
         description="Proof Assistant minimize_with * on sqrt2irr (set.mm)",
         expect_substrings=("Scanning forward through statements...", "Exiting the Proof Assistant"),
     ),
+    BenchmarkSpec(
+        name="minimize_all_iset",
+        category="pa",
+        suites=("full",),
+        db="iset.mm",
+        commands="minimize_all * /allow * /no_new ax-* /dry_run /brief\n",
+        description="Built-in MINIMIZE_ALL * dry run across all theorems in iset.mm",
+        expect_substrings=("MINIMIZE_ALL: checked ",),
+        timeout_s=600.0,
+    ),
     # --- long: standalone multi-minute real-world stress tests ---
     BenchmarkSpec(
         name="pa_minimize_areacirc",
@@ -351,6 +388,27 @@ BENCHMARKS: Tuple[BenchmarkSpec, ...] = (
             "has been saved internally.",
             "source statement(s) were written.",
             "Exiting the Proof Assistant",
+        ),
+        expect_files=("out.mm",),
+        timeout_s=LONG_DEFAULT_TIMEOUT_S,
+    ),
+    BenchmarkSpec(
+        name="minimize_all_set_full",
+        category="pa",
+        suites=("long",),
+        db="set.mm",
+        commands=(
+            "minimize_all * /allow * /no_new ax-* /brief /time\n"
+            "write source out.mm /rewrap\n"
+            "quit\n"
+        ),
+        description=(
+            "Full-database wildcard MINIMIZE_ALL * across all 48,698 $p statements "
+            "in set.mm (/allow * /no_new ax-*) and rewrap out.mm"
+        ),
+        expect_substrings=(
+            "MINIMIZE_ALL: checked ",
+            "source statement(s) were written.",
         ),
         expect_files=("out.mm",),
         timeout_s=LONG_DEFAULT_TIMEOUT_S,

@@ -62,13 +62,19 @@ class SyntheticTests(unittest.TestCase):
 class RunPerfUnitTests(unittest.TestCase):
     def test_long_suite_is_standalone_and_has_areacirc(self) -> None:
         self.assertIn("pa_minimize_areacirc", run_perf.BENCHMARK_BY_NAME)
+        self.assertIn("minimize_all_set_full", run_perf.BENCHMARK_BY_NAME)
         long_specs = run_perf.select_benchmarks("long")
-        self.assertEqual([s.name for s in long_specs], ["pa_minimize_areacirc"])
+        self.assertEqual(
+            [s.name for s in long_specs],
+            ["pa_minimize_areacirc", "minimize_all_set_full"],
+        )
         full_names = {s.name for s in run_perf.select_benchmarks("full")}
         self.assertNotIn("pa_minimize_areacirc", full_names)
-        spec = run_perf.BENCHMARK_BY_NAME["pa_minimize_areacirc"]
-        self.assertEqual(spec.timeout_s, run_perf.LONG_DEFAULT_TIMEOUT_S)
-        self.assertEqual(spec.expect_files, ("out.mm",))
+        self.assertNotIn("minimize_all_set_full", full_names)
+        for name in ("pa_minimize_areacirc", "minimize_all_set_full"):
+            spec = run_perf.BENCHMARK_BY_NAME[name]
+            self.assertEqual(spec.timeout_s, run_perf.LONG_DEFAULT_TIMEOUT_S)
+            self.assertEqual(spec.expect_files, ("out.mm",))
 
     def test_resolve_run_settings_and_timeout(self) -> None:
         self.assertEqual(run_perf.resolve_run_settings("standard", None, None), (3, 1))

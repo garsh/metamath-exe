@@ -166,10 +166,10 @@ Suites `core`, `quick`, `standard`, and `full` are cumulative; `long` is a stand
 | Suite | Benchmarks | Databases | Purpose |
 | --- | ---: | --- | --- |
 | `core` | 5 | synthetic `.mm` + `tests/big-unifier.mm` | Fast self-contained check; no external DBs needed |
-| `quick` | 15 | `core` + `ql.mm`, `nf.mm`, `iset.mm` | Fast real-database iteration loop |
-| `standard` | 23 | `quick` + `set.mm` | Default comparison baseline |
-| `full` | 27 | `standard` + heavy stress cases | Deep profiling (`write /rewrap`, `show usage *`, `compress nf.mm`, `sqrt2irr`) |
-| `long` | 1 | `set.mm` (standalone) | Multi-minute stress test (`pa_minimize_areacirc`: `minimize */allow */no_new ax-*`, `save new /compressed`, `write source out.mm /rewrap`); defaults to `--runs 1 --warmup 0` and a `3600`s timeout |
+| `quick` | 16 | `core` + `ql.mm`, `nf.mm`, `iset.mm` | Fast real-database iteration loop |
+| `standard` | 26 | `quick` + `set.mm` | Default comparison baseline |
+| `full` | 31 | `standard` + heavy stress cases | Deep profiling (`write /rewrap`, `show usage *`, `compress nf.mm`, `sqrt2irr`, `minimize_all_iset`) |
+| `long` | 2 | `set.mm` (standalone) | Multi-minute stress tests (`pa_minimize_areacirc`, `minimize_all_set_full`); defaults to `--runs 1 --warmup 0` and a `3600`s timeout |
 
 Categories: `parse`, `verify`, `markup`, `query`, `compress`, `write`, `pa`, `html`.
 
@@ -231,4 +231,15 @@ Validation fails on non-zero exit codes, `?BUG CHECK`, `?Error`, missing/empty e
 
 ```sh
 python3 -m unittest discover -s perf -v
+```
+
+### Built-in `MINIMIZE_ALL` fast path (for `set.mm`'s `scripts/minimize-all`)
+
+In `metamath-cpp` and `metamath-go`, `scripts/minimize-all` can be replaced with a single built-in invocation:
+
+```sh
+./cpp/metamath-cpp "read \"${mmfile}\"" \
+    "minimize_all * /with \"${theorem}\" ${start_flag} ${end_flag} /allow * /no_new ax-*" \
+    "write source \"${mmfile}\" /rewrap" \
+    quit
 ```

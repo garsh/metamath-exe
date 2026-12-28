@@ -69,10 +69,10 @@ standalone multi-minute stress suite:
 | Suite | Count | Databases | Typical purpose |
 | --- | ---: | --- | --- |
 | `core` | 5 | synthetic `.mm` + `tests/big-unifier.mm` | Fast CI/offline check; zero external DBs |
-| `quick` | 15 | `core` + `ql.mm`, `nf.mm`, `iset.mm` | Fast real-world iteration loop |
-| `standard` | 23 | `quick` + `set.mm` | Default full comparison baseline |
-| `full` | 27 | `standard` + heavy stress cases | Deep profiling (`write /rewrap`, `show usage *`, `compress nf.mm`, `sqrt2irr`) |
-| `long` | 1 | `set.mm` (standalone) | Multi-minute stress test (`pa_minimize_areacirc`: `minimize */allow */no_new ax-*`, `save new /compressed`, `write source out.mm /rewrap`); defaults to `--runs 1 --warmup 0` and a `3600`s timeout |
+| `quick` | 16 | `core` + `ql.mm`, `nf.mm`, `iset.mm` | Fast real-world iteration loop |
+| `standard` | 26 | `quick` + `set.mm` | Default full comparison baseline |
+| `full` | 31 | `standard` + heavy stress cases | Deep profiling (`write /rewrap`, `show usage *`, `compress nf.mm`, `sqrt2irr`, `minimize_all_iset`) |
+| `long` | 2 | `set.mm` (standalone) | Multi-minute stress tests (`pa_minimize_areacirc`, `minimize_all_set_full`); defaults to `--runs 1 --warmup 0` and a `3600`s timeout |
 
 Unavailable real databases are skipped with a stderr note. Pass `--db-dir PATH`
 if your `.mm` files live outside the repository root.
@@ -87,7 +87,7 @@ if your `.mm` files live outside the repository root.
 | `query` | `search`, `show trace_back`, and `show usage` |
 | `compress` | `save proof * /compressed` |
 | `write` | `write source`, `/rewrap`, and `/extract` |
-| `pa` | Proof Assistant `unify all` and `minimize_with *` |
+| `pa` | Proof Assistant `unify all`, `minimize_with *`, and built-in `minimize_all` |
 | `html` | `show statement .../html` rendering |
 
 ## Metrics
