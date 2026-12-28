@@ -3469,6 +3469,11 @@ func (pa *ProofAssistant) MinimizeProof(repStatemNum, prvStatemNum StmtId, allow
 	return pa.MinimizeProofWithFirstHit(repStatemNum, prvStatemNum, allowGrowthFlag, MinimizeHit{})
 }
 
+// FindMinimizeStep scans pip for a single replacement step without modifying pip.
+func (pa *ProofAssistant) FindMinimizeStep(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) (int, int, ProofString) {
+	return pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
+}
+
 // MinimizeProofWithFirstHit applies an optional precomputed first hit before continuing to scan.
 func (pa *ProofAssistant) MinimizeProofWithFirstHit(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool, firstHit MinimizeHit) bool {
 	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
@@ -3496,6 +3501,9 @@ func (pa *ProofAssistant) MinimizeProofWithFirstHit(repStatemNum, prvStatemNum S
 			newSub = firstHit.NewSub
 		} else {
 			step, sublen, newSub = pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
+			if pa.workerNeedsFallback {
+				return false
+			}
 			if step < 0 {
 				break
 			}
@@ -3510,6 +3518,9 @@ func (pa *ProofAssistant) MinimizeProofWithFirstHit(repStatemNum, prvStatemNum S
 		insertStep := step - sublen + 1
 		pa.AddSubProof(newSub, insertStep)
 		pa.AssignKnownSteps(insertStep, len(newSub))
+		if pa.workerNeedsFallback {
+			return false
+		}
 		changed = true
 		if allowGrowthFlag && plen > maxGrowthFactor*startingPlen {
 			pa.io.Print("Suppressed excessive MAY_GROW growth.\n")

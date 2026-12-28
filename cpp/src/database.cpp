@@ -351,7 +351,8 @@ bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawP
 void Database::propagateAxiomTrace(StmtId startStmt,
                                    std::vector<uint8_t>* outRestrictedShrunk,
                                    uint64_t* outShrunkP0,
-                                   uint64_t* outShrunkP1) {
+                                   uint64_t* outShrunkP1,
+                                   uint64_t* outShrunkBloom) {
   auto& ax = axiomTrace_;
   if (!ax.ready || !ax.needsPropagate) return;
   if (startStmt < 1) startStmt = 1;
@@ -408,6 +409,7 @@ void Database::propagateAxiomTrace(StmtId startStmt,
       }
       if (stmtShrunk) {
         (*outRestrictedShrunk)[static_cast<std::size_t>(s)] = 1;
+        if (outShrunkBloom) hashStmtBloom(s, outShrunkBloom);
       }
     } else {
       std::fill(dst, dst + aw, 0ULL);

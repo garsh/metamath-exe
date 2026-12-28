@@ -1009,6 +1009,7 @@ func (ioCtx *ConsoleIO) ReadFileToString(fileName string, verbose bool) (string,
 
 // Bug emits a Metamath bug check message and prompts when interactive.
 func (ioCtx *ConsoleIO) Bug(bugNum int) {
+	ioCtx.OutputToString = false
 	ioCtx.Print("?BUG CHECK:  *** DETECTED BUG %d\n", bugNum)
 	ioCtx.PrintLongLine("If you believe this is a bug in Metamath, please report it.", "", " ")
 	if len(ioCtx.SubmitStack) == 0 {

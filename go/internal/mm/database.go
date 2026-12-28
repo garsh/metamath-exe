@@ -942,14 +942,20 @@ func (db *Database) UpdateAxiomTraceForStmtRestricted(stmt StmtId, rawProof []St
 	return restrictedShrunk, shrunkP0, shrunkP1
 }
 
+// HashStmtBloom sets the deterministic 256-bit Bloom bit for statement ID s.
+func HashStmtBloom(s StmtId, bloom *[4]uint64) {
+	h := uint64(uint32(s)) * 0x9e3779b97f4a7c15
+	bloom[(h>>62)&3] |= uint64(1) << ((h >> 56) & 63)
+}
+
 // PropagateAxiomTrace propagates pending incremental axiom-bit changes forward in topological order.
 func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
-	db.PropagateAxiomTraceTracked(startStmt, nil, nil, nil)
+	db.PropagateAxiomTraceTracked(startStmt, nil, nil, nil, nil)
 }
 
 // PropagateAxiomTraceTracked propagates pending incremental axiom-bit changes forward in
 // topological order and optionally marks statements whose restricted axiom bits shrunk.
-func (db *Database) PropagateAxiomTraceTracked(startStmt StmtId, outRestrictedShrunk *[]byte, outShrunkP0, outShrunkP1 *uint64) {
+func (db *Database) PropagateAxiomTraceTracked(startStmt StmtId, outRestrictedShrunk *[]byte, outShrunkP0, outShrunkP1 *uint64, outShrunkBloom *[4]uint64) {
 	ax := &db.axiomTrace
 	if !ax.Ready || !ax.NeedsPropagate {
 		return
@@ -1026,6 +1032,9 @@ func (db *Database) PropagateAxiomTraceTracked(startStmt StmtId, outRestrictedSh
 			}
 			if stmtShrunk {
 				(*outRestrictedShrunk)[s] = 1
+				if outShrunkBloom != nil {
+					HashStmtBloom(s, outShrunkBloom)
+				}
 			}
 		} else {
 			clear(dst)

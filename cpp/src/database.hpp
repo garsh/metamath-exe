@@ -438,12 +438,18 @@ struct StmtMatchInfo {
   bool updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io,
                                uint64_t* outShrunkP0 = nullptr,
                                uint64_t* outShrunkP1 = nullptr);
+  static inline void hashStmtBloom(StmtId s, uint64_t bloom[4]) noexcept {
+    const uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(s)) * 0x9e3779b97f4a7c15ULL;
+    bloom[(h >> 62) & 3U] |= uint64_t{1} << ((h >> 56) & 63U);
+  }
   // Propagates any pending incremental changes forward in topological order.
-  // If outRestrictedShrunk is non-null, marks statements whose restricted axiom bits shrunk.
+  // If outRestrictedShrunk is non-null, marks statements whose restricted axiom bits shrunk
+  // (and sets their bit in outShrunkBloom when non-null).
   void propagateAxiomTrace(StmtId startStmt = 1,
                            std::vector<uint8_t>* outRestrictedShrunk = nullptr,
                            uint64_t* outShrunkP0 = nullptr,
-                           uint64_t* outShrunkP1 = nullptr);
+                           uint64_t* outShrunkP1 = nullptr,
+                           uint64_t* outShrunkBloom = nullptr);
 
   // Bracket-depth helper constants and utilities (mirroring Unifier bracket opcodes 1..10).
   static constexpr uint16_t kDepthUnknown = 0xFFFF;

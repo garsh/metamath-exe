@@ -825,6 +825,7 @@ std::optional<std::string> ConsoleIO::readFileToString(const std::string& fileNa
 }
 
 void ConsoleIO::bug(int bugNum) {
+  outputToString = false;
   print(MM_BUG_CHECK_FORMAT, bugNum);
   printLongLine("If you believe this is a bug in Metamath, please report it.", "", " ");
   std::fflush(stdout);

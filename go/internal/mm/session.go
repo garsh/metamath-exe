@@ -2660,7 +2660,7 @@ type minimizeResult struct {
 	needsSerialFallback bool
 	rejAxP0             uint64
 	rejAxP1             uint64
-	rejAxCands          []StmtId
+	rejStmtBloom        [4]uint64
 }
 
 func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif *Unifier, ioCtx *ConsoleIO, proveStmt StmtId, opts minimizeOptions) minimizeResult {
@@ -2695,8 +2695,10 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 		thisMathboxStart = s.tex.MathboxStart[mbNum-1]
 	}
 
-	saveOrig := pa.Pip.Clone()
-	out.origSteps = len(saveOrig.Proof)
+	origProof := slices.Clone(pa.Pip.Proof)
+	var saveOrig ProofInProgress
+	saveOrigReady := false
+	out.origSteps = len(origProof)
 	var origPipIdx *pipIndex
 	var save1stPass ProofInProgress
 	origCompReady := false
@@ -2711,7 +2713,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 		if origCompReady {
 			return
 		}
-		origComp = CompressProof(s.db, SquishProof(s.db, saveOrig.Proof, ioCtx), proveStmt, false, ioCtx)
+		origComp = CompressProof(s.db, SquishProof(s.db, origProof, ioCtx), proveStmt, false, ioCtx)
 		origCompLen = len(origComp)
 		oldCompLen = origCompLen
 		curComp = origComp
@@ -2725,7 +2727,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 	var targetAxWords []uint64
 	var targetAxP0, targetAxP1 uint64
 	if useFastAxiomTrace {
-		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(saveOrig.Proof, nil, ioCtx)
+		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(origProof, nil, ioCtx)
 	}
 	usesForbid := opts.usesForbid
 	useFastForbid := opts.useFastForbid && len(usesForbid) > 0
@@ -2785,7 +2787,8 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			}
 		}
 
-		saveRevert := pa.Pip.Clone()
+		var saveRevert ProofInProgress
+		saveRevertValid := false
 		var saveRevertPipIdx *pipIndex
 		oldCompLen = origCompLen
 
@@ -2844,7 +2847,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			if useFastAxiomTrace && !s.db.CandidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1) {
 				out.hadAxiomReject = true
 				if opts.isOuterWorker {
-					out.rejAxCands = append(out.rejAxCands, k)
+					HashStmtBloom(k, &out.rejStmtBloom)
 					if m0, m1, ok := s.db.CandidateMissingAxiomProj2(k, targetAxP0, targetAxP1); ok {
 						out.rejAxP0 |= m0
 						out.rejAxP1 |= m1
@@ -3062,7 +3065,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 					if _, _, ok := passesNonAxFilters(e.Stmt); ok {
 						out.hadAxiomReject = true
 						if opts.isOuterWorker {
-							out.rejAxCands = append(out.rejAxCands, e.Stmt)
+							HashStmtBloom(e.Stmt, &out.rejStmtBloom)
 							if m0, m1, ok2 := s.db.CandidateMissingAxiomProj2(e.Stmt, targetAxP0, targetAxP1); ok2 {
 								out.rejAxP0 |= m0
 								out.rejAxP1 |= m1
@@ -3257,6 +3260,26 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 				}
 			}
 
+			if !firstHit.Valid {
+				st, sl, ns := pa.FindMinimizeStep(k, proveStmt, mayGrow)
+				if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+					out.needsSerialFallback = true
+					return out
+				}
+				if st < 0 {
+					k += kStep
+					continue
+				}
+				firstHit = MinimizeHit{Valid: true, Step: st, Sublen: sl, NewSub: ns}
+			}
+			if !saveOrigReady {
+				saveOrig = pa.Pip.Clone()
+				saveOrigReady = true
+			}
+			if !saveRevertValid {
+				saveRevert = pa.Pip.Clone()
+				saveRevertValid = true
+			}
 			if useParallel {
 				saveRevertPipIdx = pa.PipIdxSnapshot()
 			}
@@ -3423,7 +3446,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			}
 			prntStatus = 2
 			pa.ProofChangedFlag = true
-			saveRevert = pa.Pip.Clone()
+			saveRevertValid = false
 			workersSynced = false
 			if useCandIndex {
 				pa.ensurePipIndex()
@@ -3676,7 +3699,7 @@ func (s *session) handleMinimizeAll() {
 	s.tex.AssignMathboxInfo()
 	s.db.EnsureMarkupCache()
 	s.db.EnsureAssertionIndex()
-	needDummies := TokenId(s.db.maxAssertionReqVars)*2 + 128
+	needDummies := TokenId(s.db.maxAssertionReqVars)*4 + 512
 	if needDummies > s.db.DummyVars {
 		s.pa.DeclareDummyVars(needDummies - s.db.DummyVars)
 	}
@@ -3838,6 +3861,7 @@ func (s *session) handleMinimizeAll() {
 	axPropagated := true
 	var stmtAxShrunk []byte
 	var shrunkAxP0, shrunkAxP1 uint64
+	var shrunkStmtBloom [4]uint64
 	anyForbidShrunk := false
 	forbidRebuilt := true
 	shortenedCount := 0
@@ -3849,7 +3873,7 @@ func (s *session) handleMinimizeAll() {
 		needRerun := !useOuterParallel || res.minRes.needsSerialFallback
 		if !needRerun && anyAxShrunk {
 			if !axPropagated {
-				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1)
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, &shrunkStmtBloom)
 				axPropagated = true
 				firstShrunkStmt = 0
 			}
@@ -3858,11 +3882,12 @@ func (s *session) handleMinimizeAll() {
 			} else if res.minRes.hadAxiomReject {
 				projOk := !s.db.AxiomTrace().UseProj2 || ((res.minRes.rejAxP0&shrunkAxP0)|(res.minRes.rejAxP1&shrunkAxP1)) != 0
 				if projOk {
-					for _, c := range res.minRes.rejAxCands {
-						if c >= 1 && int(c) < len(stmtAxShrunk) && stmtAxShrunk[c] != 0 {
-							needRerun = true
-							break
-						}
+					overlap := (res.minRes.rejStmtBloom[0] & shrunkStmtBloom[0]) |
+						(res.minRes.rejStmtBloom[1] & shrunkStmtBloom[1]) |
+						(res.minRes.rejStmtBloom[2] & shrunkStmtBloom[2]) |
+						(res.minRes.rejStmtBloom[3] & shrunkStmtBloom[3])
+					if overlap != 0 {
+						needRerun = true
 					}
 				}
 			}
@@ -3873,7 +3898,7 @@ func (s *session) handleMinimizeAll() {
 
 		if needRerun {
 			if anyAxShrunk && !axPropagated {
-				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1)
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, &shrunkStmtBloom)
 				axPropagated = true
 				firstShrunkStmt = 0
 			}
@@ -3918,6 +3943,7 @@ func (s *session) handleMinimizeAll() {
 						stmtAxShrunk = make([]byte, int(s.db.NumStatements)+1)
 					}
 					stmtAxShrunk[stmt] = 1
+					HashStmtBloom(stmt, &shrunkStmtBloom)
 					shrunkAxP0 |= sp0
 					shrunkAxP1 |= sp1
 					if firstShrunkStmt == 0 || stmt < firstShrunkStmt {

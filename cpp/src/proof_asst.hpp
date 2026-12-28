@@ -184,6 +184,8 @@ class ProofAssistant {
   // Returns true when the in-progress proof was modified.
   bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
                      MinimizeHit* firstHit = nullptr);
+  bool findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
+                        long& outStep, long& outSublen, ProofString& outNewSub);
 
   // Proof-in-progress index and syntax-only ProveFloating memoization controls.
   void invalidatePipIndex();
@@ -324,8 +326,6 @@ class ProofAssistant {
   };
 
   const ProofInProgress& activePip() const noexcept { return pipView_ ? *pipView_ : pip; }
-  bool findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
-                        long& outStep, long& outSublen, ProofString& outNewSub);
   bool tryMinimizeSolution(StmtId repStatemNum, long prfStep, long sublen, StmtId prvStatemNum,
                            long schReqHyps, long schEHyps, const UnifyState& stateVector,
                            const Sol0Entry* cachedSol0, ProofString& outNewSub);

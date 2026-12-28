@@ -2358,7 +2358,7 @@ class Session {
     bool needsSerialFallback = false;
     uint64_t rejAxP0 = 0;
     uint64_t rejAxP1 = 0;
-    std::vector<StmtId> rejAxCands;
+    uint64_t rejStmtBloom[4] = {};
   };
 
   void minimizeSingleTheorem(ProofAssistant& pa, Verifier& ver, Unifier& unif, ConsoleIO& io,
@@ -2394,8 +2394,10 @@ class Session {
       thisMathboxStart = tex_.mathboxStart[static_cast<std::size_t>(mbNum - 1)];
     }
 
-    const ProofInProgress saveOrig = pa.pip;
-    out.origSteps = static_cast<long>(saveOrig.proof.size());
+    const ProofString origProof = pa.pip.proof;
+    ProofInProgress saveOrig;
+    bool saveOrigReady = false;
+    out.origSteps = static_cast<long>(origProof.size());
     std::shared_ptr<const PipIndex> origPipIdx;
     ProofInProgress save1stPass;
     bool origCompReady = false;
@@ -2408,7 +2410,7 @@ class Session {
     long forwardLen = 0;
     auto ensureOrigComp = [&]() {
       if (origCompReady) return;
-      origComp = compressProof(db_, squishProof(db_, saveOrig.proof, io), proveStmt, false, io);
+      origComp = compressProof(db_, squishProof(db_, origProof, io), proveStmt, false, io);
       origCompLen = static_cast<long>(origComp.size());
       oldCompLen = origCompLen;
       curComp = origComp;
@@ -2422,7 +2424,7 @@ class Session {
     std::vector<uint64_t> targetAxWords;
     uint64_t targetAxP0 = 0, targetAxP1 = 0;
     if (useFastAxiomTrace) {
-      db_.computeProofAxiomBits(saveOrig.proof, targetAxWords, targetAxP0, targetAxP1, io);
+      db_.computeProofAxiomBits(origProof, targetAxWords, targetAxP0, targetAxP1, io);
     }
     const bool useFastForbid = opts.useFastForbid && opts.usesForbid != nullptr;
     static const std::vector<uint8_t> kEmptyForbid;
@@ -2482,7 +2484,8 @@ class Session {
         }
       }
 
-      ProofInProgress saveRevert = pa.pip;
+      ProofInProgress saveRevert;
+      bool saveRevertValid = false;
       std::shared_ptr<const PipIndex> saveRevertPipIdx;
       oldCompLen = origCompLen;
 
@@ -2516,7 +2519,7 @@ class Session {
         if (useFastAxiomTrace && !db_.candidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1)) {
           out.hadAxiomReject = true;
           if (opts.isOuterWorker) {
-            out.rejAxCands.push_back(k);
+            Database::hashStmtBloom(k, out.rejStmtBloom);
             uint64_t m0 = 0, m1 = 0;
             if (db_.candidateMissingAxiomProj2(k, targetAxP0, targetAxP1, m0, m1)) {
               out.rejAxP0 |= m0;
@@ -2813,7 +2816,7 @@ class Session {
             if (passesNonAxFilters(e.stmt)) {
               out.hadAxiomReject = true;
               if (opts.isOuterWorker) {
-                out.rejAxCands.push_back(e.stmt);
+                Database::hashStmtBloom(e.stmt, out.rejStmtBloom);
                 uint64_t m0 = 0, m1 = 0;
                 if (db_.candidateMissingAxiomProj2(e.stmt, targetAxP0, targetAxP1, m0, m1)) {
                   out.rejAxP0 |= m0;
@@ -2955,6 +2958,30 @@ class Session {
         }
         const std::string& kLbl = stmtLabel(k);
 
+        if (!firstHit.valid) {
+          if (!pa.findMinimizeStep(k, proveStmt, mayGrow,
+                                   firstHit.step, firstHit.sublen, firstHit.newSub)) {
+            if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+              out.needsSerialFallback = true;
+              return;
+            }
+            k += kStep;
+            continue;
+          }
+          if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+            out.needsSerialFallback = true;
+            return;
+          }
+          firstHit.valid = true;
+        }
+        if (!saveOrigReady) {
+          saveOrig = pa.pip;
+          saveOrigReady = true;
+        }
+        if (!saveRevertValid) {
+          saveRevert = pa.pip;
+          saveRevertValid = true;
+        }
         if (useParallel) {
           saveRevertPipIdx = pa.pipIdxSnapshot();
         }
@@ -3113,7 +3140,7 @@ class Session {
         }
         prntStatus = 2;
         pa.proofChangedFlag = true;
-        saveRevert = pa.pip;
+        saveRevertValid = false;
         workersSynced = false;
         if (useCandIndex) {
           pa.ensurePipIndex();
@@ -3351,7 +3378,7 @@ class Session {
     tex_.assignMathboxInfo();
     db_.ensureMarkupCache();
     db_.ensureAssertionIndex();
-    const long needDummies = db_.maxAssertionReqVars() * 2 + 128;
+    const long needDummies = db_.maxAssertionReqVars() * 4 + 512;
     if (needDummies > db_.dummyVars) {
       pa_.declareDummyVars(static_cast<TokenId>(needDummies - db_.dummyVars));
     }
@@ -3506,6 +3533,7 @@ class Session {
     bool axPropagated = true;
     std::vector<uint8_t> stmtAxShrunk;
     uint64_t shrunkAxP0 = 0, shrunkAxP1 = 0;
+    uint64_t shrunkStmtBloom[4] = {};
     bool anyForbidShrunk = false;
     bool forbidRebuilt = true;
     std::size_t shortenedCount = 0;
@@ -3518,7 +3546,8 @@ class Session {
       bool needRerun = !useOuterParallel || res.minRes.needsSerialFallback;
       if (!needRerun && anyAxShrunk) {
         if (!axPropagated) {
-          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1);
+          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1,
+                                  shrunkStmtBloom);
           axPropagated = true;
           firstShrunkStmt = 0;
         }
@@ -3531,13 +3560,12 @@ class Session {
               !db_.axiomTraceIndex().useProj2 ||
               ((res.minRes.rejAxP0 & shrunkAxP0) | (res.minRes.rejAxP1 & shrunkAxP1)) != 0;
           if (projOk) {
-            for (StmtId c : res.minRes.rejAxCands) {
-              if (c >= 1 && static_cast<std::size_t>(c) < stmtAxShrunk.size() &&
-                  stmtAxShrunk[static_cast<std::size_t>(c)] != 0) {
-                needRerun = true;
-                break;
-              }
-            }
+            const uint64_t overlap =
+                (res.minRes.rejStmtBloom[0] & shrunkStmtBloom[0]) |
+                (res.minRes.rejStmtBloom[1] & shrunkStmtBloom[1]) |
+                (res.minRes.rejStmtBloom[2] & shrunkStmtBloom[2]) |
+                (res.minRes.rejStmtBloom[3] & shrunkStmtBloom[3]);
+            if (overlap != 0) needRerun = true;
           }
         }
       }
@@ -3547,7 +3575,8 @@ class Session {
 
       if (needRerun) {
         if (anyAxShrunk && !axPropagated) {
-          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1);
+          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1,
+                                  shrunkStmtBloom);
           axPropagated = true;
           firstShrunkStmt = 0;
         }
@@ -3590,6 +3619,7 @@ class Session {
               stmtAxShrunk.assign(static_cast<std::size_t>(db_.numStatements) + 1, 0);
             }
             stmtAxShrunk[static_cast<std::size_t>(stmt)] = 1;
+            Database::hashStmtBloom(stmt, shrunkStmtBloom);
             shrunkAxP0 |= sp0;
             shrunkAxP1 |= sp1;
             if (firstShrunkStmt == 0 || stmt < firstShrunkStmt) firstShrunkStmt = stmt;

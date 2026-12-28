@@ -3174,6 +3174,7 @@ bool ProofAssistant::minimizeProof(StmtId repStatemNum,
                                  step, sublen, newSubProof)) {
       break;
     }
+    if (workerNeedsFallback_) return false;
     const std::size_t uStep = static_cast<std::size_t>(step);
     if (pip.proof[uStep] == kProofUnknown) {
       if (!allowGrowthFlag) io_.bug(1831);
@@ -3183,6 +3184,7 @@ bool ProofAssistant::minimizeProof(StmtId repStatemNum,
     const long insertStep = step - sublen + 1;
     addSubProof(newSubProof, insertStep);
     assignKnownSteps(insertStep, static_cast<long>(newSubProof.size()));
+    if (workerNeedsFallback_) return false;
     changed = true;
 
     if (allowGrowthFlag &&
