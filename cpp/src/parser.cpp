@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "fatal.hpp"
@@ -2939,7 +2940,7 @@ std::string Parser::rewrapComment(std::string_view commentIn) {
 }
 
 std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText,
-                                    std::string* prewrappedComment) {
+                                    std::string_view prewrappedComment) {
   if (stmt == 1) {
     previousType_ = kStmtIllegal;
     dollarDpos_ = 0;
@@ -3061,10 +3062,11 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText
         pos = static_cast<long>(labelSection.size());
       }
       const bool nowrapHtml = (comment.find("<HTML>") != std::string::npos);
+      std::string_view commentSrc;
       if (!nowrapHtml) {
         labelSection = labelSection.substr(0, static_cast<std::size_t>(pos));
-        if (prewrappedComment && !prewrappedComment->empty()) {
-          comment = std::move(*prewrappedComment);
+        if (!prewrappedComment.empty()) {
+          commentSrc = prewrappedComment;
         } else {
           if (reformatFlag == 2) {
             comment = rewrapComment(comment);
@@ -3096,25 +3098,26 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText
           for (std::size_t i = 2; i + 2 < comment.size(); ++i) {
             if (comment[i] == kAscii4) comment[i] = ' ';
           }
+          commentSrc = comment;
         }
       } else {
         comment.push_back('\n');
+        commentSrc = comment;
       }
 
       // Strip trailing spaces before '\n'
       {
         tmpBuf.clear();
-        tmpBuf.reserve(comment.size());
-        for (char c : comment) {
+        tmpBuf.reserve(commentSrc.size());
+        for (char c : commentSrc) {
           if (c == '\n') {
             while (!tmpBuf.empty() && tmpBuf.back() == ' ') tmpBuf.pop_back();
           }
           tmpBuf.push_back(c);
         }
-        comment.swap(tmpBuf);
       }
 
-      labelSection += comment;
+      labelSection += tmpBuf;
       labelSection.append(static_cast<std::size_t>(indent), ' ');
       labelSection += meta.labelName;
       labelSection.push_back(' ');
@@ -3186,7 +3189,7 @@ std::string Parser::outputStatement(StmtId stmt, int reformatFlag, bool wantText
 void Parser::reformatAll(int reformatFlag) {
   if (reformatFlag <= 0) return;
   const StmtId total = db_.numStatements;
-  std::vector<std::string> prewrapped;
+  StmtId curStmt = 1;
   if (reformatFlag == 2) {
     if (db_.proofDiscouragedMarkup.empty()) {
       db_.proofDiscouragedMarkup = kProofDiscouragedMarkup;
@@ -3202,27 +3205,87 @@ void Parser::reformatAll(int reformatFlag) {
     const std::size_t numWorkers =
         std::max<std::size_t>(1, std::min<std::size_t>(hc ? hc : 1, 8));
     if (numWorkers > 1 && apStmts.size() >= 128) {
-      prewrapped.resize(static_cast<std::size_t>(total) + 2);
-      std::atomic<std::size_t> nextIdx{0};
-      const std::size_t chunk = 128;
+      constexpr std::size_t kWindow = 1024;
       const std::size_t nW =
-          std::min<std::size_t>(numWorkers, (apStmts.size() + chunk - 1) / chunk);
-      std::vector<std::thread> threads;
-      threads.reserve(nW);
-      for (std::size_t w = 0; w < nW; ++w) {
-        threads.emplace_back([&]() {
+          std::min<std::size_t>(numWorkers, (apStmts.size() + 63) / 64);
+      std::vector<std::string> winBuf[2];
+      winBuf[0].resize(kWindow);
+      winBuf[1].resize(kWindow);
+
+      struct RewrapPool {
+        std::vector<std::thread> threads;
+        std::mutex mu;
+        std::condition_variable cvStart;
+        std::condition_variable cvDone;
+        uint64_t epoch = 0;
+        std::size_t doneCount = 0;
+        std::size_t nWorkers = 0;
+        std::size_t wStart = 0;
+        std::size_t wLen = 0;
+        int bufIdx = 0;
+        bool stop = false;
+
+        ~RewrapPool() {
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++epoch;
+          }
+          cvStart.notify_all();
+          for (std::thread& th : threads) {
+            if (th.joinable()) th.join();
+          }
+        }
+
+        void launch(std::size_t start, std::size_t len, int buf) {
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            wStart = start;
+            wLen = len;
+            bufIdx = buf;
+            doneCount = 0;
+            ++epoch;
+          }
+          cvStart.notify_all();
+        }
+
+        void waitDone() {
+          std::unique_lock<std::mutex> lk(mu);
+          cvDone.wait(lk, [&]() { return doneCount == nWorkers; });
+        }
+      } pool;
+      pool.nWorkers = nW;
+      pool.threads.reserve(nW);
+      for (std::size_t wi = 0; wi < nW; ++wi) {
+        pool.threads.emplace_back([&, wi]() {
           ConsoleIO tmpIo;
           tmpIo.screenWidth = io_.screenWidth;
           tmpIo.outputToString = true;
           Parser tmpParser(db_, tmpIo);
           std::string labelBuf;
           std::string tmpBuf;
+          uint64_t myEpoch = 0;
           for (;;) {
-            const std::size_t beg = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
-            if (beg >= apStmts.size()) break;
-            const std::size_t fin = std::min(beg + chunk, apStmts.size());
-            for (std::size_t idx = beg; idx < fin; ++idx) {
-              const StmtId stmt = apStmts[idx];
+            std::size_t wStart = 0;
+            std::size_t wLen = 0;
+            int bufIdx = 0;
+            {
+              std::unique_lock<std::mutex> lk(pool.mu);
+              pool.cvStart.wait(lk, [&]() { return pool.epoch != myEpoch; });
+              myEpoch = pool.epoch;
+              if (pool.stop) return;
+              wStart = pool.wStart;
+              wLen = pool.wLen;
+              bufIdx = pool.bufIdx;
+            }
+            // Contiguous slice per worker avoids false sharing and keeps full-window buffers on the same thread arena.
+            const std::size_t tBeg = (wi * wLen) / nW;
+            const std::size_t tEnd = ((wi + 1) * wLen) / nW;
+            auto& curWin = winBuf[bufIdx];
+            for (std::size_t slot = tBeg; slot < tEnd; ++slot) {
+              std::string& dst = curWin[slot];
+              dst.clear();
+              const StmtId stmt = apStmts[wStart + slot];
               const Statement& st = db_.statements[static_cast<std::size_t>(stmt)];
               const StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(stmt)];
               const long indent = 2 + 2 * st.scope;
@@ -3269,26 +3332,50 @@ void Parser::reformatAll(int reformatFlag) {
               comment.swap(tmpBuf);
               tmpIo.printString.clear();
               tmpIo.printLongLine(space(indent) + comment, space(indent + 3), " ");
-              comment = std::move(tmpIo.printString);
-              tmpIo.printString.clear();
-              for (std::size_t i = 2; i + 2 < comment.size(); ++i) {
-                if (comment[i] == kAscii4) comment[i] = ' ';
+              for (std::size_t i = 2; i + 2 < tmpIo.printString.size(); ++i) {
+                if (tmpIo.printString[i] == kAscii4) tmpIo.printString[i] = ' ';
               }
-              prewrapped[static_cast<std::size_t>(stmt)] = std::move(comment);
+              dst.assign(tmpIo.printString.data(), tmpIo.printString.size());
+              tmpIo.printString.clear();
+            }
+            {
+              std::lock_guard<std::mutex> lk(pool.mu);
+              if (++pool.doneCount == pool.nWorkers) {
+                pool.cvDone.notify_one();
+              }
             }
           }
         });
       }
-      for (std::thread& th : threads) th.join();
+
+      // Pipeline window w+1 parallel rewrap with window w serial outputStatement.
+      const std::size_t firstLen = std::min(kWindow, apStmts.size());
+      pool.launch(0, firstLen, 0);
+      std::size_t apPos = 0;
+      for (std::size_t w = 0, wStart = 0; wStart < apStmts.size(); ++w, wStart += kWindow) {
+        const std::size_t wEnd = std::min(wStart + kWindow, apStmts.size());
+        const int curBuf = static_cast<int>(w & 1U);
+        pool.waitDone();
+        if (wEnd < apStmts.size()) {
+          const std::size_t nextLen = std::min(kWindow, apStmts.size() - wEnd);
+          pool.launch(wEnd, nextLen, 1 - curBuf);
+        }
+        const StmtId endStmt = apStmts[wEnd - 1];
+        const auto& curWin = winBuf[curBuf];
+        for (; curStmt <= endStmt; ++curStmt) {
+          std::string_view pw;
+          if (apPos < wEnd && curStmt == apStmts[apPos]) {
+            pw = curWin[apPos - wStart];
+            ++apPos;
+          }
+          (void)outputStatement(curStmt, reformatFlag, false, pw);
+        }
+      }
     }
   }
 
-  for (StmtId i = 1; i <= total + 1; ++i) {
-    std::string* pw =
-        (!prewrapped.empty() && !prewrapped[static_cast<std::size_t>(i)].empty())
-            ? &prewrapped[static_cast<std::size_t>(i)]
-            : nullptr;
-    (void)outputStatement(i, reformatFlag, false, pw);
+  for (; curStmt <= total + 1; ++curStmt) {
+    (void)outputStatement(curStmt, reformatFlag, false, {});
   }
 }
 

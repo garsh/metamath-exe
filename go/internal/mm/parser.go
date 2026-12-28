@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 var (
@@ -3472,7 +3471,7 @@ func (p *Parser) ReformatAll(reformatFlag int) {
 		return
 	}
 	total := p.db.NumStatements
-	var prewrapped []string
+	curStmt := StmtId(1)
 	if reformatFlag == 2 {
 		if p.db.ProofDiscouragedMarkup == "" {
 			p.db.ProofDiscouragedMarkup = ProofDiscouragedMarkup
@@ -3490,34 +3489,40 @@ func (p *Parser) ReformatAll(reformatFlag int) {
 			numWorkers = 8
 		}
 		if numWorkers > 1 && len(apStmts) >= 128 {
-			prewrapped = make([]string, total+2)
-			var nextIdx atomic.Int64
-			const chunk = 128
-			nW := (len(apStmts) + chunk - 1) / chunk
+			const windowSize = 1024
+			nW := (len(apStmts) + 63) / 64
 			if nW > numWorkers {
 				nW = numWorkers
 			}
+			winBuf := [2][]string{
+				make([]string, windowSize),
+				make([]string, windowSize),
+			}
+			type rewrapJob struct {
+				wStart int
+				wLen   int
+				bufIdx int
+				wi     int
+			}
+			jobs := make(chan rewrapJob, nW)
 			var wg sync.WaitGroup
-			wg.Add(nW)
+			var poolWg sync.WaitGroup
+			poolWg.Add(nW)
 			for w := 0; w < nW; w++ {
 				go func() {
-					defer wg.Done()
+					defer poolWg.Done()
 					tmpIo := &ConsoleIO{
 						ScreenWidth:    p.io.ScreenWidth,
 						OutputToString: true,
 					}
 					tmpParser := NewParser(p.db, tmpIo)
-					for {
-						beg := int(nextIdx.Add(chunk) - chunk)
-						if beg >= len(apStmts) {
-							break
-						}
-						fin := beg + chunk
-						if fin > len(apStmts) {
-							fin = len(apStmts)
-						}
-						for idx := beg; idx < fin; idx++ {
-							stmt := apStmts[idx]
+					for job := range jobs {
+						tBeg := (job.wi * job.wLen) / nW
+						tEnd := ((job.wi + 1) * job.wLen) / nW
+						curWin := winBuf[job.bufIdx]
+						for slot := tBeg; slot < tEnd; slot++ {
+							curWin[slot] = ""
+							stmt := apStmts[job.wStart+slot]
 							st := &p.db.Statements[stmt]
 							meta := &p.db.StmtMeta[stmt]
 							indent := 2 + 2*int(st.Scope)
@@ -3584,20 +3589,59 @@ func (p *Parser) ReformatAll(reformatFlag int) {
 								}
 								comment = string(cb)
 							}
-							prewrapped[stmt] = comment
+							curWin[slot] = comment
 						}
+						wg.Done()
 					}
 				}()
 			}
-			wg.Wait()
+
+			launch := func(start, length, bufIdx int) {
+				wg.Add(nW)
+				for wi := 0; wi < nW; wi++ {
+					jobs <- rewrapJob{wStart: start, wLen: length, bufIdx: bufIdx, wi: wi}
+				}
+			}
+			firstLen := windowSize
+			if firstLen > len(apStmts) {
+				firstLen = len(apStmts)
+			}
+			launch(0, firstLen, 0)
+
+			apPos := 0
+			for w, wStart := 0, 0; wStart < len(apStmts); w, wStart = w+1, wStart+windowSize {
+				wEnd := wStart + windowSize
+				if wEnd > len(apStmts) {
+					wEnd = len(apStmts)
+				}
+				curBuf := w & 1
+				wg.Wait()
+				if wEnd < len(apStmts) {
+					nextLen := windowSize
+					if nextLen > len(apStmts)-wEnd {
+						nextLen = len(apStmts) - wEnd
+					}
+					launch(wEnd, nextLen, 1-curBuf)
+				}
+				endStmt := apStmts[wEnd-1]
+				curWin := winBuf[curBuf]
+				for ; curStmt <= endStmt; curStmt++ {
+					pw := ""
+					if apPos < wEnd && curStmt == apStmts[apPos] {
+						slot := apPos - wStart
+						pw = curWin[slot]
+						curWin[slot] = ""
+						apPos++
+					}
+					_ = p.outputStatement(curStmt, reformatFlag, false, pw)
+				}
+			}
+			close(jobs)
+			poolWg.Wait()
 		}
 	}
-	for i := StmtId(1); i <= total+1; i++ {
-		pw := ""
-		if len(prewrapped) > 0 {
-			pw = prewrapped[i]
-		}
-		_ = p.outputStatement(i, reformatFlag, false, pw)
+	for ; curStmt <= total+1; curStmt++ {
+		_ = p.outputStatement(curStmt, reformatFlag, false, "")
 	}
 }
 

@@ -76,7 +76,7 @@ class Parser {
 
   // Source output & file splitting.
   std::string outputStatement(StmtId stmt, int reformatFlag, bool wantText = true,
-                              std::string* prewrappedComment = nullptr);
+                              std::string_view prewrappedComment = {});
   void reformatAll(int reformatFlag);
   std::string rewrapComment(std::string_view comment);
   std::string writeSourceToBuffer() const;
