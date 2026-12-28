@@ -2660,7 +2660,9 @@ type minimizeResult struct {
 	needsSerialFallback bool
 	rejAxP0             uint64
 	rejAxP1             uint64
-	rejStmtBloom        [4]uint64
+	targetAxP0          uint64
+	targetAxP1          uint64
+	rejAxCands          []StmtId
 }
 
 func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif *Unifier, ioCtx *ConsoleIO, proveStmt StmtId, opts minimizeOptions) minimizeResult {
@@ -2728,6 +2730,8 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 	var targetAxP0, targetAxP1 uint64
 	if useFastAxiomTrace {
 		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(origProof, nil, ioCtx)
+		out.targetAxP0 = targetAxP0
+		out.targetAxP1 = targetAxP1
 	}
 	usesForbid := opts.usesForbid
 	useFastForbid := opts.useFastForbid && len(usesForbid) > 0
@@ -2847,7 +2851,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			if useFastAxiomTrace && !s.db.CandidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1) {
 				out.hadAxiomReject = true
 				if opts.isOuterWorker {
-					HashStmtBloom(k, &out.rejStmtBloom)
+					out.rejAxCands = append(out.rejAxCands, k)
 					if m0, m1, ok := s.db.CandidateMissingAxiomProj2(k, targetAxP0, targetAxP1); ok {
 						out.rejAxP0 |= m0
 						out.rejAxP1 |= m1
@@ -3065,7 +3069,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 					if _, _, ok := passesNonAxFilters(e.Stmt); ok {
 						out.hadAxiomReject = true
 						if opts.isOuterWorker {
-							HashStmtBloom(e.Stmt, &out.rejStmtBloom)
+							out.rejAxCands = append(out.rejAxCands, e.Stmt)
 							if m0, m1, ok2 := s.db.CandidateMissingAxiomProj2(e.Stmt, targetAxP0, targetAxP1); ok2 {
 								out.rejAxP0 |= m0
 								out.rejAxP1 |= m1
@@ -3491,6 +3495,10 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 		out.needsSerialFallback = true
 		return out
 	}
+	if opts.isOuterWorker && len(out.rejAxCands) > 0 {
+		slices.Sort(out.rejAxCands)
+		out.rejAxCands = slices.Clip(slices.Compact(out.rejAxCands))
+	}
 
 	out.changed = pa.ProofChangedFlag
 	out.origCompReady = origCompReady
@@ -3774,6 +3782,12 @@ func (s *session) handleMinimizeAll() {
 		}
 	}
 
+	progress := os.Getenv("METAMATH_PROGRESS") != ""
+	var durSec []float64
+	if progress {
+		durSec = make([]float64, len(targets))
+	}
+	var completed atomic.Int64
 	useOuterParallel := numJobs > 1 && len(targets) >= 2*numJobs
 	if useOuterParallel {
 		order := make([]int, len(targets))
@@ -3823,86 +3837,121 @@ func (s *session) handleMinimizeAll() {
 					ti := order[oi]
 					stmt := targets[ti]
 					res := &results[ti]
+					var tStart time.Time
+					if progress {
+						tStart = time.Now()
+					}
 
 					if !s.parser.ParseCompressedProofFast(stmt, &wp) {
 						res.minRes.needsSerialFallback = true
-						continue
-					}
-					rawPf := UnsquishProof(s.db, wp.ProofString, wIo)
-					if !wVer.VerifyRawProofFast(stmt, rawPf, &wPa.Pip) {
-						wVer.ReleaseLargeScratch()
-						wPa.Pip.Proof = wPa.Pip.Proof[:0]
-						wPa.ReleaseLargeScratch()
-						res.minRes.needsSerialFallback = true
-						continue
-					}
-					wVer.ReleaseLargeScratch()
-					wPa.PipDummyVars = 0
-					wPa.InvalidatePipIndex()
-					_ = wPa.TakeWorkerNeedsFallback()
-					wIo.PrintString.Reset()
+					} else {
+						rawPf := UnsquishProof(s.db, wp.ProofString, wIo)
+						if !wVer.VerifyRawProofFast(stmt, rawPf, &wPa.Pip) {
+							wVer.ReleaseLargeScratch()
+							wPa.Pip.Proof = wPa.Pip.Proof[:0]
+							wPa.ReleaseLargeScratch()
+							res.minRes.needsSerialFallback = true
+						} else {
+							wVer.ReleaseLargeScratch()
+							wPa.PipDummyVars = 0
+							wPa.InvalidatePipIndex()
+							_ = wPa.TakeWorkerNeedsFallback()
+							wIo.PrintString.Reset()
 
-					res.minRes = s.minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts)
-					if wPa.TakeWorkerNeedsFallback() {
-						res.minRes.needsSerialFallback = true
-					} else if !res.minRes.needsSerialFallback && res.minRes.changed {
-						res.newProof = slices.Clone(wPa.Pip.Proof)
-						if verbose {
-							res.log = wIo.PrintString.String()
+							res.minRes = s.minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts)
+							if wPa.TakeWorkerNeedsFallback() {
+								res.minRes.needsSerialFallback = true
+							} else if !res.minRes.needsSerialFallback && res.minRes.changed {
+								res.newProof = slices.Clone(wPa.Pip.Proof)
+								if verbose {
+									res.log = wIo.PrintString.String()
+								}
+							}
+							wPa.Pip.Proof = wPa.Pip.Proof[:0]
+							wPa.ReleaseLargeScratch()
 						}
 					}
-					wPa.Pip.Proof = wPa.Pip.Proof[:0]
-					wPa.ReleaseLargeScratch()
+					if progress {
+						durSec[ti] = time.Since(tStart).Seconds()
+						done := int(completed.Add(1))
+						if done%2000 == 0 || done == len(targets) {
+							fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] parallel done %d/%d (%.1fs wall)\n",
+								done, len(targets), time.Since(wallStart).Seconds())
+						}
+					}
 				}
 			}()
 		}
 		wg.Wait()
+		if progress {
+			fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] parallel phase finished in %.2fs wall\n",
+				time.Since(wallStart).Seconds())
+		}
 	}
 
 	// Ordered ascending-StmtId commit with exact sequential-parity re-run guard.
+	commitStart := time.Now()
+	var nFallback, nAxRerun, nForbidRerun, nAxShrunkDirect, nAxShrunkProp int
 	anyAxShrunk := false
 	var firstShrunkStmt StmtId
 	axPropagated := true
 	var stmtAxShrunk []byte
 	var shrunkAxP0, shrunkAxP1 uint64
-	var shrunkStmtBloom [4]uint64
 	anyForbidShrunk := false
 	forbidRebuilt := true
 	shortenedCount := 0
 	totalSavedBytes := 0
 	totalSavedSteps := 0
+	var savedOrigSteps []int
+	if progress {
+		savedOrigSteps = make([]int, len(targets))
+	}
 
 	for ti, stmt := range targets {
 		res := &results[ti]
 		needRerun := !useOuterParallel || res.minRes.needsSerialFallback
+		whyFallback := useOuterParallel && res.minRes.needsSerialFallback
+		whyAx := false
+		whyForbid := false
 		if !needRerun && anyAxShrunk {
 			if !axPropagated {
-				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, &shrunkStmtBloom)
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, nil)
 				axPropagated = true
 				firstShrunkStmt = 0
 			}
 			if res.minRes.changed && int(stmt) < len(stmtAxShrunk) && stmtAxShrunk[stmt] != 0 {
 				needRerun = true
+				whyAx = true
 			} else if res.minRes.hadAxiomReject {
-				projOk := !s.db.AxiomTrace().UseProj2 || ((res.minRes.rejAxP0&shrunkAxP0)|(res.minRes.rejAxP1&shrunkAxP1)) != 0
+				useProj2 := s.db.AxiomTrace().UseProj2
+				projOk := !useProj2 || ((res.minRes.rejAxP0&shrunkAxP0)|(res.minRes.rejAxP1&shrunkAxP1)) != 0
 				if projOk {
-					overlap := (res.minRes.rejStmtBloom[0] & shrunkStmtBloom[0]) |
-						(res.minRes.rejStmtBloom[1] & shrunkStmtBloom[1]) |
-						(res.minRes.rejStmtBloom[2] & shrunkStmtBloom[2]) |
-						(res.minRes.rejStmtBloom[3] & shrunkStmtBloom[3])
-					if overlap != 0 {
-						needRerun = true
+					for _, c := range res.minRes.rejAxCands {
+						if int(c) < len(stmtAxShrunk) && stmtAxShrunk[c] != 0 &&
+							(!useProj2 || s.db.CandidateAxiomsOk(c, nil, res.minRes.targetAxP0, res.minRes.targetAxP1)) {
+							needRerun = true
+							whyAx = true
+							break
+						}
 					}
 				}
 			}
 		}
 		if !needRerun && anyForbidShrunk && res.minRes.hadForbidReject {
 			needRerun = true
+			whyForbid = true
 		}
 
 		if needRerun {
+			if whyFallback {
+				nFallback++
+			} else if whyAx {
+				nAxRerun++
+			} else if whyForbid {
+				nForbidRerun++
+			}
 			if anyAxShrunk && !axPropagated {
-				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, &shrunkStmtBloom)
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, nil)
 				axPropagated = true
 				firstShrunkStmt = 0
 			}
@@ -3912,6 +3961,14 @@ func (s *session) handleMinimizeAll() {
 				forbidRebuilt = true
 			}
 			runSerialTarget(stmt, res)
+		}
+
+		if progress && (ti+1)%5000 == 0 {
+			cSec := time.Since(commitStart).Seconds()
+			if cSec > 5.0 {
+				fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] commit %d/%d (%.1fs commit): fallback=%d axRerun=%d forbidRerun=%d axShrunkDirect=%d\n",
+					ti+1, len(targets), cSec, nFallback, nAxRerun, nForbidRerun, nAxShrunkDirect)
+			}
 		}
 
 		if res.minRes.changed {
@@ -3941,13 +3998,13 @@ func (s *session) handleMinimizeAll() {
 			if !dryRun {
 				shrunk, sp0, sp1 := s.formatAndSaveCompressedProof(stmt, res.newProof, res.minRes.finalComp, useFastAxiomTrace)
 				if shrunk {
+					nAxShrunkDirect++
 					anyAxShrunk = true
 					axPropagated = false
 					if len(stmtAxShrunk) == 0 {
 						stmtAxShrunk = make([]byte, int(s.db.NumStatements)+1)
 					}
 					stmtAxShrunk[stmt] = 1
-					HashStmtBloom(stmt, &shrunkStmtBloom)
 					shrunkAxP0 |= sp0
 					shrunkAxP1 |= sp1
 					if firstShrunkStmt == 0 || stmt < firstShrunkStmt {
@@ -3973,10 +4030,47 @@ func (s *session) handleMinimizeAll() {
 				}
 			}
 		}
+		if progress {
+			savedOrigSteps[ti] = res.minRes.origSteps
+		}
+		*res = targetResult{}
 	}
 
 	if anyAxShrunk && !axPropagated {
-		s.db.PropagateAxiomTrace(firstShrunkStmt)
+		s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1, nil)
+	}
+	if progress {
+		for _, b := range stmtAxShrunk {
+			if b != 0 {
+				nAxShrunkProp++
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] commit phase %.2fs wall: fallback=%d axRerun=%d forbidRerun=%d axShrunkDirect=%d axShrunkProp=%d\n",
+			time.Since(commitStart).Seconds(), nFallback, nAxRerun, nForbidRerun, nAxShrunkDirect, nAxShrunkProp)
+		if useOuterParallel && len(durSec) > 0 {
+			slow := make([]int, len(targets))
+			for i := range slow {
+				slow[i] = i
+			}
+			slices.SortFunc(slow, func(a, b int) int {
+				if durSec[a] > durSec[b] {
+					return -1
+				}
+				if durSec[a] < durSec[b] {
+					return 1
+				}
+				return 0
+			})
+			topK := 10
+			if len(slow) < topK {
+				topK = len(slow)
+			}
+			fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] top-%d slowest theorems:\n", topK)
+			for i := 0; i < topK; i++ {
+				ti := slow[i]
+				fmt.Fprintf(os.Stderr, "  #%d %s: %.2fs (orig %d steps)\n", i+1, s.stmtLabel(targets[ti]), durSec[ti], savedOrigSteps[ti])
+			}
+		}
 	}
 
 	s.io.Print("MINIMIZE_ALL: checked %d theorem(s), shortened %d, saved %d byte(s) (%d step(s)).\n",

@@ -2358,7 +2358,9 @@ class Session {
     bool needsSerialFallback = false;
     uint64_t rejAxP0 = 0;
     uint64_t rejAxP1 = 0;
-    uint64_t rejStmtBloom[4] = {};
+    uint64_t targetAxP0 = 0;
+    uint64_t targetAxP1 = 0;
+    std::vector<StmtId> rejAxCands;
   };
 
   void minimizeSingleTheorem(ProofAssistant& pa, Verifier& ver, Unifier& unif, ConsoleIO& io,
@@ -2425,6 +2427,8 @@ class Session {
     uint64_t targetAxP0 = 0, targetAxP1 = 0;
     if (useFastAxiomTrace) {
       db_.computeProofAxiomBits(origProof, targetAxWords, targetAxP0, targetAxP1, io);
+      out.targetAxP0 = targetAxP0;
+      out.targetAxP1 = targetAxP1;
     }
     const bool useFastForbid = opts.useFastForbid && opts.usesForbid != nullptr;
     static const std::vector<uint8_t> kEmptyForbid;
@@ -2519,7 +2523,7 @@ class Session {
         if (useFastAxiomTrace && !db_.candidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1)) {
           out.hadAxiomReject = true;
           if (opts.isOuterWorker) {
-            Database::hashStmtBloom(k, out.rejStmtBloom);
+            out.rejAxCands.push_back(k);
             uint64_t m0 = 0, m1 = 0;
             if (db_.candidateMissingAxiomProj2(k, targetAxP0, targetAxP1, m0, m1)) {
               out.rejAxP0 |= m0;
@@ -2816,7 +2820,7 @@ class Session {
             if (passesNonAxFilters(e.stmt)) {
               out.hadAxiomReject = true;
               if (opts.isOuterWorker) {
-                Database::hashStmtBloom(e.stmt, out.rejStmtBloom);
+                out.rejAxCands.push_back(e.stmt);
                 uint64_t m0 = 0, m1 = 0;
                 if (db_.candidateMissingAxiomProj2(e.stmt, targetAxP0, targetAxP1, m0, m1)) {
                   out.rejAxP0 |= m0;
@@ -3191,6 +3195,12 @@ class Session {
       out.needsSerialFallback = true;
       return;
     }
+    if (opts.isOuterWorker && !out.rejAxCands.empty()) {
+      std::sort(out.rejAxCands.begin(), out.rejAxCands.end());
+      out.rejAxCands.erase(std::unique(out.rejAxCands.begin(), out.rejAxCands.end()),
+                           out.rejAxCands.end());
+      out.rejAxCands.shrink_to_fit();
+    }
 
     out.changed = pa.proofChangedFlag;
     out.origCompReady = origCompReady;
@@ -3458,6 +3468,10 @@ class Session {
       }
     };
 
+    const bool progress = std::getenv("METAMATH_PROGRESS") != nullptr;
+    std::vector<double> durSec;
+    if (progress) durSec.assign(targets.size(), 0.0);
+    std::atomic<std::size_t> completed{0};
     const bool useOuterParallel = (numJobs > 1) && (targets.size() >= 2 * numJobs);
     if (useOuterParallel) {
       std::vector<std::size_t> order(targets.size());
@@ -3497,61 +3511,92 @@ class Session {
             const std::size_t ti = order[oi];
             const StmtId stmt = targets[ti];
             TargetResult& res = results[ti];
+            const auto tStart = progress ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
 
             if (!parser_.parseCompressedProofFast(stmt, wp)) {
               res.minRes.needsSerialFallback = true;
-              continue;
-            }
-            ProofString rawPf = unsquishProof(db_, wp.proofString, wIo);
-            if (!wVer.verifyRawProofFast(stmt, rawPf, &wPa.pip)) {
-              wVer.releaseLargeScratch();
-              wPa.pip.proof.clear();
-              wPa.releaseLargeScratch();
-              res.minRes.needsSerialFallback = true;
-              continue;
-            }
-            wVer.releaseLargeScratch();
-            wPa.pipDummyVars = 0;
-            wPa.invalidatePipIndex();
-            (void)wPa.takeWorkerNeedsFallback();
-            wIo.printString.clear();
+            } else {
+              ProofString rawPf = unsquishProof(db_, wp.proofString, wIo);
+              if (!wVer.verifyRawProofFast(stmt, rawPf, &wPa.pip)) {
+                wVer.releaseLargeScratch();
+                wPa.pip.proof.clear();
+                wPa.releaseLargeScratch();
+                res.minRes.needsSerialFallback = true;
+              } else {
+                wVer.releaseLargeScratch();
+                wPa.pipDummyVars = 0;
+                wPa.invalidatePipIndex();
+                (void)wPa.takeWorkerNeedsFallback();
+                wIo.printString.clear();
 
-            minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts, res.minRes);
-            if (wPa.takeWorkerNeedsFallback()) {
-              res.minRes.needsSerialFallback = true;
-            } else if (!res.minRes.needsSerialFallback && res.minRes.changed) {
-              res.newProof = wPa.pip.proof;
-              if (verbose) res.log = wIo.printString;
+                minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts, res.minRes);
+                if (wPa.takeWorkerNeedsFallback()) {
+                  res.minRes.needsSerialFallback = true;
+                } else if (!res.minRes.needsSerialFallback && res.minRes.changed) {
+                  res.newProof = wPa.pip.proof;
+                  if (verbose) res.log = wIo.printString;
+                }
+                wPa.pip.proof.clear();
+                wPa.releaseLargeScratch();
+              }
             }
-            wPa.pip.proof.clear();
-            wPa.releaseLargeScratch();
+            if (progress) {
+              durSec[ti] =
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+              const std::size_t done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+              if (done % 2000 == 0 || done == targets.size()) {
+                const double wSec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart)
+                        .count();
+                std::fprintf(stderr, "[MINIMIZE_ALL] parallel done %zu/%zu (%.1fs wall)\n",
+                             done, targets.size(), wSec);
+                std::fflush(stderr);
+              }
+            }
           }
         });
       }
       for (std::thread& th : threads) th.join();
+      if (progress) {
+        const double wSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+        std::fprintf(stderr, "[MINIMIZE_ALL] parallel phase finished in %.2fs wall\n", wSec);
+        std::fflush(stderr);
+      }
     }
 
     // Ordered ascending-StmtId commit with exact sequential-parity re-run guard.
+    const auto commitStart = std::chrono::steady_clock::now();
+    std::size_t nFallback = 0;
+    std::size_t nAxRerun = 0;
+    std::size_t nForbidRerun = 0;
+    std::size_t nAxShrunkDirect = 0;
+    std::size_t nAxShrunkProp = 0;
     bool anyAxShrunk = false;
     StmtId firstShrunkStmt = 0;
     bool axPropagated = true;
     std::vector<uint8_t> stmtAxShrunk;
     uint64_t shrunkAxP0 = 0, shrunkAxP1 = 0;
-    uint64_t shrunkStmtBloom[4] = {};
     bool anyForbidShrunk = false;
     bool forbidRebuilt = true;
     std::size_t shortenedCount = 0;
     long totalSavedBytes = 0;
     long totalSavedSteps = 0;
+    std::vector<long> savedOrigSteps;
+    if (progress) savedOrigSteps.assign(targets.size(), 0);
 
     for (std::size_t ti = 0; ti < targets.size(); ++ti) {
       const StmtId stmt = targets[ti];
       TargetResult& res = results[ti];
       bool needRerun = !useOuterParallel || res.minRes.needsSerialFallback;
+      bool whyFallback = useOuterParallel && res.minRes.needsSerialFallback;
+      bool whyAx = false;
+      bool whyForbid = false;
       if (!needRerun && anyAxShrunk) {
         if (!axPropagated) {
           db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1,
-                                  shrunkStmtBloom);
+                                  nullptr);
           axPropagated = true;
           firstShrunkStmt = 0;
         }
@@ -3559,28 +3604,38 @@ class Session {
             static_cast<std::size_t>(stmt) < stmtAxShrunk.size() &&
             stmtAxShrunk[static_cast<std::size_t>(stmt)] != 0) {
           needRerun = true;
+          whyAx = true;
         } else if (res.minRes.hadAxiomReject) {
+          const bool useProj2 = db_.axiomTraceIndex().useProj2;
           const bool projOk =
-              !db_.axiomTraceIndex().useProj2 ||
+              !useProj2 ||
               ((res.minRes.rejAxP0 & shrunkAxP0) | (res.minRes.rejAxP1 & shrunkAxP1)) != 0;
           if (projOk) {
-            const uint64_t overlap =
-                (res.minRes.rejStmtBloom[0] & shrunkStmtBloom[0]) |
-                (res.minRes.rejStmtBloom[1] & shrunkStmtBloom[1]) |
-                (res.minRes.rejStmtBloom[2] & shrunkStmtBloom[2]) |
-                (res.minRes.rejStmtBloom[3] & shrunkStmtBloom[3]);
-            if (overlap != 0) needRerun = true;
+            for (StmtId c : res.minRes.rejAxCands) {
+              if (static_cast<std::size_t>(c) < stmtAxShrunk.size() &&
+                  stmtAxShrunk[static_cast<std::size_t>(c)] != 0 &&
+                  (!useProj2 ||
+                   db_.candidateAxiomsOk(c, {}, res.minRes.targetAxP0, res.minRes.targetAxP1))) {
+                needRerun = true;
+                whyAx = true;
+                break;
+              }
+            }
           }
         }
       }
       if (!needRerun && anyForbidShrunk && res.minRes.hadForbidReject) {
         needRerun = true;
+        whyForbid = true;
       }
 
       if (needRerun) {
+        if (whyFallback) ++nFallback;
+        else if (whyAx) ++nAxRerun;
+        else if (whyForbid) ++nForbidRerun;
         if (anyAxShrunk && !axPropagated) {
           db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1,
-                                  shrunkStmtBloom);
+                                  nullptr);
           axPropagated = true;
           firstShrunkStmt = 0;
         }
@@ -3589,6 +3644,19 @@ class Session {
           forbidRebuilt = true;
         }
         runSerialTarget(stmt, res);
+      }
+
+      if (progress && ((ti + 1) % 5000 == 0)) {
+        const double cSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - commitStart).count();
+        if (cSec > 5.0) {
+          std::fprintf(stderr,
+                       "[MINIMIZE_ALL] commit %zu/%zu (%.1fs commit): fallback=%zu axRerun=%zu "
+                       "forbidRerun=%zu axShrunkDirect=%zu\n",
+                       ti + 1, targets.size(), cSec, nFallback, nAxRerun, nForbidRerun,
+                       nAxShrunkDirect);
+          std::fflush(stderr);
+        }
       }
 
       if (res.minRes.changed) {
@@ -3617,13 +3685,13 @@ class Session {
               formatAndSaveCompressedProof(stmt, res.newProof, res.minRes.finalComp,
                                            useFastAxiomTrace, &sp0, &sp1);
           if (shrunk) {
+            ++nAxShrunkDirect;
             anyAxShrunk = true;
             axPropagated = false;
             if (stmtAxShrunk.empty()) {
               stmtAxShrunk.assign(static_cast<std::size_t>(db_.numStatements) + 1, 0);
             }
             stmtAxShrunk[static_cast<std::size_t>(stmt)] = 1;
-            Database::hashStmtBloom(stmt, shrunkStmtBloom);
             shrunkAxP0 |= sp0;
             shrunkAxP1 |= sp1;
             if (firstShrunkStmt == 0 || stmt < firstShrunkStmt) firstShrunkStmt = stmt;
@@ -3648,10 +3716,42 @@ class Session {
           }
         }
       }
+      if (progress) savedOrigSteps[ti] = res.minRes.origSteps;
+      {
+        TargetResult release;
+        std::swap(res, release);
+      }
     }
 
     if (anyAxShrunk && !axPropagated) {
-      db_.propagateAxiomTrace(firstShrunkStmt);
+      db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1,
+                              nullptr);
+    }
+    if (progress) {
+      for (uint8_t b : stmtAxShrunk) {
+        if (b != 0) ++nAxShrunkProp;
+      }
+      const double cSec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - commitStart).count();
+      std::fprintf(stderr,
+                   "[MINIMIZE_ALL] commit phase %.2fs wall: fallback=%zu axRerun=%zu "
+                   "forbidRerun=%zu axShrunkDirect=%zu axShrunkProp=%zu\n",
+                   cSec, nFallback, nAxRerun, nForbidRerun, nAxShrunkDirect, nAxShrunkProp);
+      if (useOuterParallel && !durSec.empty()) {
+        std::vector<std::size_t> slow(targets.size());
+        for (std::size_t i = 0; i < targets.size(); ++i) slow[i] = i;
+        const std::size_t topK = std::min<std::size_t>(10, slow.size());
+        std::partial_sort(slow.begin(), slow.begin() + static_cast<std::ptrdiff_t>(topK),
+                          slow.end(),
+                          [&](std::size_t a, std::size_t b) { return durSec[a] > durSec[b]; });
+        std::fprintf(stderr, "[MINIMIZE_ALL] top-%zu slowest theorems:\n", topK);
+        for (std::size_t i = 0; i < topK; ++i) {
+          const std::size_t ti = slow[i];
+          std::fprintf(stderr, "  #%zu %s: %.2fs (orig %ld steps)\n", i + 1,
+                       stmtLabel(targets[ti]).c_str(), durSec[ti], savedOrigSteps[ti]);
+        }
+      }
+      std::fflush(stderr);
     }
 
     io_.print("MINIMIZE_ALL: checked %zu theorem(s), shortened %zu, saved %ld byte(s) (%ld step(s)).\n",
