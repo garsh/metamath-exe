@@ -46,6 +46,7 @@ struct UnifyState {
   bool hentyFirstPending = false;
 
   bool active = false;
+  bool singleVarExact = false;
 
   void clear() {
     unkVars.clear();
@@ -67,6 +68,7 @@ struct UnifyState {
     hentyEntries.clear();
     hentyFirstPending = false;
     active = false;
+    singleVarExact = false;
   }
 };
 

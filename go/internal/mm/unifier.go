@@ -43,6 +43,7 @@ type UnifyState struct {
 	HentyEntries         []HentyEntry
 	HentyFirstPending    bool
 	Active               bool
+	SingleVarExact       bool
 }
 
 func (s *UnifyState) Clear() {
@@ -65,6 +66,7 @@ func (s *UnifyState) Clear() {
 	s.HentyEntries = s.HentyEntries[:0]
 	s.HentyFirstPending = false
 	s.Active = false
+	s.SingleVarExact = false
 }
 
 func (s *UnifyState) clone() UnifyState {
@@ -537,6 +539,95 @@ func (u *Unifier) Unify(schemeA, schemeB []TokenId, state *UnifyState, reEntry b
 	u.ensureConstAndBracketCaches()
 	if u.bracketMatchOn && len(u.bracketClass) < nToks {
 		u.ensureBracketClass()
+	}
+
+	// Exact 1-dummy-var fast path (zero backtracking, zero scratch scheme copies).
+	if reEntry && state.SingleVarExact {
+		state.Clear()
+		return 0
+	}
+	if !reEntry {
+		varPos := 0
+		varCount := 0
+		hasSep := false
+		aLen := len(schemeA)
+		for i := 0; i < aLen; i++ {
+			tok := schemeA[i]
+			if tok == sep {
+				hasSep = true
+				break
+			}
+			if tok > sep {
+				varPos = i
+				varCount++
+				if varCount > 1 {
+					break
+				}
+			}
+		}
+		if !hasSep && varCount == 1 {
+			bLen := len(schemeB)
+			prefLen := varPos
+			sufLen := aLen - varPos - 1
+			minGap := 0
+			if u.MinSubstLen > 0 {
+				minGap = u.MinSubstLen
+			}
+			if bLen < prefLen+sufLen+minGap {
+				return 0
+			}
+			bHasSpecial := false
+			for _, tok := range schemeB {
+				if tok >= sep {
+					bHasSpecial = true
+					break
+				}
+			}
+			if !bHasSpecial {
+				if prefLen > 0 && !slices.Equal(schemeA[:prefLen], schemeB[:prefLen]) {
+					return 0
+				}
+				if sufLen > 0 && !slices.Equal(schemeA[varPos+1:], schemeB[bLen-sufLen:]) {
+					return 0
+				}
+				cand := schemeB[prefLen : bLen-sufLen]
+				candLen := len(cand)
+				if candLen > 0 && u.MinSubstLen > 0 {
+					f := cand[0]
+					if f >= 0 && int(f) < len(u.firstConst) && mathToks[f].TokenType == TokCon {
+						if u.firstConst[f] == 0 {
+							return 0
+						}
+						if candLen == 1 && u.oneConst[f] == 0 {
+							return 0
+						}
+					}
+					l := cand[candLen-1]
+					if l >= 0 && int(l) < len(u.lastConst) && mathToks[l].TokenType == TokCon {
+						if u.lastConst[l] == 0 {
+							return 0
+						}
+					}
+				}
+				if u.bracketMatchOn && candLen > 0 && u.hasBracketMismatch3(cand) != 0 {
+					return 0
+				}
+				unkVar := schemeA[varPos]
+				state.Clear()
+				state.Active = true
+				state.AHasUnk = true
+				state.BHasUnk = false
+				state.SingleVarExact = true
+				state.SchemeAUnkVarsLen = 1
+				state.UnkVars = append(state.UnkVars, unkVar)
+				state.StackTop = 0
+				state.StackUnkVar = append(state.StackUnkVar, unkVar)
+				state.StackUnkVarStart = append(state.StackUnkVarStart, prefLen)
+				state.StackUnkVarLen = append(state.StackUnkVarLen, candLen)
+				state.UnifiedScheme = append(state.UnifiedScheme, schemeB...)
+				return 1
+			}
+		}
 	}
 	if len(u.stackPos) < nToks {
 		u.stackPos = make([]int32, nToks)

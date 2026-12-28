@@ -433,6 +433,24 @@ type CandEntry struct {
 	KeyFromEHyp    byte
 }
 
+// ConstRun holds a contiguous constant-run skeleton entry (shared with ProofAssistant).
+type ConstRun struct {
+	Offset     uint32
+	Length     uint32
+	VarsBefore uint32
+	Depth      uint16
+}
+
+// StmtRunMeta points to an assertion's precomputed ConstRun slice inside MinimizeCandIndex.
+type StmtRunMeta struct {
+	RunOff       uint32
+	RunLen       uint32
+	TrailingVars uint32
+	TotalVars    uint32
+	TotalConsts  uint32
+	Valid        bool
+}
+
 // MinimizeCandIndex stores disjoint rarest-(con, depth) buckets of assertions.
 type MinimizeCandIndex struct {
 	Ready          bool
@@ -441,6 +459,9 @@ type MinimizeCandIndex struct {
 	Buckets        [][]CandEntry
 	Fallback       []CandEntry
 	ConsPool       []TokenId
+	RunPool        []ConstRun
+	StmtRunMeta    []StmtRunMeta
+	StmtDepthMask  []uint64
 }
 
 func (m *MinimizeCandIndex) Clear() {
@@ -450,6 +471,9 @@ func (m *MinimizeCandIndex) Clear() {
 	m.Buckets = nil
 	m.Fallback = nil
 	m.ConsPool = nil
+	m.RunPool = nil
+	m.StmtRunMeta = nil
+	m.StmtDepthMask = nil
 }
 
 // MinCandIdx returns the Database's MinimizeCandIndex.
@@ -973,6 +997,9 @@ func (db *Database) EnsureMinimizeCandIndex(bracketClass []byte, bracketMatchOn 
 	conGen := uint32(0)
 	var tmpKeys []uint64
 	consPool := idx.ConsPool
+	idx.StmtRunMeta = make([]StmtRunMeta, db.NumStatements+1)
+	idx.StmtDepthMask = make([]uint64, db.NumStatements+1)
+	runPool := idx.RunPool
 
 	for s := StmtId(1); s <= db.NumStatements; s++ {
 		stType := db.Statements[s].Type
@@ -986,6 +1013,34 @@ func (db *Database) EnsureMinimizeCandIndex(bracketClass []byte, bracketMatchOn 
 		reqHyps := db.ReqHypSpan(s)
 		ms := db.MathSpan(s)
 		depths = ComputeBracketDepths(ms, bracketClass, bracketMatchOn, depths)
+
+		srm := StmtRunMeta{RunOff: uint32(len(runPool))}
+		var varRun uint32
+		riIdx := 0
+		for riIdx < len(ms) {
+			if !isCon(ms[riIdx]) {
+				varRun++
+				srm.TotalVars++
+				riIdx++
+			} else {
+				start := riIdx
+				for riIdx < len(ms) && isCon(ms[riIdx]) {
+					riIdx++
+				}
+				rlen := uint32(riIdx - start)
+				rdepth := DepthUnknown
+				if bracketMatchOn {
+					rdepth = depths[start]
+				}
+				runPool = append(runPool, ConstRun{Offset: uint32(start), Length: rlen, VarsBefore: varRun, Depth: rdepth})
+				srm.TotalConsts += rlen
+				varRun = 0
+			}
+		}
+		srm.TrailingVars = varRun
+		srm.RunLen = uint32(len(runPool)) - srm.RunOff
+		srm.Valid = true
+		idx.StmtRunMeta[s] = srm
 
 		minRepl := 1 + len(reqHyps)
 		if minRepl > 65535 {
@@ -1021,6 +1076,7 @@ func (db *Database) EnsureMinimizeCandIndex(bracketClass []byte, bracketMatchOn 
 				tmpKeys = append(tmpKeys, PackConDepthKey(tok, d))
 			}
 		}
+		idx.StmtDepthMask[s] = ri.depthConclMask
 		cLen := len(consPool) - int(ri.conclOff)
 		if cLen > 65535 {
 			cLen = 65535
@@ -1091,6 +1147,7 @@ func (db *Database) EnsureMinimizeCandIndex(bracketClass []byte, bracketMatchOn 
 		raws = append(raws, ri)
 	}
 	idx.ConsPool = consPool
+	idx.RunPool = runPool
 
 	for _, ri := range raws {
 		hasBest := false

@@ -19,6 +19,14 @@ using StmtId = int32_t;
 using MathString = std::vector<TokenId>;
 using ProofString = std::vector<StmtId>;
 
+// Precomputed contiguous constant-run skeleton entry (shared with ProofAssistant).
+struct ConstRun {
+  uint32_t offset = 0;
+  uint32_t len = 0;
+  uint32_t varsBefore = 0;
+  uint16_t depth = 0xFFFF;  // 0xFFFF = unconstrained (!bracketMatchOn or depth overflow)
+};
+
 // Token types matching enum mTokenType in src/mmdata.h
 constexpr char kTokVar = 0;
 constexpr char kTokCon = 1;
@@ -458,6 +466,14 @@ struct StmtMatchInfo {
     uint16_t minReplLen = 0;
     uint8_t keyFromEHyp = 0;
   };
+  struct StmtRunMeta {
+    uint32_t runOff = 0;
+    uint32_t runLen = 0;
+    uint32_t trailingVars = 0;
+    uint32_t totalVars = 0;
+    uint32_t totalConsts = 0;
+    uint8_t valid = 0;
+  };
   struct MinimizeCandIndex {
     bool ready = false;
     bool bracketMatchOn = false;
@@ -465,6 +481,10 @@ struct StmtMatchInfo {
     std::vector<std::vector<CandEntry>> buckets;
     std::vector<CandEntry> fallback;
     std::vector<TokenId> consPool;
+    // Per-assertion precomputed depth-aware ConstRunSkeleton.
+    std::vector<ConstRun> runPool;
+    std::vector<StmtRunMeta> stmtRunMeta;
+    std::vector<uint64_t> stmtDepthMask;
     void clear() {
       ready = false;
       bracketMatchOn = false;
@@ -472,6 +492,9 @@ struct StmtMatchInfo {
       buckets.clear();
       fallback.clear();
       consPool.clear();
+      runPool.clear();
+      stmtRunMeta.clear();
+      stmtDepthMask.clear();
     }
   };
   void ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass, bool bracketMatchOn);

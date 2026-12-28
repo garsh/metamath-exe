@@ -428,6 +428,9 @@ void Database::ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass,
   uint32_t conGen = 0;
   std::vector<uint64_t> tmpKeys;
   auto& consPool = minCandIdx_.consPool;
+  minCandIdx_.stmtRunMeta.assign(static_cast<std::size_t>(numStatements) + 1, StmtRunMeta{});
+  minCandIdx_.stmtDepthMask.assign(static_cast<std::size_t>(numStatements) + 1, 0);
+  auto& runPool = minCandIdx_.runPool;
 
   for (StmtId s = 1; s <= numStatements; ++s) {
     const std::size_t us = static_cast<std::size_t>(s);
@@ -439,6 +442,30 @@ void Database::ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass,
     const auto reqHyps = reqHypSpan(s);
     const auto ms = mathSpan(s);
     computeBracketDepths(ms, bracketClass, bracketMatchOn, depths);
+
+    // Build precomputed depth-aware ConstRunSkeleton for assertion s.
+    StmtRunMeta srm;
+    srm.runOff = static_cast<uint32_t>(runPool.size());
+    uint32_t varRun = 0;
+    std::size_t riIdx = 0;
+    while (riIdx < ms.size()) {
+      if (!isCon(ms[riIdx])) {
+        ++varRun;
+        ++srm.totalVars;
+        ++riIdx;
+      } else {
+        const std::size_t start = riIdx;
+        while (riIdx < ms.size() && isCon(ms[riIdx])) ++riIdx;
+        const uint32_t rlen = static_cast<uint32_t>(riIdx - start);
+        const uint16_t rdepth = bracketMatchOn ? depths[start] : kDepthUnknown;
+        runPool.push_back(ConstRun{static_cast<uint32_t>(start), rlen, varRun, rdepth});
+        srm.totalConsts += rlen;
+        varRun = 0;
+      }
+    }
+    srm.trailingVars = varRun;
+    srm.runLen = static_cast<uint32_t>(runPool.size() - srm.runOff);
+    srm.valid = 1;
 
     RawInfo ri;
     ri.stmt = s;
@@ -475,6 +502,8 @@ void Database::ensureMinimizeCandIndex(const std::vector<uint8_t>& bracketClass,
     ri.cKeyOff = static_cast<uint32_t>(keyPool.size());
     ri.cKeyLen = static_cast<uint16_t>(std::min<std::size_t>(tmpKeys.size(), 65535));
     keyPool.insert(keyPool.end(), tmpKeys.begin(), tmpKeys.begin() + ri.cKeyLen);
+    minCandIdx_.stmtRunMeta[us] = srm;
+    minCandIdx_.stmtDepthMask[us] = ri.depthConclMask;
     for (std::size_t i = 0; i < ri.cKeyLen; ++i) {
       ++keyFreq[tmpKeys[i]];
     }

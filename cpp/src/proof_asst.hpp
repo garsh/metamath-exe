@@ -54,6 +54,7 @@ enum class UndoAction {
 
 // Immutable per-proof snapshot index shared read-only across minimize workers.
 struct PipIndex {
+  bool bracketMatchOn = false;
   FlatHashMap<uint64_t, std::vector<long>> targetSteps;
   std::vector<uint8_t> stepHasDummy;
   std::vector<long> stepSublen;
@@ -63,6 +64,9 @@ struct PipIndex {
   std::vector<TokenId> uniqueSecondCon;
   std::vector<TokenId> uniqueLastCon;
   std::vector<uint64_t> uniqueConstMask;
+  std::vector<uint64_t> uniqueDepthMask;
+  std::vector<uint16_t> uniqueTokDepthPool;
+  std::vector<uint32_t> uniqueTokDepthOff;
   std::vector<std::vector<long>> stepsByFirstCon;
   std::vector<long> stepsByVarFirst;
   // Inverted constant index over non-dummy steps (ascending step order).
@@ -77,13 +81,6 @@ struct PipIndex {
 
 struct MinimizeWorker;
 
-// Precomputed contiguous constant-run skeleton of a pattern math string.
-struct ConstRun {
-  uint32_t offset = 0;
-  uint32_t len = 0;
-  uint32_t varsBefore = 0;
-};
-
 struct ConstRunSkeleton {
   std::vector<ConstRun> runs;
   uint32_t trailingVars = 0;
@@ -94,6 +91,10 @@ struct ConstRunSkeleton {
 void buildConstRuns(const Database& db, std::span<const TokenId> pat, ConstRunSkeleton& out);
 bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
                     std::span<const TokenId> target, long minSubstLen) noexcept;
+bool matchConstRunsRaw(std::span<const TokenId> pat, const ConstRun* runs, std::size_t numRuns,
+                       uint32_t trailingVars, uint32_t totalVars, uint32_t totalConsts,
+                       std::span<const TokenId> target, std::span<const uint16_t> targetDepths,
+                       long minSubstLen) noexcept;
 
 // Metamath Proof Assistant (modernized from src/mmpfas.h and src/mmpfas.c).
 class ProofAssistant {
@@ -296,6 +297,8 @@ class ProofAssistant {
   struct Sol0Hyp {
     MathString subst;
     uint64_t constMask = 0;
+    uint32_t prefLen = 0;
+    uint32_t sufLen = 0;
     const std::vector<long>* groundBucket = nullptr;
     long minStep = 0;
     long maxStep = -1;
@@ -362,6 +365,7 @@ class ProofAssistant {
   std::vector<long> pipLastStepForUid_;
   std::vector<uint32_t> pipConSeen_;
   uint32_t pipConGen_ = 0;
+  std::vector<uint16_t> pipDepthBuf_;
   std::vector<uint32_t> stmtMatchStamp_;
   std::vector<uint8_t> stmtMatchVal_;
   std::vector<int32_t> stmtMatchSolIdx_;

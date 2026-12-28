@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string>
 #include <utility>
@@ -100,20 +101,23 @@ void buildConstRuns(const Database& db, std::span<const TokenId> pat, ConstRunSk
   out.trailingVars = varRun;
 }
 
-bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
-                    std::span<const TokenId> target, long minSubstLen) noexcept {
+bool matchConstRunsRaw(std::span<const TokenId> pat, const ConstRun* runs, std::size_t numRuns,
+                       uint32_t trailingVars, uint32_t totalVars, uint32_t totalConsts,
+                       std::span<const TokenId> target, std::span<const uint16_t> targetDepths,
+                       long minSubstLen) noexcept {
   const std::size_t n = target.size();
-  if (skel.totalConsts > n) return false;
+  if (totalConsts > n) return false;
   const std::size_t minGap = (minSubstLen > 0) ? static_cast<std::size_t>(minSubstLen) : 0;
-  if (minGap > 0 && skel.totalVars > 0) {
-    if (skel.totalVars > (n - skel.totalConsts) / minGap) return false;
+  if (minGap > 0 && totalVars > 0) {
+    if (totalVars > (n - totalConsts) / minGap) return false;
   }
-  const std::size_t numRuns = skel.runs.size();
   if (numRuns == 0) return true;
 
   const TokenId* tData = target.data();
   const TokenId* pData = pat.data();
+  const uint16_t* tdData = targetDepths.empty() ? nullptr : targetDepths.data();
   auto eqRun = [&](std::size_t tPos, const ConstRun& r) noexcept {
+    if (tdData && r.depth != Database::kDepthUnknown && tdData[tPos] != r.depth) return false;
     const TokenId* a = tData + tPos;
     const TokenId* b = pData + r.offset;
     for (uint32_t k = 0; k < r.len; ++k) {
@@ -127,21 +131,24 @@ bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
     const std::size_t maxStart = limit - rLen;
     const TokenId* b = pData + r.offset;
     const TokenId b0 = b[0];
+    const bool checkD = (tdData != nullptr && r.depth != Database::kDepthUnknown);
+    const uint16_t rd = r.depth;
     if (rLen == 1) {
       for (std::size_t p = pos; p <= maxStart; ++p) {
-        if (tData[p] == b0) return p;
+        if (tData[p] == b0 && (!checkD || tdData[p] == rd)) return p;
       }
       return n + 1;
     }
     if (rLen == 2) {
       const TokenId b1 = b[1];
       for (std::size_t p = pos; p <= maxStart; ++p) {
-        if (tData[p] == b0 && tData[p + 1] == b1) return p;
+        if (tData[p] == b0 && tData[p + 1] == b1 && (!checkD || tdData[p] == rd)) return p;
       }
       return n + 1;
     }
     for (std::size_t p = pos; p <= maxStart; ++p) {
       if (tData[p] != b0) continue;
+      if (checkD && tdData[p] != rd) continue;
       bool ok = true;
       for (std::size_t k = 1; k < rLen; ++k) {
         if (tData[p + k] != b[k]) {
@@ -155,20 +162,20 @@ bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
   };
 
   if (numRuns == 1) {
-    const ConstRun& r0 = skel.runs[0];
-    if (r0.varsBefore == 0 && skel.trailingVars == 0) {
+    const ConstRun& r0 = runs[0];
+    if (r0.varsBefore == 0 && trailingVars == 0) {
       return n == r0.len && eqRun(0, r0);
     }
     if (r0.varsBefore == 0) return eqRun(0, r0);
-    if (skel.trailingVars == 0) return eqRun(n - r0.len, r0);
+    if (trailingVars == 0) return eqRun(n - r0.len, r0);
     const std::size_t pos = r0.varsBefore * minGap;
-    const std::size_t limit = n - skel.trailingVars * minGap;
+    const std::size_t limit = n - trailingVars * minGap;
     return findRun(pos, limit, r0) <= n;
   }
 
   std::size_t pos = 0;
   std::size_t firstIdx = 0;
-  const ConstRun& first = skel.runs[0];
+  const ConstRun& first = runs[0];
   if (first.varsBefore == 0) {
     if (!eqRun(0, first)) return false;
     pos = first.len;
@@ -179,23 +186,30 @@ bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
 
   std::size_t limit = n;
   std::size_t endIdx = numRuns;
-  const ConstRun& last = skel.runs[numRuns - 1];
-  if (skel.trailingVars == 0) {
+  const ConstRun& last = runs[numRuns - 1];
+  if (trailingVars == 0) {
     if (!eqRun(n - last.len, last)) return false;
     limit = n - last.len - last.varsBefore * minGap;
     endIdx = numRuns - 1;
   } else {
-    limit = n - skel.trailingVars * minGap;
+    limit = n - trailingVars * minGap;
   }
 
   for (std::size_t ri = firstIdx; ri < endIdx; ++ri) {
-    const ConstRun& r = skel.runs[ri];
+    const ConstRun& r = runs[ri];
     if (ri > 0) pos += r.varsBefore * minGap;
     const std::size_t hit = findRun(pos, limit, r);
     if (hit > n) return false;
     pos = hit + r.len;
   }
   return true;
+}
+
+bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
+                    std::span<const TokenId> target, long minSubstLen) noexcept {
+  return matchConstRunsRaw(pat, skel.runs.data(), skel.runs.size(),
+                           skel.trailingVars, skel.totalVars, skel.totalConsts,
+                           target, {}, minSubstLen);
 }
 
 ProofAssistant::ProofAssistant(Database& db, Parser& parser, Verifier& verifier,
@@ -255,9 +269,17 @@ void ProofAssistant::ensurePipIndex() {
            mathToks[static_cast<std::size_t>(tok)].tokenType == kTokCon;
   };
 
+  if (!isMinimizeWorker_) {
+    unifier_.ensureConstAndBracketCaches();
+    unifier_.ensureBracketClass();
+  }
+  const bool bmOn = unifier_.bracketMatchOn();
+  const auto& bcRef = unifier_.bracketClassRef();
+
   std::shared_ptr<PipIndex> idx;
   if (pipIdxPool_ && pipIdxPool_.use_count() == 1) {
     idx = pipIdxPool_;
+    idx->bracketMatchOn = bmOn;
     idx->targetSteps.clear();
     idx->stepHasDummy.assign(plen, 0);
     idx->stepSublen.assign(plen, 1);
@@ -267,6 +289,9 @@ void ProofAssistant::ensurePipIndex() {
     idx->uniqueSecondCon.clear();
     idx->uniqueLastCon.clear();
     idx->uniqueConstMask.clear();
+    idx->uniqueDepthMask.clear();
+    idx->uniqueTokDepthPool.clear();
+    idx->uniqueTokDepthOff.clear();
     if (idx->stepsByFirstCon.size() != nToks) {
       idx->stepsByFirstCon.assign(nToks, {});
     } else {
@@ -290,6 +315,7 @@ void ProofAssistant::ensurePipIndex() {
     idx->prevSameTarget.assign(plen, -1);
   } else {
     idx = std::make_shared<PipIndex>();
+    idx->bracketMatchOn = bmOn;
     idx->targetSteps.reserve(std::min<std::size_t>(plen, 4096));
     idx->stepHasDummy.assign(plen, 0);
     idx->stepSublen.assign(plen, 1);
@@ -300,6 +326,7 @@ void ProofAssistant::ensurePipIndex() {
     idx->prevSameTarget.assign(plen, -1);
     pipIdxPool_ = idx;
   }
+  idx->uniqueTokDepthOff.push_back(0);
 
   // Single O(N) forward stack pass for stepSublen.
   auto& stack = pipStack_;
@@ -365,6 +392,28 @@ void ProofAssistant::ensurePipIndex() {
       idx->uniqueSecondCon.push_back(s);
       idx->uniqueLastCon.push_back(l);
       idx->uniqueConstMask.push_back(db_.mathConstMask(tgt));
+      if (bmOn) {
+        Database::computeBracketDepths(tgt, bcRef, true, pipDepthBuf_);
+        uint64_t dMask = 0;
+        const uint8_t* isVarPtr = db_.tokenIsVar.data();
+        const std::size_t isVarLen = db_.tokenIsVar.size();
+        for (std::size_t ti = 0; ti < tgt.size(); ++ti) {
+          const TokenId tok = tgt[ti];
+          if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) continue;
+          const bool tokVar = static_cast<std::size_t>(tok) < isVarLen
+                                  ? (isVarPtr[static_cast<std::size_t>(tok)] != 0)
+                                  : (mathToks[static_cast<std::size_t>(tok)].tokenType == kTokVar);
+          if (tokVar) continue;
+          const uint16_t d = pipDepthBuf_[ti];
+          if (d != Database::kDepthUnknown) {
+            dMask |= Database::hashConDepthBit(tok, d);
+          }
+        }
+        idx->uniqueDepthMask.push_back(dMask);
+        idx->uniqueTokDepthPool.insert(idx->uniqueTokDepthPool.end(),
+                                       pipDepthBuf_.begin(), pipDepthBuf_.end());
+        idx->uniqueTokDepthOff.push_back(static_cast<uint32_t>(idx->uniqueTokDepthPool.size()));
+      }
     }
     idx->stepUniqueId[step] = uid;
     idx->prevSameTarget[step] = lastStepForUid[static_cast<std::size_t>(uid)];
@@ -2116,6 +2165,8 @@ void ProofAssistant::populateSol0(StmtId repStatemNum, StmtId prvStatemNum,
     const std::size_t mapped = static_cast<std::size_t>(rsHypSortMap_[uHyp]);
     Sol0Hyp& s0 = entry.hyps[uHyp];
     s0.constMask = 0;
+    s0.prefLen = 0;
+    s0.sufLen = 0;
     s0.groundBucket = nullptr;
     s0.minStep = 0;
     s0.maxStep = -1;
@@ -2147,6 +2198,16 @@ void ProofAssistant::populateSol0(StmtId repStatemNum, StmtId prvStatemNum,
       }
     } else {
       s0.constMask = db_.mathConstMask(s0.subst);
+      {
+        const std::size_t sLen = s0.subst.size();
+        const TokenId numTok = db_.numMathTokens;
+        uint32_t p = 0;
+        while (p < sLen && s0.subst[p] < numTok) ++p;
+        uint32_t sf = 0;
+        while (sf < sLen && s0.subst[sLen - 1 - sf] < numTok) ++sf;
+        s0.prefLen = p;
+        s0.sufLen = sf;
+      }
       if (noDummySteps) {
         std::size_t bestSz = SIZE_MAX;
         for (TokenId tok : s0.subst) {
@@ -2237,6 +2298,9 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
     bool dummyVarFlag = false;
     const MathString* hSubstPtr = nullptr;
     uint64_t hSubstMask = 0;
+    uint32_t hPrefLen = 0;
+    uint32_t hSufLen = 0;
+    bool hasPrePrefSuf = false;
     const std::vector<long>* groundBucket = nullptr;
     long gMinStep = 0;
     long gMaxStep = -1;
@@ -2269,6 +2333,9 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
         if (!anyChain) {
           hSubstPtr = &s0.subst;
           hSubstMask = s0.constMask;
+          hPrefLen = s0.prefLen;
+          hSufLen = s0.sufLen;
+          hasPrePrefSuf = true;
           ngBucket = s0.ngBucket;
           hasPreNgBucket = s0.hasNgBucket;
         } else {
@@ -2362,6 +2429,17 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
       }
     }
 
+    if (dummyVarFlag && !hasPrePrefSuf &&
+        hypReEntryFlagList[mapped] == static_cast<uint8_t>(HypReEntry::Fresh)) {
+      const std::size_t sLen = hSubst.size();
+      uint32_t p = 0;
+      while (p < sLen && hSubst[p] < numMathToks) ++p;
+      uint32_t sf = 0;
+      while (sf < sLen && hSubst[sLen - 1 - sf] < numMathToks) ++sf;
+      hPrefLen = p;
+      hSufLen = sf;
+    }
+
     const bool useNgBucket = dummyVarFlag && noDummySteps && isFresh;
     std::size_t ngBucketPos = 0;
     if (useNgBucket) {
@@ -2452,13 +2530,33 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
           }
         }
 
-        if (dummyVarFlag && useNgBucket && trialStep >= scanLowerBound &&
-            hypReEntryFlagList[mapped] == static_cast<uint8_t>(HypReEntry::Fresh)) {
-          if (unifier_.minSubstLen > 0 && hypTestPtr.size() < hSubst.size()) continue;
-          const int32_t uid = pipIdx_->stepUniqueId[static_cast<std::size_t>(trialStep)];
-          if (uid >= 0 &&
-              (hSubstMask & ~pipIdx_->uniqueConstMask[static_cast<std::size_t>(uid)]) != 0) {
-            continue;
+        if (dummyVarFlag && hypReEntryFlagList[mapped] == static_cast<uint8_t>(HypReEntry::Fresh)) {
+          const bool targetNoDummy =
+              (trialStep < scanLowerBound)
+                  ? !hasDummyVarToken(hypTestPtr, numMathToks)
+                  : !pipIdx_->stepHasDummy[static_cast<std::size_t>(trialStep)];
+          if (targetNoDummy) {
+            if (unifier_.minSubstLen > 0 && hypTestPtr.size() < hSubst.size()) continue;
+            if (hPrefLen > 0 &&
+                (hypTestPtr.size() < hPrefLen ||
+                 std::memcmp(hypTestPtr.data(), hSubst.data(),
+                             static_cast<std::size_t>(hPrefLen) * sizeof(TokenId)) != 0)) {
+              continue;
+            }
+            if (hSufLen > 0 &&
+                (hypTestPtr.size() < hSufLen ||
+                 std::memcmp(hypTestPtr.data() + hypTestPtr.size() - hSufLen,
+                             hSubst.data() + hSubst.size() - hSufLen,
+                             static_cast<std::size_t>(hSufLen) * sizeof(TokenId)) != 0)) {
+              continue;
+            }
+          }
+          if (useNgBucket && trialStep >= scanLowerBound) {
+            const int32_t uid = pipIdx_->stepUniqueId[static_cast<std::size_t>(trialStep)];
+            if (uid >= 0 &&
+                (hSubstMask & ~pipIdx_->uniqueConstMask[static_cast<std::size_t>(uid)]) != 0) {
+              continue;
+            }
           }
         }
 
@@ -2704,7 +2802,16 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
   };
 
   const auto repSpan = db_.mathSpan(repStatemNum);
-  bool constRunsBuilt = false;
+  const auto& mci = db_.minimizeCandIndex();
+  const bool havePreRun = mci.ready &&
+                          static_cast<std::size_t>(repStatemNum) < mci.stmtRunMeta.size() &&
+                          mci.stmtRunMeta[static_cast<std::size_t>(repStatemNum)].valid != 0;
+  const Database::StmtRunMeta* repRunMeta =
+      havePreRun ? &mci.stmtRunMeta[static_cast<std::size_t>(repStatemNum)] : nullptr;
+  const bool useDepth = idx.bracketMatchOn && havePreRun && mci.bracketMatchOn;
+  const uint64_t repDepthMask =
+      useDepth ? mci.stmtDepthMask[static_cast<std::size_t>(repStatemNum)] : 0;
+  bool constRunsBuilt = havePreRun;
 
   const std::vector<int32_t>* rareConSteps = nullptr;
   if (!repInfo.lacksDummyMap) {
@@ -2798,17 +2905,36 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
             (us >= 0 && repSecond >= 0 && us != repSecond) ||
             (ul >= 0 && repLast >= 0 && ul != repLast) ||
             (minSubstPositive && target.size() < repMinLen) ||
-            (repMask & ~uMask) != 0) {
+            (repMask & ~uMask) != 0 ||
+            (useDepth && (repDepthMask & ~idx.uniqueDepthMask[uUid]) != 0)) {
           stmtMatchStamp_[uUid] = gen;
           stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::NoMatch);
           stmtMatchSolIdx_[uUid] = -1;
           continue;
         }
-        if (!constRunsBuilt) {
-          buildConstRuns(db_, repSpan, minConstRuns_);
-          constRunsBuilt = true;
+        bool runsOk = false;
+        if (havePreRun) {
+          std::span<const uint16_t> tDepths;
+          if (useDepth) {
+            const uint32_t dOff = idx.uniqueTokDepthOff[uUid];
+            const uint32_t dEnd = idx.uniqueTokDepthOff[uUid + 1];
+            tDepths = {idx.uniqueTokDepthPool.data() + dOff, dEnd - dOff};
+          }
+          runsOk = matchConstRunsRaw(repSpan,
+                                     mci.runPool.data() + repRunMeta->runOff,
+                                     repRunMeta->runLen,
+                                     repRunMeta->trailingVars,
+                                     repRunMeta->totalVars,
+                                     repRunMeta->totalConsts,
+                                     target, tDepths, unifier_.minSubstLen);
+        } else {
+          if (!constRunsBuilt) {
+            buildConstRuns(db_, repSpan, minConstRuns_);
+            constRunsBuilt = true;
+          }
+          runsOk = matchConstRuns(repSpan, minConstRuns_, target, unifier_.minSubstLen);
         }
-        if (!matchConstRuns(repSpan, minConstRuns_, target, unifier_.minSubstLen)) {
+        if (!runsOk) {
           stmtMatchStamp_[uUid] = gen;
           stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::NoMatch);
           stmtMatchSolIdx_[uUid] = -1;

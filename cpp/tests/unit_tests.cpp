@@ -652,6 +652,81 @@ bool test_minimize_cand_index_depth_and_fallback() {
   return true;
 }
 
+bool test_depth_runs_and_single_var_unify() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Unifier unifier(db, io);
+
+  db.sourceBuf =
+      "$c |- ( ) -> /\\ wff $. $v p q r $. "
+      "wp $f wff p $. wq $f wff q $. wr $f wff r $. "
+      "wi $a wff ( p -> q ) $. "
+      "wa $a wff ( p /\\ q ) $. "
+      "pat $a |- ( p /\\ q ) $. "
+      "t_ok $a |- ( ( p -> q ) /\\ r ) $. "
+      "t_bad $a |- ( ( p /\\ q ) -> r ) $.\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+
+  unifier.ensureConstAndBracketCaches();
+  unifier.ensureBracketClass();
+  db.ensureMinimizeCandIndex(unifier.bracketClassRef(), true);
+
+  const auto& mci = db.minimizeCandIndex();
+  const StmtId pat = db.lookupLabel("pat");
+  const StmtId tOk = db.lookupLabel("t_ok");
+  const StmtId tBad = db.lookupLabel("t_bad");
+  const auto& rm = mci.stmtRunMeta[static_cast<std::size_t>(pat)];
+  CHECK(rm.valid == 1);
+
+  std::vector<uint16_t> dOk, dBad;
+  Database::computeBracketDepths(db.mathSpan(tOk), unifier.bracketClassRef(), true, dOk);
+  Database::computeBracketDepths(db.mathSpan(tBad), unifier.bracketClassRef(), true, dBad);
+  CHECK(matchConstRunsRaw(db.mathSpan(pat), mci.runPool.data() + rm.runOff, rm.runLen,
+                          rm.trailingVars, rm.totalVars, rm.totalConsts,
+                          db.mathSpan(tOk), dOk, 1));
+  CHECK(!matchConstRunsRaw(db.mathSpan(pat), mci.runPool.data() + rm.runOff, rm.runLen,
+                           rm.trailingVars, rm.totalVars, rm.totalConsts,
+                           db.mathSpan(tBad), dBad, 1));
+  // Empty targetDepths ignores depth (!bracketMatchOn).
+  CHECK(matchConstRunsRaw(db.mathSpan(pat), mci.runPool.data() + rm.runOff, rm.runLen,
+                          rm.trailingVars, rm.totalVars, rm.totalConsts,
+                          db.mathSpan(tBad), {}, 1));
+
+  // Single-var exact unifyH fast path: |- ( $1 -> r ) vs |- ( ( p -> q ) -> r )
+  db.declareDummyVars(2);
+  const TokenId d1 = db.dummyVarBase + 1;
+  const TokenId ts = db.mathTokenFirst["|-"];
+  const TokenId lp = db.mathTokenFirst["("];
+  const TokenId rp = db.mathTokenFirst[")"];
+  const TokenId imp = db.mathTokenFirst["->"];
+  const TokenId vp = db.mathTokenFirst["p"];
+  const TokenId vq = db.mathTokenFirst["q"];
+  const TokenId vr = db.mathTokenFirst["r"];
+
+  MathString schA = {ts, lp, d1, imp, vr, rp};
+  MathString schB = {ts, lp, lp, vp, imp, vq, rp, imp, vr, rp};
+  UnifyState st;
+  CHECK(unifier.unifyH(schA, schB, st, false) == 1);
+  CHECK(st.singleVarExact);
+  CHECK(st.stackTop == 0 && st.stackUnkVarStart[0] == 2 && st.stackUnkVarLen[0] == 5);
+  CHECK(unifier.unifyH(schA, schB, st, true) == 0);
+
+  // Suffix mismatch must reject.
+  MathString schBadSuf = {ts, lp, vp, imp, vq, rp};
+  CHECK(unifier.unifyH(schA, schBadSuf, st, false) == 0);
+  // Unbalanced bracket inside variable slice must reject.
+  MathString schBadBr = {ts, lp, lp, vp, imp, vr, rp};
+  CHECK(unifier.unifyH(schA, schBadBr, st, false) == 0);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -671,6 +746,7 @@ int main() {
   runTest(test_fast_init_proof_struct_parity, "pa::fast_init_proof_struct_parity");
   runTest(test_axiom_trace_and_disjoint_check, "pa::axiom_trace_and_disjoint_check");
   runTest(test_minimize_cand_index_depth_and_fallback, "pa::minimize_cand_index_depth_and_fallback");
+  runTest(test_depth_runs_and_single_var_unify, "pa::depth_runs_and_single_var_unify");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

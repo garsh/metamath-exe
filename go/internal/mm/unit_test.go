@@ -741,3 +741,81 @@ func TestMinimizeCandIndexDepthAndFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestDepthRunsAndSingleVarUnify(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+
+	db.SourceBuf = "$c |- ( ) -> /\\ wff $. $v p q r $. " +
+		"wp $f wff p $. wq $f wff q $. wr $f wff r $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"wa $a wff ( p /\\ q ) $. " +
+		"pat $a |- ( p /\\ q ) $. " +
+		"t_ok $a |- ( ( p -> q ) /\\ r ) $. " +
+		"t_bad $a |- ( ( p /\\ q ) -> r ) $.\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+
+	unifier.ensureConstAndBracketCaches()
+	unifier.ensureBracketClass()
+	db.EnsureMinimizeCandIndex(unifier.BracketClass(), true)
+
+	mci := db.MinCandIdx()
+	pat := db.LookupLabel("pat")
+	tOk := db.LookupLabel("t_ok")
+	tBad := db.LookupLabel("t_bad")
+	rm := mci.StmtRunMeta[pat]
+	if !rm.Valid {
+		t.Fatal("expected valid StmtRunMeta")
+	}
+	dOk := ComputeBracketDepths(db.MathSpan(tOk), unifier.BracketClass(), true, nil)
+	dBad := ComputeBracketDepths(db.MathSpan(tBad), unifier.BracketClass(), true, nil)
+	runs := mci.RunPool[rm.RunOff : rm.RunOff+rm.RunLen]
+	if !matchConstRunsRaw(db.MathSpan(pat), runs, rm.TrailingVars, rm.TotalVars, rm.TotalConsts, db.MathSpan(tOk), dOk, 1) {
+		t.Fatal("expected matching depth to pass")
+	}
+	if matchConstRunsRaw(db.MathSpan(pat), runs, rm.TrailingVars, rm.TotalVars, rm.TotalConsts, db.MathSpan(tBad), dBad, 1) {
+		t.Fatal("expected mismatched depth to fail")
+	}
+	if !matchConstRunsRaw(db.MathSpan(pat), runs, rm.TrailingVars, rm.TotalVars, rm.TotalConsts, db.MathSpan(tBad), nil, 1) {
+		t.Fatal("expected empty targetDepths to ignore depth")
+	}
+
+	db.DeclareDummyVars(2)
+	d1 := db.DummyVarBase + 1
+	ts := db.MathTokenFirst["|-"]
+	lp := db.MathTokenFirst["("]
+	rp := db.MathTokenFirst[")"]
+	imp := db.MathTokenFirst["->"]
+	vp := db.MathTokenFirst["p"]
+	vq := db.MathTokenFirst["q"]
+	vr := db.MathTokenFirst["r"]
+
+	schA := MathString{ts, lp, d1, imp, vr, rp}
+	schB := MathString{ts, lp, lp, vp, imp, vq, rp, imp, vr, rp}
+	var st UnifyState
+	if unifier.UnifyH(schA, schB, &st, false) != 1 {
+		t.Fatal("expected singleVarExact match")
+	}
+	if !st.SingleVarExact || st.StackTop != 0 || st.StackUnkVarStart[0] != 2 || st.StackUnkVarLen[0] != 5 {
+		t.Fatalf("unexpected singleVarExact state: exact=%v top=%d start=%v len=%v", st.SingleVarExact, st.StackTop, st.StackUnkVarStart, st.StackUnkVarLen)
+	}
+	if unifier.UnifyH(schA, schB, &st, true) != 0 {
+		t.Fatal("expected reEntry on singleVarExact to return 0")
+	}
+	if unifier.UnifyH(schA, MathString{ts, lp, vp, imp, vq, rp}, &st, false) != 0 {
+		t.Fatal("expected suffix mismatch to fail")
+	}
+	if unifier.UnifyH(schA, MathString{ts, lp, lp, vp, imp, vr, rp}, &st, false) != 0 {
+		t.Fatal("expected unbalanced bracket slice to fail")
+	}
+}

@@ -300,6 +300,91 @@ char Unifier::unify(std::span<const TokenId> schemeA, std::span<const TokenId> s
     ensureBracketClass();
   }
 
+  // Exact 1-dummy-var fast path (zero backtracking, zero scratch scheme copies).
+  if (reEntry && state.singleVarExact) {
+    state.clear();
+    return 0;
+  }
+  if (!reEntry) {
+    std::size_t varPos = 0;
+    long varCount = 0;
+    bool hasSep = false;
+    const std::size_t aLen = schemeA.size();
+    for (std::size_t i = 0; i < aLen; ++i) {
+      const TokenId tok = schemeA[i];
+      if (tok == sep) {
+        hasSep = true;
+        break;
+      }
+      if (tok > sep) {
+        varPos = i;
+        ++varCount;
+        if (varCount > 1) break;
+      }
+    }
+    if (!hasSep && varCount == 1) {
+      const std::size_t bLen = schemeB.size();
+      const std::size_t prefLen = varPos;
+      const std::size_t sufLen = aLen - varPos - 1;
+      const std::size_t minGap = (minSubstLen > 0) ? static_cast<std::size_t>(minSubstLen) : 0;
+      if (bLen < prefLen + sufLen + minGap) return 0;
+      bool bHasSpecial = false;
+      for (TokenId tok : schemeB) {
+        if (tok >= sep) {
+          bHasSpecial = true;
+          break;
+        }
+      }
+      if (!bHasSpecial) {
+        if (prefLen > 0 &&
+            std::memcmp(schemeA.data(), schemeB.data(), prefLen * sizeof(TokenId)) != 0) {
+          return 0;
+        }
+        if (sufLen > 0 &&
+            std::memcmp(schemeA.data() + varPos + 1,
+                        schemeB.data() + (bLen - sufLen),
+                        sufLen * sizeof(TokenId)) != 0) {
+          return 0;
+        }
+        const std::size_t candLen = bLen - prefLen - sufLen;
+        const std::span<const TokenId> cand = schemeB.subspan(prefLen, candLen);
+        if (!cand.empty() && minSubstLen > 0) {
+          const auto& fc = firstConstRef();
+          const auto& lc = lastConstRef();
+          const auto& oc = oneConstRef();
+          const TokenId f = cand.front();
+          if (f >= 0 && static_cast<std::size_t>(f) < fc.size() &&
+              db_.mathTokens[static_cast<std::size_t>(f)].tokenType == kTokCon) {
+            if (!fc[static_cast<std::size_t>(f)]) return 0;
+            if (candLen == 1 && !oc[static_cast<std::size_t>(f)]) return 0;
+          }
+          const TokenId l = cand.back();
+          if (l >= 0 && static_cast<std::size_t>(l) < lc.size() &&
+              db_.mathTokens[static_cast<std::size_t>(l)].tokenType == kTokCon) {
+            if (!lc[static_cast<std::size_t>(l)]) return 0;
+          }
+        }
+        if (bracketMatchOn_ && !cand.empty() && hasBracketMismatch3(cand) != 0) {
+          return 0;
+        }
+        const TokenId unkVar = schemeA[varPos];
+        state.clear();
+        state.active = true;
+        state.aHasUnk = true;
+        state.bHasUnk = false;
+        state.singleVarExact = true;
+        state.schemeAUnkVarsLen = 1;
+        state.unkVars.push_back(unkVar);
+        state.stackTop = 0;
+        state.stackUnkVar.assign(1, unkVar);
+        state.stackUnkVarStart.assign(1, static_cast<long>(prefLen));
+        state.stackUnkVarLen.assign(1, static_cast<long>(candLen));
+        state.unifiedScheme.assign(schemeB.begin(), schemeB.end());
+        return 1;
+      }
+    }
+  }
+
   MathString& schA = schABuf_;
   MathString& schB = schBBuf_;
   MathString& substitution = substBuf_;

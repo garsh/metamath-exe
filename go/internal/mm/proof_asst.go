@@ -26,11 +26,15 @@ type pipIndex struct {
 	stepSublen      []int
 	stepUniqueId    []int32
 	uniqueTarget    []MathString
-	uniqueFirstCon  []TokenId
-	uniqueSecondCon []TokenId
-	uniqueLastCon   []TokenId
-	uniqueConstMask []uint64
-	stepsByFirstCon [][]int
+	uniqueFirstCon     []TokenId
+	uniqueSecondCon    []TokenId
+	uniqueLastCon      []TokenId
+	uniqueConstMask    []uint64
+	uniqueDepthMask    []uint64
+	uniqueTokDepthPool []uint16
+	uniqueTokDepthOff  []uint32
+	bracketMatchOn     bool
+	stepsByFirstCon    [][]int
 	stepsByVarFirst []int
 	// Inverted constant index over non-dummy steps (ascending step order).
 	stepsByCon     [][]int32
@@ -139,15 +143,8 @@ const (
 	UndoGetStatus
 )
 
-// constRun records a maximal contiguous constant run in a pattern math string.
-type constRun struct {
-	offset     uint32
-	length     uint32
-	varsBefore uint32
-}
-
 type constRunSkeleton struct {
-	runs         []constRun
+	runs         []ConstRun
 	trailingVars uint32
 	totalVars    uint32
 	totalConsts  uint32
@@ -186,7 +183,7 @@ func buildConstRuns(db *Database, pat []TokenId, out *constRunSkeleton) {
 				i++
 			}
 			l := uint32(i - start)
-			out.runs = append(out.runs, constRun{offset: uint32(start), length: l, varsBefore: varRun})
+			out.runs = append(out.runs, ConstRun{Offset: uint32(start), Length: l, VarsBefore: varRun, Depth: DepthUnknown})
 			out.totalConsts += l
 			varRun = 0
 		}
@@ -194,9 +191,9 @@ func buildConstRuns(db *Database, pat []TokenId, out *constRunSkeleton) {
 	out.trailingVars = varRun
 }
 
-func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, minSubstLen int) bool {
+func matchConstRunsRaw(pat []TokenId, runs []ConstRun, trailingVars, totalVars, totalConsts uint32, target []TokenId, targetDepths []uint16, minSubstLen int) bool {
 	n := len(target)
-	tc := int(skel.totalConsts)
+	tc := int(totalConsts)
 	if tc > n {
 		return false
 	}
@@ -204,19 +201,23 @@ func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, min
 	if minSubstLen > 0 {
 		minGap = minSubstLen
 	}
-	if minGap > 0 && skel.totalVars > 0 {
-		if int(skel.totalVars) > (n-tc)/minGap {
+	if minGap > 0 && totalVars > 0 {
+		if int(totalVars) > (n-tc)/minGap {
 			return false
 		}
 	}
-	numRuns := len(skel.runs)
+	numRuns := len(runs)
 	if numRuns == 0 {
 		return true
 	}
+	hasDepths := len(targetDepths) > 0
 
-	eqRun := func(tPos int, r constRun) bool {
-		off := int(r.offset)
-		l := int(r.length)
+	eqRun := func(tPos int, r ConstRun) bool {
+		if hasDepths && r.Depth != DepthUnknown && targetDepths[tPos] != r.Depth {
+			return false
+		}
+		off := int(r.Offset)
+		l := int(r.Length)
 		for k := 0; k < l; k++ {
 			if target[tPos+k] != pat[off+k] {
 				return false
@@ -224,17 +225,19 @@ func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, min
 		}
 		return true
 	}
-	findRun := func(pos, limit int, r constRun) int {
-		rLen := int(r.length)
+	findRun := func(pos, limit int, r ConstRun) int {
+		rLen := int(r.Length)
 		if pos+rLen > limit {
 			return -1
 		}
 		maxStart := limit - rLen
-		off := int(r.offset)
+		off := int(r.Offset)
 		b0 := pat[off]
+		checkD := hasDepths && r.Depth != DepthUnknown
+		rd := r.Depth
 		if rLen == 1 {
 			for p := pos; p <= maxStart; p++ {
-				if target[p] == b0 {
+				if target[p] == b0 && (!checkD || targetDepths[p] == rd) {
 					return p
 				}
 			}
@@ -243,7 +246,7 @@ func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, min
 		if rLen == 2 {
 			b1 := pat[off+1]
 			for p := pos; p <= maxStart; p++ {
-				if target[p] == b0 && target[p+1] == b1 {
+				if target[p] == b0 && target[p+1] == b1 && (!checkD || targetDepths[p] == rd) {
 					return p
 				}
 			}
@@ -251,6 +254,9 @@ func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, min
 		}
 		for p := pos; p <= maxStart; p++ {
 			if target[p] != b0 {
+				continue
+			}
+			if checkD && targetDepths[p] != rd {
 				continue
 			}
 			ok := true
@@ -268,59 +274,63 @@ func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, min
 	}
 
 	if numRuns == 1 {
-		r0 := skel.runs[0]
-		if r0.varsBefore == 0 && skel.trailingVars == 0 {
-			return n == int(r0.length) && eqRun(0, r0)
+		r0 := runs[0]
+		if r0.VarsBefore == 0 && trailingVars == 0 {
+			return n == int(r0.Length) && eqRun(0, r0)
 		}
-		if r0.varsBefore == 0 {
+		if r0.VarsBefore == 0 {
 			return eqRun(0, r0)
 		}
-		if skel.trailingVars == 0 {
-			return eqRun(n-int(r0.length), r0)
+		if trailingVars == 0 {
+			return eqRun(n-int(r0.Length), r0)
 		}
-		pos := int(r0.varsBefore) * minGap
-		limit := n - int(skel.trailingVars)*minGap
+		pos := int(r0.VarsBefore) * minGap
+		limit := n - int(trailingVars)*minGap
 		return findRun(pos, limit, r0) >= 0
 	}
 
 	pos := 0
 	firstIdx := 0
-	first := skel.runs[0]
-	if first.varsBefore == 0 {
+	first := runs[0]
+	if first.VarsBefore == 0 {
 		if !eqRun(0, first) {
 			return false
 		}
-		pos = int(first.length)
+		pos = int(first.Length)
 		firstIdx = 1
 	} else {
-		pos = int(first.varsBefore) * minGap
+		pos = int(first.VarsBefore) * minGap
 	}
 
 	limit := n
 	endIdx := numRuns
-	last := skel.runs[numRuns-1]
-	if skel.trailingVars == 0 {
-		if !eqRun(n-int(last.length), last) {
+	last := runs[numRuns-1]
+	if trailingVars == 0 {
+		if !eqRun(n-int(last.Length), last) {
 			return false
 		}
-		limit = n - int(last.length) - int(last.varsBefore)*minGap
+		limit = n - int(last.Length) - int(last.VarsBefore)*minGap
 		endIdx = numRuns - 1
 	} else {
-		limit = n - int(skel.trailingVars)*minGap
+		limit = n - int(trailingVars)*minGap
 	}
 
 	for ri := firstIdx; ri < endIdx; ri++ {
-		r := skel.runs[ri]
+		r := runs[ri]
 		if ri > 0 {
-			pos += int(r.varsBefore) * minGap
+			pos += int(r.VarsBefore) * minGap
 		}
 		hit := findRun(pos, limit, r)
 		if hit < 0 {
 			return false
 		}
-		pos = hit + int(r.length)
+		pos = hit + int(r.Length)
 	}
 	return true
+}
+
+func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, minSubstLen int) bool {
+	return matchConstRunsRaw(pat, skel.runs, skel.trailingVars, skel.totalVars, skel.totalConsts, target, nil, minSubstLen)
 }
 
 // ProofAssistant implements the Metamath Proof Assistant (mirroring cpp/src/proof_asst.cpp).
@@ -338,6 +348,8 @@ const (
 type sol0Hyp struct {
 	subst           MathString
 	constMask       uint64
+	prefLen         int
+	sufLen          int
 	groundBucket    []int
 	minStep         int
 	maxStep         int
@@ -393,6 +405,7 @@ type ProofAssistant struct {
 	pipLastUidStep []int
 	pipConSeen     []uint32
 	pipConGen      uint32
+	pipDepthBuf    []uint16
 	stmtMatchStamp  []uint32
 	stmtMatchVal    []uidState
 	stmtMatchSolIdx []int32
@@ -573,9 +586,17 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		return tok >= 0 && int(tok) < nToks && mathToks[tok].TokenType == TokCon
 	}
 
+	if !pa.isMinimizeWorker {
+		pa.unifier.ensureConstAndBracketCaches()
+		pa.unifier.ensureBracketClass()
+	}
+	bmOn := pa.unifier.BracketMatchOn()
+	bcRef := pa.unifier.BracketClass()
+
 	var idx *pipIndex
 	if pa.pipIdxPool != nil && !pa.pipIdxShared {
 		idx = pa.pipIdxPool
+		idx.bracketMatchOn = bmOn
 		clear(idx.targetSteps)
 		if cap(idx.stepHasDummy) < plen {
 			idx.stepHasDummy = make([]bool, plen)
@@ -598,6 +619,9 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		idx.uniqueSecondCon = idx.uniqueSecondCon[:0]
 		idx.uniqueLastCon = idx.uniqueLastCon[:0]
 		idx.uniqueConstMask = idx.uniqueConstMask[:0]
+		idx.uniqueDepthMask = idx.uniqueDepthMask[:0]
+		idx.uniqueTokDepthPool = idx.uniqueTokDepthPool[:0]
+		idx.uniqueTokDepthOff = idx.uniqueTokDepthOff[:0]
 		if len(idx.stepsByFirstCon) != nToks {
 			idx.stepsByFirstCon = make([][]int, nToks)
 		} else {
@@ -625,6 +649,7 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		}
 	} else {
 		idx = &pipIndex{
+			bracketMatchOn:  bmOn,
 			targetSteps:     make(map[uint64][]int, min(plen, 4096)),
 			stepHasDummy:    make([]bool, plen),
 			stepSublen:      make([]int, plen),
@@ -637,6 +662,7 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		pa.pipIdxPool = idx
 		pa.pipIdxShared = false
 	}
+	idx.uniqueTokDepthOff = append(idx.uniqueTokDepthOff, 0)
 
 	// Single O(N) forward stack pass for stepSublen.
 	stack := pa.pipStack[:0]
@@ -709,6 +735,30 @@ func (pa *ProofAssistant) ensurePipIndex() {
 			idx.uniqueSecondCon = append(idx.uniqueSecondCon, s)
 			idx.uniqueLastCon = append(idx.uniqueLastCon, l)
 			idx.uniqueConstMask = append(idx.uniqueConstMask, pa.db.MathConstMask(tgt))
+			if bmOn {
+				pa.pipDepthBuf = ComputeBracketDepths(tgt, bcRef, true, pa.pipDepthBuf)
+				var dMask uint64
+				isVar := pa.db.TokenIsVar
+				isVarLen := len(isVar)
+				for ti, tok := range tgt {
+					if tok < 0 || int(tok) >= nToks {
+						continue
+					}
+					if int(tok) < isVarLen {
+						if isVar[tok] != 0 {
+							continue
+						}
+					} else if mathToks[tok].TokenType == TokVar {
+						continue
+					}
+					if d := pa.pipDepthBuf[ti]; d != DepthUnknown {
+						dMask |= HashConDepthBit(tok, d)
+					}
+				}
+				idx.uniqueDepthMask = append(idx.uniqueDepthMask, dMask)
+				idx.uniqueTokDepthPool = append(idx.uniqueTokDepthPool, pa.pipDepthBuf...)
+				idx.uniqueTokDepthOff = append(idx.uniqueTokDepthOff, uint32(len(idx.uniqueTokDepthPool)))
+			}
 		}
 		idx.stepUniqueId[step] = uid
 		idx.prevSameTarget[step] = lastStepForUid[uid]
@@ -2392,6 +2442,8 @@ func (pa *ProofAssistant) populateSol0(prvStatemNum StmtId, schReqHyps, schEHyps
 		mapped := pa.rsHypSortMap[hyp]
 		s0 := &entry.hyps[hyp]
 		s0.constMask = 0
+		s0.prefLen = 0
+		s0.sufLen = 0
 		s0.groundBucket = nil
 		s0.minStep = 0
 		s0.maxStep = -1
@@ -2422,6 +2474,20 @@ func (pa *ProofAssistant) populateSol0(prvStatemNum StmtId, schReqHyps, schEHyps
 			}
 		} else {
 			s0.constMask = pa.db.MathConstMask(s0.subst)
+			{
+				sLen := len(s0.subst)
+				numTok := pa.db.NumMathTokens
+				p := 0
+				for p < sLen && s0.subst[p] < numTok {
+					p++
+				}
+				sf := 0
+				for sf < sLen && s0.subst[sLen-1-sf] < numTok {
+					sf++
+				}
+				s0.prefLen = p
+				s0.sufLen = sf
+			}
 			if noDummySteps {
 				bestSz := int(^uint(0) >> 1)
 				for _, tok := range s0.subst {
@@ -2512,6 +2578,8 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 		var dummyVarFlag bool
 		var hSubst MathString
 		var hSubstMask uint64
+		var hPrefLen, hSufLen int
+		hasPrePrefSuf := false
 		var groundBucket []int
 		gMinStep := 0
 		gMaxStep := -1
@@ -2545,6 +2613,9 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 				if !anyChain {
 					hSubst = s0.subst
 					hSubstMask = s0.constMask
+					hPrefLen = s0.prefLen
+					hSufLen = s0.sufLen
+					hasPrePrefSuf = true
 					ngBucket = s0.ngBucket
 					hasPreNgBucket = s0.hasNgBucket
 				} else {
@@ -2718,13 +2789,43 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 					}
 				}
 
-				if dummyVarFlag && useNgBucket && trialStep >= scanLowerBound && hypReEntryFlagList[mapped] == hypFresh {
-					if pa.unifier.MinSubstLen > 0 && len(hypTestPtr) < len(hSubst) {
-						continue
+				if dummyVarFlag && hypReEntryFlagList[mapped] == hypFresh {
+					if !hasPrePrefSuf {
+						sLen := len(hSubst)
+						p := 0
+						for p < sLen && hSubst[p] < numMathToks {
+							p++
+						}
+						sf := 0
+						for sf < sLen && hSubst[sLen-1-sf] < numMathToks {
+							sf++
+						}
+						hPrefLen = p
+						hSufLen = sf
+						hasPrePrefSuf = true
 					}
-					if uid := pa.pipIdx.stepUniqueId[trialStep]; uid >= 0 {
-						if (hSubstMask &^ pa.pipIdx.uniqueConstMask[uid]) != 0 {
+					targetNoDummy := false
+					if trialStep < scanLowerBound {
+						targetNoDummy = !hasDummyVarToken(hypTestPtr, numMathToks)
+					} else {
+						targetNoDummy = !pa.pipIdx.stepHasDummy[trialStep]
+					}
+					if targetNoDummy {
+						if pa.unifier.MinSubstLen > 0 && len(hypTestPtr) < len(hSubst) {
 							continue
+						}
+						if hPrefLen > 0 && (len(hypTestPtr) < hPrefLen || !slices.Equal(hypTestPtr[:hPrefLen], hSubst[:hPrefLen])) {
+							continue
+						}
+						if hSufLen > 0 && (len(hypTestPtr) < hSufLen || !slices.Equal(hypTestPtr[len(hypTestPtr)-hSufLen:], hSubst[len(hSubst)-hSufLen:])) {
+							continue
+						}
+					}
+					if useNgBucket && trialStep >= scanLowerBound {
+						if uid := pa.pipIdx.stepUniqueId[trialStep]; uid >= 0 {
+							if (hSubstMask &^ pa.pipIdx.uniqueConstMask[uid]) != 0 {
+								continue
+							}
 						}
 					}
 				}
@@ -2948,7 +3049,18 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 	}
 
 	repSpan := pa.db.MathSpan(repStatemNum)
-	constRunsBuilt := false
+	mci := pa.db.MinCandIdx()
+	havePreRun := mci.Ready && int(repStatemNum) < len(mci.StmtRunMeta) && mci.StmtRunMeta[repStatemNum].Valid
+	var repRunMeta *StmtRunMeta
+	if havePreRun {
+		repRunMeta = &mci.StmtRunMeta[repStatemNum]
+	}
+	useDepth := idx.bracketMatchOn && havePreRun && mci.BracketMatchOn
+	var repDepthMask uint64
+	if useDepth {
+		repDepthMask = mci.StmtDepthMask[repStatemNum]
+	}
+	constRunsBuilt := havePreRun
 
 	var rareConSteps []int32
 	hasRareCon := false
@@ -3037,17 +3149,33 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 					(us >= 0 && repSecond >= 0 && us != repSecond) ||
 					(ul >= 0 && repLast >= 0 && ul != repLast) ||
 					(minSubstPositive && len(target) < repMinLen) ||
-					(repMask&^uMask) != 0 {
+					(repMask&^uMask) != 0 ||
+					(useDepth && (repDepthMask&^idx.uniqueDepthMask[uid]) != 0) {
 					stamp[uid] = gen
 					cachedVal[uid] = uidNoMatch
 					cachedSolIdx[uid] = -1
 					continue
 				}
-				if !constRunsBuilt {
-					buildConstRuns(pa.db, repSpan, &pa.minConstRuns)
-					constRunsBuilt = true
+				runsOk := false
+				if havePreRun {
+					var tDepths []uint16
+					if useDepth {
+						dOff := idx.uniqueTokDepthOff[uid]
+						dEnd := idx.uniqueTokDepthOff[uid+1]
+						tDepths = idx.uniqueTokDepthPool[dOff:dEnd]
+					}
+					runsOk = matchConstRunsRaw(repSpan,
+						mci.RunPool[repRunMeta.RunOff:repRunMeta.RunOff+repRunMeta.RunLen],
+						repRunMeta.TrailingVars, repRunMeta.TotalVars, repRunMeta.TotalConsts,
+						target, tDepths, pa.unifier.MinSubstLen)
+				} else {
+					if !constRunsBuilt {
+						buildConstRuns(pa.db, repSpan, &pa.minConstRuns)
+						constRunsBuilt = true
+					}
+					runsOk = matchConstRuns(repSpan, &pa.minConstRuns, target, pa.unifier.MinSubstLen)
 				}
-				if !matchConstRuns(repSpan, &pa.minConstRuns, target, pa.unifier.MinSubstLen) {
+				if !runsOk {
 					stamp[uid] = gen
 					cachedVal[uid] = uidNoMatch
 					cachedSolIdx[uid] = -1
