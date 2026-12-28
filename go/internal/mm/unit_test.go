@@ -579,3 +579,87 @@ func TestFastInitProofStructParity(t *testing.T) {
 		t.Fatal("unexpected fallback proof")
 	}
 }
+
+func TestAxiomTraceAndDisjointCheck(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	ver := NewVerifier(db, parser, ioCtx)
+	cli := NewCommandLine(db, ioCtx)
+	cmds := NewCommands(db, parser, ver, cli, ioCtx)
+
+	db.SourceBuf = "$c |- wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"syn_bad $a wff p $. " +
+		"ax1 $a |- p $. " +
+		"ax2 $a |- p $. " +
+		"${ $d p q $. axdv $a |- p q $. $} " +
+		"p_uses_ax1 $p |- p $= wp ax1 $. " +
+		"p_uses_ax2 $p |- p $= wp ax2 $. " +
+		"p_uses_synbad $p |- p $= wp syn_bad ax1 $. " +
+		"p_trans $p |- p $= wp p_uses_synbad $. " +
+		"${ $d p q $. p_dv_ok $p |- p q $= wp wq axdv $. $} " +
+		"p_dv_bad $p |- p p $= wp wp axdv $.\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+
+	if !cmds.EnsureAxiomTraceIndex() {
+		t.Fatal("EnsureAxiomTraceIndex failed")
+	}
+	db.PrepareAxiomMask("*", "ax*")
+
+	p1 := db.LookupLabel("p_uses_ax1")
+	p2 := db.LookupLabel("p_uses_ax2")
+	ps := db.LookupLabel("p_uses_synbad")
+	pt := db.LookupLabel("p_trans")
+	pDvOk := db.LookupLabel("p_dv_ok")
+	pDvBad := db.LookupLabel("p_dv_bad")
+
+	if parser.ParseProof(p1) != 0 {
+		t.Fatal("ParseProof p1 failed")
+	}
+	p1Pf := slices.Clone(db.WrkProof.ProofString)
+	tw, tp0, tp1 := db.ComputeProofAxiomBits(p1Pf, nil, ioCtx)
+	if !db.CandidateAxiomsOk(p1, tw, tp0, tp1) {
+		t.Fatal("expected p1 ok")
+	}
+	if db.CandidateAxiomsOk(p2, tw, tp0, tp1) {
+		t.Fatal("expected p2 rejected")
+	}
+	if !db.CandidateAxiomsOk(ps, tw, tp0, tp1) {
+		t.Fatal("expected ps ok")
+	}
+
+	usesForbid, ok := cmds.BuildForbidVector("syn_bad")
+	if !ok || usesForbid[ps] == 0 || usesForbid[pt] == 0 || usesForbid[p1] != 0 {
+		t.Fatalf("unexpected usesForbid: ok=%v ps=%d pt=%d p1=%d", ok, usesForbid[ps], usesForbid[pt], usesForbid[p1])
+	}
+
+	if !db.UpdateAxiomTraceForStmt(p2, p1Pf, ioCtx) {
+		t.Fatal("expected axiom shrink on p2")
+	}
+	db.PropagateAxiomTrace(p2)
+	if !db.CandidateAxiomsOk(p2, tw, tp0, tp1) {
+		t.Fatal("expected p2 ok after shrink")
+	}
+
+	if parser.ParseProof(pDvOk) != 0 {
+		t.Fatal("ParseProof pDvOk failed")
+	}
+	if ver.CheckDisjointVars(pDvOk, db.WrkProof.ProofString) != DisjointOk {
+		t.Fatal("expected pDvOk Ok")
+	}
+	if parser.ParseProof(pDvBad) != 0 {
+		t.Fatal("ParseProof pDvBad failed")
+	}
+	if ver.CheckDisjointVars(pDvBad, db.WrkProof.ProofString) != DisjointFail {
+		t.Fatal("expected pDvBad Fail")
+	}
+}

@@ -64,6 +64,7 @@ void Database::clear() {
   contribNorm_.clear();
   invalidateUsageIndex();
   invalidateAssertionIndex();
+  invalidateAxiomTraceIndex();
 }
 
 void Database::invalidateAssertionIndex() {
@@ -153,6 +154,192 @@ void Database::ensureAssertionIndex() {
   }
   maxAssertionReqVars_ = maxReqVars;
   assertIndexReady_ = true;
+}
+
+void Database::prepareAxiomMask(std::string_view allowList, std::string_view noNewList) {
+  auto& ax = axiomTrace_;
+  if (!ax.ready) return;
+  if (ax.maskValid && ax.maskAllow == allowList && ax.maskNoNew == noNewList) return;
+  ax.maskAllow.assign(allowList);
+  ax.maskNoNew.assign(noNewList);
+  ax.restrictedMask.assign(ax.axWords, 0);
+  ax.nzWords.clear();
+  ax.projBits.clear();
+  ax.proj2.clear();
+  ax.useProj2 = false;
+
+  std::size_t pop = 0;
+  for (StmtId bit = 0; bit < ax.numA; ++bit) {
+    const StmtId aStmt = ax.aStmtIds[static_cast<std::size_t>(bit)];
+    const std::string& lbl = stmtMeta[static_cast<std::size_t>(aStmt)].labelName;
+    if (matchesLabelList(lbl, allowList) && !matchesLabelList(lbl, noNewList)) {
+      continue;
+    }
+    ax.restrictedMask[static_cast<std::size_t>(bit >> 6)] |=
+        (uint64_t{1} << static_cast<unsigned>(bit & 63));
+    if (pop < 128) ax.projBits.push_back(static_cast<uint16_t>(bit));
+    ++pop;
+  }
+  ax.maskAllZero = (pop == 0);
+  for (std::size_t w = 0; w < ax.axWords; ++w) {
+    if (ax.restrictedMask[w] != 0) ax.nzWords.push_back(w);
+  }
+  if (pop > 0 && pop <= 128) {
+    ax.useProj2 = true;
+    const std::size_t numAssert = ax.essRefs.size();
+    ax.proj2.assign(numAssert * 2, 0);
+    for (std::size_t ai = 0; ai < numAssert; ++ai) {
+      const uint64_t* src = ax.essAxBits.data() + ai * ax.axWords;
+      uint64_t p0 = 0, p1 = 0;
+      for (std::size_t pi = 0; pi < pop; ++pi) {
+        const uint16_t b = ax.projBits[pi];
+        if ((src[b >> 6] >> (b & 63)) & 1ULL) {
+          if (pi < 64) p0 |= (uint64_t{1} << pi);
+          else p1 |= (uint64_t{1} << (pi - 64));
+        }
+      }
+      ax.proj2[ai * 2] = p0;
+      ax.proj2[ai * 2 + 1] = p1;
+    }
+  }
+  ax.maskValid = true;
+}
+
+void Database::computeProofAxiomBits(std::span<const StmtId> rawProof,
+                                     std::vector<uint64_t>& outWords,
+                                     uint64_t& outP0, uint64_t& outP1,
+                                     ConsoleIO& io) const {
+  const auto& ax = axiomTrace_;
+  outP0 = 0;
+  outP1 = 0;
+  outWords.assign(ax.axWords, 0);
+  if (!ax.ready || ax.maskAllZero || rawProof.empty()) return;
+
+  const std::vector<char> ess = getEssential(rawProof, io);
+  const std::size_t n = rawProof.size();
+  const StmtId numStmts = numStatements;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!ess[i]) continue;
+    const StmtId s = rawProof[i];
+    if (s < 1 || s > numStmts) continue;
+    const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+    if (ai < 0) continue;
+    if (ax.useProj2) {
+      const std::size_t base = static_cast<std::size_t>(ai) * 2;
+      outP0 |= ax.proj2[base];
+      outP1 |= ax.proj2[base + 1];
+    } else {
+      const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(ai) * ax.axWords;
+      for (std::size_t w : ax.nzWords) {
+        outWords[w] |= src[w];
+      }
+    }
+  }
+}
+
+bool Database::candidateAxiomsOk(StmtId cand, std::span<const uint64_t> targetWords,
+                                   uint64_t targetP0, uint64_t targetP1) const noexcept {
+  const auto& ax = axiomTrace_;
+  if (!ax.ready || ax.maskAllZero) return true;
+  if (cand < 1 || cand > numStatements) return false;
+  const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(cand)];
+  if (ai < 0) return true;
+  if (ax.useProj2) {
+    const std::size_t base = static_cast<std::size_t>(ai) * 2;
+    return ((ax.proj2[base] & ~targetP0) | (ax.proj2[base + 1] & ~targetP1)) == 0;
+  }
+  const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(ai) * ax.axWords;
+  for (std::size_t w : ax.nzWords) {
+    if ((src[w] & ax.restrictedMask[w] & ~targetWords[w]) != 0) return false;
+  }
+  return true;
+}
+
+bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io) {
+  auto& ax = axiomTrace_;
+  if (!ax.ready || stmt < 1 || stmt > numStatements) return false;
+  if (statements[static_cast<std::size_t>(stmt)].type != kStmtP) return false;
+  const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(stmt)];
+  if (ai < 0) return false;
+
+  std::vector<uint64_t> newBits(ax.axWords, 0);
+  std::vector<StmtId> newRefs;
+  if (!rawProof.empty()) {
+    const std::vector<char> ess = getEssential(rawProof, io);
+    for (std::size_t i = 0; i < rawProof.size(); ++i) {
+      if (!ess[i]) continue;
+      const StmtId u = rawProof[i];
+      if (u < 1 || u > numStatements) continue;
+      const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
+      if (uai < 0) continue;
+      newRefs.push_back(u);
+      const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * ax.axWords;
+      for (std::size_t w = 0; w < ax.axWords; ++w) newBits[w] |= src[w];
+    }
+    std::sort(newRefs.begin(), newRefs.end());
+    newRefs.erase(std::unique(newRefs.begin(), newRefs.end()), newRefs.end());
+  }
+
+  uint64_t* dst = ax.essAxBits.data() + static_cast<std::size_t>(ai) * ax.axWords;
+  bool changed = false;
+  bool shrunk = false;
+  for (std::size_t w = 0; w < ax.axWords; ++w) {
+    if (dst[w] != newBits[w]) {
+      changed = true;
+      if ((dst[w] & ~newBits[w]) != 0) shrunk = true;
+      dst[w] = newBits[w];
+    }
+  }
+  ax.essRefs[static_cast<std::size_t>(ai)] = std::move(newRefs);
+  if (changed) {
+    ax.needsPropagate = true;
+    if (ax.maskValid && ax.useProj2) {
+      uint64_t p0 = 0, p1 = 0;
+      for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
+        const uint16_t b = ax.projBits[pi];
+        if ((dst[b >> 6] >> (b & 63)) & 1ULL) {
+          if (pi < 64) p0 |= (uint64_t{1} << pi);
+          else p1 |= (uint64_t{1} << (pi - 64));
+        }
+      }
+      ax.proj2[static_cast<std::size_t>(ai) * 2] = p0;
+      ax.proj2[static_cast<std::size_t>(ai) * 2 + 1] = p1;
+    }
+  }
+  return shrunk;
+}
+
+void Database::propagateAxiomTrace(StmtId startStmt) {
+  auto& ax = axiomTrace_;
+  if (!ax.ready || !ax.needsPropagate) return;
+  if (startStmt < 1) startStmt = 1;
+  const std::size_t aw = ax.axWords;
+  for (StmtId s = startStmt; s <= numStatements; ++s) {
+    if (statements[static_cast<std::size_t>(s)].type != kStmtP) continue;
+    const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+    if (ai < 0) continue;
+    uint64_t* dst = ax.essAxBits.data() + static_cast<std::size_t>(ai) * aw;
+    std::fill(dst, dst + aw, 0ULL);
+    for (StmtId u : ax.essRefs[static_cast<std::size_t>(ai)]) {
+      const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
+      if (uai < 0) continue;
+      const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * aw;
+      for (std::size_t w = 0; w < aw; ++w) dst[w] |= src[w];
+    }
+    if (ax.maskValid && ax.useProj2) {
+      uint64_t p0 = 0, p1 = 0;
+      for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
+        const uint16_t b = ax.projBits[pi];
+        if ((dst[b >> 6] >> (b & 63)) & 1ULL) {
+          if (pi < 64) p0 |= (uint64_t{1} << pi);
+          else p1 |= (uint64_t{1} << (pi - 64));
+        }
+      }
+      ax.proj2[static_cast<std::size_t>(ai) * 2] = p0;
+      ax.proj2[static_cast<std::size_t>(ai) * 2 + 1] = p1;
+    }
+  }
+  ax.needsPropagate = false;
 }
 
 void Database::resetMarkupCache() {

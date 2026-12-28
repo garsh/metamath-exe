@@ -511,6 +511,76 @@ bool test_fast_init_proof_struct_parity() {
   return true;
 }
 
+bool test_axiom_trace_and_disjoint_check() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Verifier ver(db, parser, io);
+  CommandLine cli(db, io);
+  Commands cmds(db, parser, ver, cli, io);
+
+  db.sourceBuf =
+      "$c |- wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "syn_bad $a wff p $. "
+      "ax1 $a |- p $. "
+      "ax2 $a |- p $. "
+      "${ $d p q $. axdv $a |- p q $. $} "
+      "p_uses_ax1 $p |- p $= wp ax1 $. "
+      "p_uses_ax2 $p |- p $= wp ax2 $. "
+      "p_uses_synbad $p |- p $= wp syn_bad ax1 $. "
+      "p_trans $p |- p $= wp p_uses_synbad $. "
+      "${ $d p q $. p_dv_ok $p |- p q $= wp wq axdv $. $} "
+      "p_dv_bad $p |- p p $= wp wp axdv $.\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+
+  CHECK(cmds.ensureAxiomTraceIndex());
+  db.prepareAxiomMask("*", "ax*");
+
+  const StmtId p1 = db.lookupLabel("p_uses_ax1");
+  const StmtId p2 = db.lookupLabel("p_uses_ax2");
+  const StmtId ps = db.lookupLabel("p_uses_synbad");
+  const StmtId pt = db.lookupLabel("p_trans");
+  const StmtId pDvOk = db.lookupLabel("p_dv_ok");
+  const StmtId pDvBad = db.lookupLabel("p_dv_bad");
+
+  // p1 uses ax1 (not ax2), so p2 must be rejected against p1's axioms.
+  CHECK(parser.parseProof(p1) == 0);
+  ProofString p1Pf = db.wrkProof.proofString;
+  std::vector<uint64_t> tw;
+  uint64_t tp0 = 0, tp1 = 0;
+  db.computeProofAxiomBits(p1Pf, tw, tp0, tp1, io);
+  CHECK(db.candidateAxiomsOk(p1, tw, tp0, tp1));
+  CHECK(!db.candidateAxiomsOk(p2, tw, tp0, tp1));
+  // syn_bad is non-essential in p_uses_synbad, and allowList="*" allows syn_bad anyway.
+  CHECK(db.candidateAxiomsOk(ps, tw, tp0, tp1));
+
+  // /FORBID must catch syn_bad used only in floating step (and transitively in p_trans).
+  std::vector<uint8_t> usesForbid;
+  CHECK(cmds.buildForbidVector("syn_bad", usesForbid));
+  CHECK(usesForbid[static_cast<std::size_t>(ps)] == 1);
+  CHECK(usesForbid[static_cast<std::size_t>(pt)] == 1);
+  CHECK(usesForbid[static_cast<std::size_t>(p1)] == 0);
+
+  // Check incremental update shrinking p2's proof from ax2 -> ax1.
+  CHECK(db.updateAxiomTraceForStmt(p2, p1Pf, io));
+  db.propagateAxiomTrace(p2);
+  CHECK(db.candidateAxiomsOk(p2, tw, tp0, tp1));
+
+  // Disjoint variable check: valid vs violating proof.
+  CHECK(parser.parseProof(pDvOk) == 0);
+  CHECK(ver.checkDisjointVars(pDvOk, db.wrkProof.proofString) == Verifier::DisjointCheck::Ok);
+  CHECK(parser.parseProof(pDvBad) == 0);
+  CHECK(ver.checkDisjointVars(pDvBad, db.wrkProof.proofString) == Verifier::DisjointCheck::Fail);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -528,6 +598,7 @@ int main() {
   runTest(test_parallel_verify_proofs_parity, "verify::parallel_verify_proofs_parity");
   runTest(test_const_run_subsequence_filter, "pa::const_run_subsequence_filter");
   runTest(test_fast_init_proof_struct_parity, "pa::fast_init_proof_struct_parity");
+  runTest(test_axiom_trace_and_disjoint_check, "pa::axiom_trace_and_disjoint_check");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

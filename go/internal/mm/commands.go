@@ -2229,6 +2229,339 @@ func (c *Commands) TraceProofWorkFromProof(statemNum StmtId, rootProof ProofStri
 	}
 }
 
+// EnsureAxiomTraceIndex builds (or propagates if stale) the cached transitive
+// essential-axiom bitset index on Database. Returns false if database has duplicate labels.
+func (c *Commands) EnsureAxiomTraceIndex() bool {
+	if c.db.HasDuplicateLabels {
+		return false
+	}
+	ax := c.db.AxiomTrace()
+	if ax.Ready {
+		if ax.NeedsPropagate {
+			c.db.PropagateAxiomTrace(1)
+		}
+		return true
+	}
+
+	total := c.db.NumStatements
+	ax.Clear()
+	ax.StmtToAxBit = make([]int32, total+1)
+	ax.StmtToAssertIdx = make([]int32, total+1)
+	for i := range ax.StmtToAxBit {
+		ax.StmtToAxBit[i] = -1
+		ax.StmtToAssertIdx[i] = -1
+	}
+
+	pStmts := make([]StmtId, 0, total)
+	numAssert := 0
+	for s := StmtId(1); s <= total; s++ {
+		t := c.db.Statements[s].Type
+		if t == StmtA {
+			bit := ax.NumA
+			ax.NumA++
+			ax.StmtToAxBit[s] = int32(bit)
+			ax.AStmtIds = append(ax.AStmtIds, s)
+			ax.StmtToAssertIdx[s] = int32(numAssert)
+			numAssert++
+		} else if t == StmtP {
+			ax.StmtToAssertIdx[s] = int32(numAssert)
+			numAssert++
+			pStmts = append(pStmts, s)
+		}
+	}
+
+	ax.AxWords = int((ax.NumA + 63) / 64)
+	ax.EssRefs = make([][]StmtId, numAssert)
+	ax.EssAxBits = make([]uint64, numAssert*ax.AxWords)
+
+	extractEssRefs := func(pf ProofString, essStack, stepEss []byte) ([]StmtId, []byte, []byte, bool) {
+		n := len(pf)
+		if n == 0 {
+			return nil, essStack, stepEss, true
+		}
+		if cap(stepEss) < n {
+			stepEss = make([]byte, n)
+		} else {
+			stepEss = stepEss[:n]
+			clear(stepEss)
+		}
+		essStack = essStack[:0]
+		essStack = append(essStack, 1)
+		var refs []StmtId
+		stmts := c.db.Statements
+		for i := n - 1; i >= 0; i-- {
+			var e byte
+			if len(essStack) > 0 {
+				e = essStack[len(essStack)-1]
+				essStack = essStack[:len(essStack)-1]
+			}
+			e |= stepEss[i]
+			stepEss[i] = e
+			s := pf[i]
+			if s <= -1000 {
+				ref := int(-1000 - s)
+				if ref < 0 || ref >= i {
+					return nil, essStack, stepEss, false
+				}
+				stepEss[ref] |= e
+				continue
+			}
+			if s < 1 || s > total {
+				continue
+			}
+			st := &stmts[s]
+			if st.Type == StmtA || st.Type == StmtP {
+				if e != 0 {
+					refs = append(refs, s)
+				}
+				for _, h := range c.db.ReqHypSpan(s) {
+					var he byte
+					if e != 0 && stmts[h].Type == StmtE {
+						he = 1
+					}
+					essStack = append(essStack, he)
+				}
+			}
+		}
+		if len(refs) > 1 {
+			slices.Sort(refs)
+			refs = slices.Compact(refs)
+		}
+		return refs, essStack, stepEss, true
+	}
+
+	needSerial := make([]byte, len(pStmts))
+	for i := range needSerial {
+		needSerial[i] = 1
+	}
+	numWorkers := runtime.GOMAXPROCS(0)
+	if numWorkers > 8 {
+		numWorkers = 8
+	}
+	if numWorkers > 1 && len(pStmts) >= 64 {
+		var nextIdx atomic.Int64
+		const chunk = 64
+		nW := (len(pStmts) + chunk - 1) / chunk
+		if nW > numWorkers {
+			nW = numWorkers
+		}
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for w := 0; w < nW; w++ {
+			go func() {
+				defer wg.Done()
+				var wp WorkingProof
+				var essStack, stepEss []byte
+				for {
+					start := int(nextIdx.Add(chunk) - chunk)
+					if start >= len(pStmts) {
+						return
+					}
+					end := start + chunk
+					if end > len(pStmts) {
+						end = len(pStmts)
+					}
+					for idx := start; idx < end; idx++ {
+						s := pStmts[idx]
+						if !c.parser.ParseCompressedProofFast(s, &wp) {
+							continue
+						}
+						ai := ax.StmtToAssertIdx[s]
+						var refs []StmtId
+						var ok bool
+						refs, essStack, stepEss, ok = extractEssRefs(wp.ProofString, essStack, stepEss)
+						if ok {
+							ax.EssRefs[ai] = refs
+							needSerial[idx] = 0
+						}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var essStack, stepEss []byte
+	for idx, s := range pStmts {
+		if needSerial[idx] == 0 {
+			continue
+		}
+		ai := ax.StmtToAssertIdx[s]
+		if c.parser.ParseProof(s) > 1 {
+			continue
+		}
+		pf := c.db.WrkProof.ProofString
+		var refs []StmtId
+		var ok bool
+		refs, essStack, stepEss, ok = extractEssRefs(pf, essStack, stepEss)
+		if !ok {
+			ess := c.db.GetEssential(pf, c.io)
+			for i, u := range pf {
+				if ess[i] == 0 || u < 1 || u > total {
+					continue
+				}
+				ut := c.db.Statements[u].Type
+				if ut == StmtA || ut == StmtP {
+					refs = append(refs, u)
+				}
+			}
+			if len(refs) > 1 {
+				slices.Sort(refs)
+				refs = slices.Compact(refs)
+			}
+		}
+		ax.EssRefs[ai] = refs
+	}
+
+	aw := ax.AxWords
+	for s := StmtId(1); s <= total; s++ {
+		t := c.db.Statements[s].Type
+		if t == StmtA {
+			ai := ax.StmtToAssertIdx[s]
+			bit := ax.StmtToAxBit[s]
+			if ai >= 0 && bit >= 0 && aw > 0 {
+				ax.EssAxBits[int(ai)*aw+int(bit>>6)] |= uint64(1) << uint(bit&63)
+			}
+		} else if t == StmtP {
+			ai := ax.StmtToAssertIdx[s]
+			if ai < 0 || aw == 0 {
+				continue
+			}
+			dst := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
+			for _, u := range ax.EssRefs[ai] {
+				if u < 1 || u >= s {
+					continue
+				}
+				uai := ax.StmtToAssertIdx[u]
+				if uai < 0 {
+					continue
+				}
+				src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+				for w := 0; w < aw; w++ {
+					dst[w] |= src[w]
+				}
+			}
+		}
+	}
+
+	ax.Ready = true
+	ax.NeedsPropagate = false
+	return true
+}
+
+// BuildForbidVector builds out[1..numStatements] where 1 means stmt is $a/$p and
+// transitively uses (essential OR floating steps) any statement matching forbidList.
+func (c *Commands) BuildForbidVector(forbidList string) ([]byte, bool) {
+	total := c.db.NumStatements
+	out := make([]byte, total+1)
+	if forbidList == "" || c.db.HasDuplicateLabels {
+		return out, false
+	}
+	pStmts := make([]StmtId, 0, total)
+	for s := StmtId(1); s <= total; s++ {
+		t := c.db.Statements[s].Type
+		if t != StmtA && t != StmtP {
+			continue
+		}
+		if c.db.MatchesLabelList(c.db.StmtMeta[s].LabelName, forbidList, '*', '?') {
+			out[s] = 1
+		}
+		if t == StmtP {
+			pStmts = append(pStmts, s)
+		}
+	}
+	allRefs := make([][]StmtId, len(pStmts))
+	needSerial := make([]byte, len(pStmts))
+	for i := range needSerial {
+		needSerial[i] = 1
+	}
+	numWorkers := runtime.GOMAXPROCS(0)
+	if numWorkers > 8 {
+		numWorkers = 8
+	}
+	if numWorkers > 1 && len(pStmts) >= 64 {
+		var nextIdx atomic.Int64
+		const chunk = 64
+		nW := (len(pStmts) + chunk - 1) / chunk
+		if nW > numWorkers {
+			nW = numWorkers
+		}
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for w := 0; w < nW; w++ {
+			go func() {
+				defer wg.Done()
+				var wp WorkingProof
+				for {
+					start := int(nextIdx.Add(chunk) - chunk)
+					if start >= len(pStmts) {
+						return
+					}
+					end := start + chunk
+					if end > len(pStmts) {
+						end = len(pStmts)
+					}
+					for idx := start; idx < end; idx++ {
+						s := pStmts[idx]
+						if !c.parser.ParseCompressedProofFast(s, &wp) {
+							continue
+						}
+						var refs []StmtId
+						for _, u := range wp.ProofString {
+							if u < 1 || u > total {
+								continue
+							}
+							ut := c.db.Statements[u].Type
+							if ut == StmtA || ut == StmtP {
+								refs = append(refs, u)
+							}
+						}
+						if len(refs) > 1 {
+							slices.Sort(refs)
+							refs = slices.Compact(refs)
+						}
+						allRefs[idx] = refs
+						needSerial[idx] = 0
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for idx, s := range pStmts {
+		if needSerial[idx] != 0 {
+			if c.parser.ParseProof(s) > 1 {
+				continue
+			}
+			var refs []StmtId
+			for _, u := range c.db.WrkProof.ProofString {
+				if u < 1 || u > total {
+					continue
+				}
+				ut := c.db.Statements[u].Type
+				if ut == StmtA || ut == StmtP {
+					refs = append(refs, u)
+				}
+			}
+			if len(refs) > 1 {
+				slices.Sort(refs)
+				refs = slices.Compact(refs)
+			}
+			allRefs[idx] = refs
+		}
+		if out[s] != 0 {
+			continue
+		}
+		for _, u := range allRefs[idx] {
+			if u < s && out[u] != 0 {
+				out[s] = 1
+				break
+			}
+		}
+	}
+	return out, true
+}
+
 // TraceProofTree displays a recursive proof tree traceback for statemNum.
 func (c *Commands) TraceProofTree(statemNum StmtId, essentialFlag bool, endIndent int) {
 	label := c.db.StmtMeta[statemNum].LabelName

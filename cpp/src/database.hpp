@@ -359,6 +359,74 @@ struct StmtMatchInfo {
     usageIndexReady_ = true;
   }
 
+  // Precomputed transitive essential-axiom bitsets per assertion ($a/$p).
+  struct AxiomTraceIndex {
+    bool ready = false;
+    bool needsPropagate = false;
+    StmtId numA = 0;
+    std::size_t axWords = 0;
+    std::vector<StmtId> aStmtIds;           // [bit] -> $a StmtId
+    std::vector<int32_t> stmtToAxBit;       // [stmt] -> bit index or -1
+    std::vector<int32_t> stmtToAssertIdx;   // [stmt] -> dense idx [0..numAssert) or -1
+    std::vector<uint64_t> essAxBits;        // [assertIdx * axWords + w]
+    std::vector<std::vector<StmtId>> essRefs; // [assertIdx] -> dedup essential $a/$p refs (for propagate)
+
+    // Cached restricted-axiom projection for (allowList, noNewList).
+    bool maskValid = false;
+    std::string maskAllow;
+    std::string maskNoNew;
+    bool maskAllZero = false;
+    std::vector<uint64_t> restrictedMask;   // [axWords]
+    std::vector<std::size_t> nzWords;       // word indices where restrictedMask[w] != 0
+    bool useProj2 = false;                  // true when popcount(restrictedMask) <= 128
+    std::vector<uint16_t> projBits;         // bit indices (<= 128)
+    std::vector<uint64_t> proj2;            // [assertIdx * 2 + 0..1]
+
+    void clear() {
+      ready = false;
+      needsPropagate = false;
+      numA = 0;
+      axWords = 0;
+      aStmtIds.clear();
+      stmtToAxBit.clear();
+      stmtToAssertIdx.clear();
+      essAxBits.clear();
+      essRefs.clear();
+      invalidateMask();
+    }
+    void invalidateMask() {
+      maskValid = false;
+      maskAllow.clear();
+      maskNoNew.clear();
+      maskAllZero = false;
+      restrictedMask.clear();
+      nzWords.clear();
+      useProj2 = false;
+      projBits.clear();
+      proj2.clear();
+    }
+  };
+
+  AxiomTraceIndex& axiomTraceIndex() noexcept { return axiomTrace_; }
+  const AxiomTraceIndex& axiomTraceIndex() const noexcept { return axiomTrace_; }
+  void invalidateAxiomTraceIndex() { axiomTrace_.clear(); }
+  // Prepares/caches restricted-axiom bitmask and optional 2-word projection.
+  void prepareAxiomMask(std::string_view allowList, std::string_view noNewList);
+  // Computes restricted-axiom bits for a raw proof (essential steps only) into outWords.
+  // When axiomTrace_.useProj2 is true, writes into outP0, outP1.
+  void computeProofAxiomBits(std::span<const StmtId> rawProof,
+                             std::vector<uint64_t>& outWords,
+                             uint64_t& outP0, uint64_t& outP1,
+                             ConsoleIO& io) const;
+  // Returns true iff assertion cand uses NO restricted axioms absent from target.
+  bool candidateAxiomsOk(StmtId cand, std::span<const uint64_t> targetWords,
+                         uint64_t targetP0, uint64_t targetP1) const noexcept;
+  // Incrementally updates essAxBits (and essRefs / proj2) for a modified $p proof.
+  // Returns true iff any bit changed from 1 -> 0 (shrunk).
+  bool updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io);
+  // Propagates any pending incremental changes forward in topological order.
+  void propagateAxiomTrace(StmtId startStmt = 1);
+
   // Core helper to append a slice into Database pools.
   void setMathString(StmtId stmt, std::span<const TokenId> tokens);
   void setReqHypList(StmtId stmt, std::span<const StmtId> hyps);
@@ -464,6 +532,9 @@ struct StmtMatchInfo {
   std::vector<StmtId> syntaxByVarFirst_;
   std::vector<StmtMatchInfo> stmtMatchInfo_;
   long maxAssertionReqVars_ = 0;
+
+  // Transitive essential-axiom bitset index (built lazily by Commands::ensureAxiomTraceIndex).
+  AxiomTraceIndex axiomTrace_;
 };
 
 // Free helper functions from mmdata.c (matching/knapsack).

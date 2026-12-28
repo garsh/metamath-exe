@@ -624,6 +624,33 @@ func (v *Verifier) VerifyRawProofFast(statemNum StmtId, rawProof []StmtId, outPi
 	return true
 }
 
+// DisjointCheck reports the result of pure read-only in-memory $d / proof verification.
+type DisjointCheck uint8
+
+const (
+	DisjointOk DisjointCheck = iota
+	DisjointFail
+	DisjointNeedsFallback
+)
+
+// CheckDisjointVars runs VerifyRawProofFast with zero compression and zero Database mutation.
+func (v *Verifier) CheckDisjointVars(proveStmt StmtId, rawProof []StmtId) DisjointCheck {
+	if v.VerifyRawProofFast(proveStmt, rawProof, nil) {
+		return DisjointOk
+	}
+	numStmts := v.db.NumStatements
+	for _, s := range rawProof {
+		if s < 1 || s > numStmts {
+			return DisjointNeedsFallback
+		}
+		st := &v.db.Statements[s]
+		if (st.Type == StmtA || st.Type == StmtP) && !st.CanFastVerify {
+			return DisjointNeedsFallback
+		}
+	}
+	return DisjointFail
+}
+
 func (v *Verifier) VerifyProof(statemNum StmtId, populateStepMathStrings bool) byte {
 	db := v.db
 	if db.Statements[statemNum].Type != StmtP {

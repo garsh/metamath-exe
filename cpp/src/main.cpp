@@ -1667,6 +1667,7 @@ class Session {
         }
 
         if (saveFlag) {
+          const bool wasProofChanged = cli_.proofChanged;
           db_.sourceChanged = true;
           cli_.proofChanged = false;
           if (pa_.processUndoStack(UndoAction::GetStatus) != 0) proofSavedFlag = true;
@@ -1677,6 +1678,15 @@ class Session {
           saved.resize(saved.size() - 3);
           db_.stmtMeta[static_cast<std::size_t>(outStmt)].proofSection.setOwned(std::move(saved));
           db_.invalidateUsageIndex();
+          if (db_.axiomTraceIndex().ready) {
+            if (pipFlag) {
+              if (wasProofChanged) {
+                db_.updateAxiomTraceForStmt(outStmt, pa_.pip.proof, io_);
+              }
+            } else if (fastFlag) {
+              db_.invalidateAxiomTraceIndex();
+            }
+          }
           if (!pipFlag) {
             if (!(fastFlag && labelMatch == "*")) {
               io_.printLongLine("The proof of \"" + stmtLabel(outStmt) +
@@ -2308,6 +2318,22 @@ class Session {
     std::vector<uint8_t> traceTrialFlags;
     std::vector<StmtId> dummyUnproved;
 
+    const bool saveOrigHasUnknown =
+        std::find(saveOrig.proof.begin(), saveOrig.proof.end(), kProofUnknown) !=
+        saveOrig.proof.end();
+    const bool useFastAxiomTrace =
+        !db_.hasDuplicateLabels && !saveOrigHasUnknown && cmds_.ensureAxiomTraceIndex();
+    std::vector<uint64_t> targetAxWords;
+    uint64_t targetAxP0 = 0, targetAxP1 = 0;
+    if (useFastAxiomTrace) {
+      db_.prepareAxiomMask(allowList, noNewList);
+      db_.computeProofAxiomBits(saveOrig.proof, targetAxWords, targetAxP0, targetAxP1, io_);
+    }
+    std::vector<uint8_t> usesForbid;
+    const bool useFastForbid =
+        !forbidList.empty() && !db_.hasDuplicateLabels &&
+        cmds_.buildForbidVector(forbidList, usesForbid);
+
     pa_.setProveFloatMemo(true, proveStmt);
     struct MemoGuard {
       ProofAssistant& pa;
@@ -2376,6 +2402,10 @@ class Session {
           return false;
         }
         if (!forbidList.empty() && db_.matchesLabelList(kLbl, forbidList)) return false;
+        if (useFastForbid && t == kStmtP && usesForbid[static_cast<std::size_t>(k)]) return false;
+        if (useFastAxiomTrace && !db_.candidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1)) {
+          return false;
+        }
         if (!overrideFlag && db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) return false;
         outType = t;
         return true;
@@ -2626,7 +2656,7 @@ class Session {
           continue;
         }
 
-        if (!forbidList.empty() && t == kStmtP) {
+        if (!useFastForbid && !forbidList.empty() && t == kStmtP) {
           if (cmds_.traceProof(k, false, false, forbidList, "", true, false) != 0) {
             pa_.pip = saveRevert;
             if (saveRevertPipIdx) {
@@ -2640,45 +2670,47 @@ class Session {
           }
         }
 
-        if (traceProofFlags.empty()) {
-          cmds_.traceProofWork(proveStmt, true, "", traceProofFlags, dummyUnproved,
-                               saveRevert.proof);
-        }
-        cmds_.traceProofWork(k, true, "", traceTrialFlags, dummyUnproved);
-        bool okAxioms = true;
-        for (StmtId i = 1; i < proveStmt; ++i) {
-          if (db_.statements[static_cast<std::size_t>(i)].type != kStmtA) continue;
-          if (traceProofFlags[static_cast<std::size_t>(i)]) continue;
-          const std::string& iLbl = stmtLabel(i);
-          if (db_.matchesLabelList(iLbl, allowList) &&
-              !db_.matchesLabelList(iLbl, noNewList)) {
+        if (!useFastAxiomTrace) {
+          if (traceProofFlags.empty()) {
+            cmds_.traceProofWork(proveStmt, true, "", traceProofFlags, dummyUnproved,
+                                 saveRevert.proof);
+          }
+          cmds_.traceProofWork(k, true, "", traceTrialFlags, dummyUnproved);
+          bool okAxioms = true;
+          for (StmtId i = 1; i < proveStmt; ++i) {
+            if (db_.statements[static_cast<std::size_t>(i)].type != kStmtA) continue;
+            if (traceProofFlags[static_cast<std::size_t>(i)]) continue;
+            const std::string& iLbl = stmtLabel(i);
+            if (db_.matchesLabelList(iLbl, allowList) &&
+                !db_.matchesLabelList(iLbl, noNewList)) {
+              continue;
+            }
+            if (traceTrialFlags[static_cast<std::size_t>(i)]) {
+              okAxioms = false;
+              break;
+            }
+          }
+          if (!okAxioms) {
+            pa_.pip = saveRevert;
+            if (saveRevertPipIdx) {
+              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+            } else {
+              pa_.invalidatePipIndex();
+              workersSynced = false;
+            }
+            k += kStep;
             continue;
           }
-          if (traceTrialFlags[static_cast<std::size_t>(i)]) {
-            okAxioms = false;
-            break;
-          }
-        }
-        if (!okAxioms) {
-          pa_.pip = saveRevert;
-          if (saveRevertPipIdx) {
-            pa_.restorePipIndexSnapshot(saveRevertPipIdx);
-          } else {
-            pa_.invalidatePipIndex();
-            workersSynced = false;
-          }
-          k += kStep;
-          continue;
         }
 
         std::string newComp;
         long newCompLen = 0;
         const bool hasReqDv = !db_.reqDisjASpan(k).empty();
-        if (hasReqDv || !mayGrow) {
+        if (!mayGrow) {
           ensureOrigComp();
           newComp = compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
           newCompLen = static_cast<long>(newComp.size());
-          if (!mayGrow && newCompLen > oldCompLen) {
+          if (newCompLen > oldCompLen) {
             if (verbose) {
               io_.print("Reverting \"%s\": Uncompressed steps:  old = %ld, new = %ld\n",
                         kLbl.c_str(), m, n);
@@ -2697,16 +2729,26 @@ class Session {
           }
         }
 
-        if (hasReqDv && !verifyTrialDisjoint(newComp)) {
-          pa_.pip = saveRevert;
-          if (saveRevertPipIdx) {
-            pa_.restorePipIndexSnapshot(saveRevertPipIdx);
-          } else {
-            pa_.invalidatePipIndex();
-            workersSynced = false;
+        if (hasReqDv) {
+          const auto dc = verifier_.checkDisjointVars(proveStmt, pa_.pip.proof);
+          bool dvOk = (dc == Verifier::DisjointCheck::Ok);
+          if (dc == Verifier::DisjointCheck::NeedsFallback) {
+            if (newComp.empty()) {
+              newComp = compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
+            }
+            dvOk = verifyTrialDisjoint(newComp);
           }
-          k += kStep;
-          continue;
+          if (!dvOk) {
+            pa_.pip = saveRevert;
+            if (saveRevertPipIdx) {
+              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+            } else {
+              pa_.invalidatePipIndex();
+              workersSynced = false;
+            }
+            k += kStep;
+            continue;
+          }
         }
 
         if (db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) {

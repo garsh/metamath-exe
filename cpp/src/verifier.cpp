@@ -441,6 +441,20 @@ bool Verifier::verifyRawProofFast(StmtId statemNum, std::span<const StmtId> rawP
   return true;
 }
 
+Verifier::DisjointCheck Verifier::checkDisjointVars(StmtId proveStmt,
+                                                    std::span<const StmtId> rawProof) {
+  if (verifyRawProofFast(proveStmt, rawProof, nullptr)) return DisjointCheck::Ok;
+  const StmtId numStmts = db_.numStatements;
+  for (StmtId s : rawProof) {
+    if (s < 1 || s > numStmts) return DisjointCheck::NeedsFallback;
+    const Statement& st = db_.statements[static_cast<std::size_t>(s)];
+    if ((st.type == kStmtA || st.type == kStmtP) && !st.canFastVerify) {
+      return DisjointCheck::NeedsFallback;
+    }
+  }
+  return DisjointCheck::Fail;
+}
+
 char Verifier::verifyProof(StmtId statemNum, bool populateStepMathStrings) {
   if (db_.statements[static_cast<std::size_t>(statemNum)].type != kStmtP) return 4;
 

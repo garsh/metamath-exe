@@ -1871,6 +1871,258 @@ void Commands::traceProofWork(StmtId statemNum, bool essentialFlag,
   }
 }
 
+bool Commands::ensureAxiomTraceIndex() {
+  if (db_.hasDuplicateLabels) return false;
+  auto& ax = db_.axiomTraceIndex();
+  if (ax.ready) {
+    if (ax.needsPropagate) db_.propagateAxiomTrace(1);
+    return true;
+  }
+
+  const StmtId total = db_.numStatements;
+  ax.clear();
+  ax.stmtToAxBit.assign(static_cast<std::size_t>(total) + 1, -1);
+  ax.stmtToAssertIdx.assign(static_cast<std::size_t>(total) + 1, -1);
+
+  std::vector<StmtId> pStmts;
+  pStmts.reserve(static_cast<std::size_t>(total));
+  std::size_t numAssert = 0;
+  for (StmtId s = 1; s <= total; ++s) {
+    const char t = db_.statements[static_cast<std::size_t>(s)].type;
+    if (t == kStmtA) {
+      const StmtId bit = ax.numA++;
+      ax.stmtToAxBit[static_cast<std::size_t>(s)] = static_cast<int32_t>(bit);
+      ax.aStmtIds.push_back(s);
+      ax.stmtToAssertIdx[static_cast<std::size_t>(s)] = static_cast<int32_t>(numAssert++);
+    } else if (t == kStmtP) {
+      ax.stmtToAssertIdx[static_cast<std::size_t>(s)] = static_cast<int32_t>(numAssert++);
+      pStmts.push_back(s);
+    }
+  }
+
+  ax.axWords = static_cast<std::size_t>((ax.numA + 63) / 64);
+  ax.essRefs.resize(numAssert);
+  ax.essAxBits.assign(numAssert * ax.axWords, 0);
+
+  // Extract deduplicated essential $a/$p references for a raw proof in O(N).
+  // Handles compressed local label refs (<= -1000) via backward propagation.
+  auto extractEssRefs = [&](const ProofString& pf, std::vector<StmtId>& outRefs,
+                            std::vector<uint8_t>& essStack,
+                            std::vector<uint8_t>& stepEss) -> bool {
+    const std::size_t n = pf.size();
+    outRefs.clear();
+    if (n == 0) return true;
+    stepEss.assign(n, 0);
+    essStack.clear();
+    essStack.push_back(1);
+    const Statement* stmts = db_.statements.data();
+    for (std::size_t ri = n; ri > 0; --ri) {
+      const std::size_t i = ri - 1;
+      uint8_t e = 0;
+      if (!essStack.empty()) {
+        e = essStack.back();
+        essStack.pop_back();
+      }
+      e |= stepEss[i];
+      stepEss[i] = e;
+      const StmtId s = pf[i];
+      if (s <= -1000) {
+        const long ref = -1000 - s;
+        if (ref < 0 || static_cast<std::size_t>(ref) >= i) return false;
+        stepEss[static_cast<std::size_t>(ref)] |= e;
+        continue;
+      }
+      if (s < 1 || s > total) continue;
+      const Statement& st = stmts[static_cast<std::size_t>(s)];
+      if (st.type == kStmtA || st.type == kStmtP) {
+        if (e) outRefs.push_back(s);
+        const auto reqHyps = db_.reqHypSpan(s);
+        for (StmtId h : reqHyps) {
+          const uint8_t he =
+              (e && stmts[static_cast<std::size_t>(h)].type == kStmtE) ? 1 : 0;
+          essStack.push_back(he);
+        }
+      }
+    }
+    if (outRefs.size() > 1) {
+      std::sort(outRefs.begin(), outRefs.end());
+      outRefs.erase(std::unique(outRefs.begin(), outRefs.end()), outRefs.end());
+    }
+    return true;
+  };
+
+  std::vector<uint8_t> needSerial(pStmts.size(), 1);
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::size_t numWorkers = std::min<std::size_t>(hw > 0 ? hw : 1, 8);
+  if (numWorkers > 1 && pStmts.size() >= 64) {
+    std::atomic<std::size_t> nextIdx{0};
+    const std::size_t chunk = 64;
+    const std::size_t nW =
+        std::min<std::size_t>(numWorkers, (pStmts.size() + chunk - 1) / chunk);
+    std::vector<std::thread> threads;
+    threads.reserve(nW);
+    for (std::size_t w = 0; w < nW; ++w) {
+      threads.emplace_back([&]() {
+        WorkingProof wp;
+        std::vector<uint8_t> essStack;
+        std::vector<uint8_t> stepEss;
+        for (;;) {
+          const std::size_t start = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+          if (start >= pStmts.size()) break;
+          const std::size_t end = std::min(start + chunk, pStmts.size());
+          for (std::size_t idx = start; idx < end; ++idx) {
+            const StmtId s = pStmts[idx];
+            if (!parser_.parseCompressedProofFast(s, wp)) continue;
+            const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+            if (extractEssRefs(wp.proofString, ax.essRefs[static_cast<std::size_t>(ai)],
+                               essStack, stepEss)) {
+              needSerial[idx] = 0;
+            }
+          }
+        }
+      });
+    }
+    for (std::thread& th : threads) th.join();
+  }
+
+  std::vector<uint8_t> essStack;
+  std::vector<uint8_t> stepEss;
+  for (std::size_t idx = 0; idx < pStmts.size(); ++idx) {
+    if (needSerial[idx] == 0) continue;
+    const StmtId s = pStmts[idx];
+    const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+    auto& refs = ax.essRefs[static_cast<std::size_t>(ai)];
+    refs.clear();
+    if (parser_.parseProof(s) > 1) continue;
+    const ProofString& pf = db_.wrkProof.proofString;
+    if (!extractEssRefs(pf, refs, essStack, stepEss)) {
+      const std::vector<char> ess = db_.getEssential(pf, io_);
+      for (std::size_t i = 0; i < pf.size(); ++i) {
+        if (!ess[i]) continue;
+        const StmtId u = pf[i];
+        if (u < 1 || u > total) continue;
+        const char ut = db_.statements[static_cast<std::size_t>(u)].type;
+        if (ut == kStmtA || ut == kStmtP) refs.push_back(u);
+      }
+      std::sort(refs.begin(), refs.end());
+      refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+    }
+  }
+
+  // Single topological pass propagating essential-axiom bitsets.
+  const std::size_t aw = ax.axWords;
+  for (StmtId s = 1; s <= total; ++s) {
+    const char t = db_.statements[static_cast<std::size_t>(s)].type;
+    if (t == kStmtA) {
+      const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+      const int32_t bit = ax.stmtToAxBit[static_cast<std::size_t>(s)];
+      if (ai >= 0 && bit >= 0 && aw > 0) {
+        ax.essAxBits[static_cast<std::size_t>(ai) * aw + static_cast<std::size_t>(bit >> 6)] |=
+            (uint64_t{1} << static_cast<unsigned>(bit & 63));
+      }
+    } else if (t == kStmtP) {
+      const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
+      if (ai < 0 || aw == 0) continue;
+      uint64_t* dst = ax.essAxBits.data() + static_cast<std::size_t>(ai) * aw;
+      for (StmtId u : ax.essRefs[static_cast<std::size_t>(ai)]) {
+        if (u < 1 || u >= s) continue;
+        const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
+        if (uai < 0) continue;
+        const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * aw;
+        for (std::size_t w = 0; w < aw; ++w) dst[w] |= src[w];
+      }
+    }
+  }
+
+  ax.ready = true;
+  ax.needsPropagate = false;
+  return true;
+}
+
+bool Commands::buildForbidVector(std::string_view forbidList, std::vector<uint8_t>& outUsesForbid) {
+  const StmtId total = db_.numStatements;
+  outUsesForbid.assign(static_cast<std::size_t>(total) + 1, 0);
+  if (forbidList.empty() || db_.hasDuplicateLabels) return false;
+
+  std::vector<StmtId> pStmts;
+  for (StmtId s = 1; s <= total; ++s) {
+    const char t = db_.statements[static_cast<std::size_t>(s)].type;
+    if (t != kStmtA && t != kStmtP) continue;
+    if (db_.matchesLabelList(db_.stmtMeta[static_cast<std::size_t>(s)].labelName, forbidList)) {
+      outUsesForbid[static_cast<std::size_t>(s)] = 1;
+    }
+    if (t == kStmtP) pStmts.push_back(s);
+  }
+
+  // Parallel read-only extraction of all $a/$p refs per $p statement.
+  std::vector<std::vector<StmtId>> allRefs(pStmts.size());
+  std::vector<uint8_t> needSerial(pStmts.size(), 1);
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::size_t numWorkers = std::min<std::size_t>(hw > 0 ? hw : 1, 8);
+  if (numWorkers > 1 && pStmts.size() >= 64) {
+    std::atomic<std::size_t> nextIdx{0};
+    const std::size_t chunk = 64;
+    const std::size_t nW =
+        std::min<std::size_t>(numWorkers, (pStmts.size() + chunk - 1) / chunk);
+    std::vector<std::thread> threads;
+    threads.reserve(nW);
+    for (std::size_t w = 0; w < nW; ++w) {
+      threads.emplace_back([&]() {
+        WorkingProof wp;
+        for (;;) {
+          const std::size_t start = nextIdx.fetch_add(chunk, std::memory_order_relaxed);
+          if (start >= pStmts.size()) break;
+          const std::size_t end = std::min(start + chunk, pStmts.size());
+          for (std::size_t idx = start; idx < end; ++idx) {
+            const StmtId s = pStmts[idx];
+            if (!parser_.parseCompressedProofFast(s, wp)) continue;
+            auto& refs = allRefs[idx];
+            refs.clear();
+            for (StmtId u : wp.proofString) {
+              if (u < 1 || u > total) continue;
+              const char ut = db_.statements[static_cast<std::size_t>(u)].type;
+              if (ut == kStmtA || ut == kStmtP) refs.push_back(u);
+            }
+            if (refs.size() > 1) {
+              std::sort(refs.begin(), refs.end());
+              refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+            }
+            needSerial[idx] = 0;
+          }
+        }
+      });
+    }
+    for (std::thread& th : threads) th.join();
+  }
+
+  for (std::size_t idx = 0; idx < pStmts.size(); ++idx) {
+    if (needSerial[idx] != 0) {
+      const StmtId s = pStmts[idx];
+      if (parser_.parseProof(s) > 1) continue;
+      auto& refs = allRefs[idx];
+      refs.clear();
+      for (StmtId u : db_.wrkProof.proofString) {
+        if (u < 1 || u > total) continue;
+        const char ut = db_.statements[static_cast<std::size_t>(u)].type;
+        if (ut == kStmtA || ut == kStmtP) refs.push_back(u);
+      }
+      if (refs.size() > 1) {
+        std::sort(refs.begin(), refs.end());
+        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+      }
+    }
+    const StmtId s = pStmts[idx];
+    if (outUsesForbid[static_cast<std::size_t>(s)]) continue;
+    for (StmtId u : allRefs[idx]) {
+      if (u < s && outUsesForbid[static_cast<std::size_t>(u)]) {
+        outUsesForbid[static_cast<std::size_t>(s)] = 1;
+        break;
+      }
+    }
+  }
+  return true;
+}
+
 void Commands::traceProofTree(StmtId statemNum, bool essentialFlag, long endIndent) {
   const std::string& label = db_.stmtMeta[static_cast<std::size_t>(statemNum)].labelName;
   if (db_.statements[static_cast<std::size_t>(statemNum)].type != kStmtP) {

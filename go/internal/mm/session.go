@@ -1895,6 +1895,7 @@ func (s *session) handleShowOrSaveProof(proofSavedFlag *bool) {
 			}
 
 			if saveFlag {
+				wasProofChanged := s.cli.ProofChanged
 				s.db.SourceChanged = true
 				s.cli.ProofChanged = false
 				if s.pa.ProcessUndoStack(UndoGetStatus, "", 0) != 0 {
@@ -1909,6 +1910,15 @@ func (s *session) handleShowOrSaveProof(proofSavedFlag *bool) {
 				saved = saved[:len(saved)-3]
 				s.db.StmtMeta[outStmt].ProofSection.SetOwned(saved)
 				s.db.InvalidateUsageIndex()
+				if s.db.AxiomTrace().Ready {
+					if pipFlag {
+						if wasProofChanged {
+							s.db.UpdateAxiomTraceForStmt(outStmt, s.pa.Pip.Proof, s.io)
+						}
+					} else if fastFlag {
+						s.db.InvalidateAxiomTraceIndex()
+					}
+				}
 				if !pipFlag {
 					if !(fastFlag && labelMatch == "*") {
 						s.io.PrintLongLine("The proof of \""+s.stmtLabel(outStmt)+
@@ -2622,6 +2632,20 @@ func (s *session) handleMinimizeWith() {
 	traceTrialFlags := make([]byte, s.db.NumStatements+1)
 	var dummyUnproved []StmtId
 
+	saveOrigHasUnknown := slices.Contains(saveOrig.Proof, ProofUnknown)
+	useFastAxiomTrace := !s.db.HasDuplicateLabels && !saveOrigHasUnknown && s.cmds.EnsureAxiomTraceIndex()
+	var targetAxWords []uint64
+	var targetAxP0, targetAxP1 uint64
+	if useFastAxiomTrace {
+		s.db.PrepareAxiomMask(allowList, noNewList)
+		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(saveOrig.Proof, nil, s.io)
+	}
+	var usesForbid []byte
+	useFastForbid := false
+	if forbidList != "" && !s.db.HasDuplicateLabels {
+		usesForbid, useFastForbid = s.cmds.BuildForbidVector(forbidList)
+	}
+
 	s.pa.SetProveFloatMemo(true, proveStmt)
 	defer s.pa.SetProveFloatMemo(false, 0)
 
@@ -2704,6 +2728,12 @@ func (s *session) handleMinimizeWith() {
 				return k, t, kLbl, false
 			}
 			if forbidList != "" && s.db.MatchesLabelList(kLbl, forbidList, '*', '?') {
+				return k, t, kLbl, false
+			}
+			if useFastForbid && t == StmtP && usesForbid[k] != 0 {
+				return k, t, kLbl, false
+			}
+			if useFastAxiomTrace && !s.db.CandidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1) {
 				return k, t, kLbl, false
 			}
 			if !overrideFlag && s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
@@ -2903,7 +2933,7 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 
-			if forbidList != "" && t == StmtP {
+			if !useFastForbid && forbidList != "" && t == StmtP {
 				if s.cmds.TraceProof(k, false, false, forbidList, "", true, false) != 0 {
 					restoreOnRevert()
 					k += kStep
@@ -2911,43 +2941,45 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 
-			if len(traceProofFlags) == 0 {
-				traceProofFlags = make([]byte, s.db.NumStatements+1)
-				s.cmds.TraceProofWorkFromProof(proveStmt, saveRevert.Proof, true, "", traceProofFlags, &dummyUnproved)
-			}
-			s.cmds.TraceProofWork(k, true, "", traceTrialFlags, &dummyUnproved)
-			okAxioms := true
-			for i := StmtId(1); i < proveStmt; i++ {
-				if s.db.Statements[i].Type != StmtA {
+			if !useFastAxiomTrace {
+				if len(traceProofFlags) == 0 {
+					traceProofFlags = make([]byte, s.db.NumStatements+1)
+					s.cmds.TraceProofWorkFromProof(proveStmt, saveRevert.Proof, true, "", traceProofFlags, &dummyUnproved)
+				}
+				s.cmds.TraceProofWork(k, true, "", traceTrialFlags, &dummyUnproved)
+				okAxioms := true
+				for i := StmtId(1); i < proveStmt; i++ {
+					if s.db.Statements[i].Type != StmtA {
+						continue
+					}
+					if traceProofFlags[i] != 0 {
+						continue
+					}
+					iLbl := s.stmtLabel(i)
+					if s.db.MatchesLabelList(iLbl, allowList, '*', '?') &&
+						!s.db.MatchesLabelList(iLbl, noNewList, '*', '?') {
+						continue
+					}
+					if traceTrialFlags[i] != 0 {
+						okAxioms = false
+						break
+					}
+				}
+				if !okAxioms {
+					restoreOnRevert()
+					k += kStep
 					continue
 				}
-				if traceProofFlags[i] != 0 {
-					continue
-				}
-				iLbl := s.stmtLabel(i)
-				if s.db.MatchesLabelList(iLbl, allowList, '*', '?') &&
-					!s.db.MatchesLabelList(iLbl, noNewList, '*', '?') {
-					continue
-				}
-				if traceTrialFlags[i] != 0 {
-					okAxioms = false
-					break
-				}
-			}
-			if !okAxioms {
-				restoreOnRevert()
-				k += kStep
-				continue
 			}
 
 			newComp := ""
 			newCompLen := 0
 			hasReqDv := len(s.db.ReqDisjASpan(k)) > 0
-			if hasReqDv || !mayGrow {
+			if !mayGrow {
 				ensureOrigComp()
 				newComp = CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
 				newCompLen = len(newComp)
-				if !mayGrow && newCompLen > oldCompLen {
+				if newCompLen > oldCompLen {
 					if verbose {
 						s.io.Print("Reverting \"%s\": Uncompressed steps:  old = %d, new = %d\n",
 							kLbl, m, n)
@@ -2960,10 +2992,20 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 
-			if hasReqDv && !verifyTrialDisjoint(newComp) {
-				restoreOnRevert()
-				k += kStep
-				continue
+			if hasReqDv {
+				dc := s.verifier.CheckDisjointVars(proveStmt, s.pa.Pip.Proof)
+				dvOk := dc == DisjointOk
+				if dc == DisjointNeedsFallback {
+					if newComp == "" {
+						newComp = CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
+					}
+					dvOk = verifyTrialDisjoint(newComp)
+				}
+				if !dvOk {
+					restoreOnRevert()
+					k += kStep
+					continue
+				}
 			}
 
 			if s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {

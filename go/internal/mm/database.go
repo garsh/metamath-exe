@@ -325,6 +325,58 @@ type Database struct {
 	syntaxByVarFirst    []StmtId
 	stmtMatchInfo       []StmtMatchInfo
 	maxAssertionReqVars int
+
+	// Transitive essential-axiom bitset index (built lazily by Commands.EnsureAxiomTraceIndex).
+	axiomTrace AxiomTraceIndex
+}
+
+// AxiomTraceIndex stores precomputed transitive essential-axiom bitsets per assertion ($a/$p).
+type AxiomTraceIndex struct {
+	Ready           bool
+	NeedsPropagate  bool
+	NumA            StmtId
+	AxWords         int
+	AStmtIds        []StmtId
+	StmtToAxBit     []int32
+	StmtToAssertIdx []int32
+	EssAxBits       []uint64
+	EssRefs         [][]StmtId
+
+	// Cached restricted-axiom projection for (AllowList, NoNewList).
+	MaskValid      bool
+	MaskAllow      string
+	MaskNoNew      string
+	MaskAllZero    bool
+	RestrictedMask []uint64
+	NzWords        []int
+	UseProj2       bool
+	ProjBits       []uint16
+	Proj2          []uint64
+}
+
+func (ax *AxiomTraceIndex) Clear() {
+	ax.Ready = false
+	ax.NeedsPropagate = false
+	ax.NumA = 0
+	ax.AxWords = 0
+	ax.AStmtIds = nil
+	ax.StmtToAxBit = nil
+	ax.StmtToAssertIdx = nil
+	ax.EssAxBits = nil
+	ax.EssRefs = nil
+	ax.InvalidateMask()
+}
+
+func (ax *AxiomTraceIndex) InvalidateMask() {
+	ax.MaskValid = false
+	ax.MaskAllow = ""
+	ax.MaskNoNew = ""
+	ax.MaskAllZero = false
+	ax.RestrictedMask = nil
+	ax.NzWords = nil
+	ax.UseProj2 = false
+	ax.ProjBits = nil
+	ax.Proj2 = nil
 }
 
 // VarDeclEntry tracks a $v declaration for lazy GetOptVarList computation.
@@ -397,6 +449,7 @@ func (db *Database) Clear() {
 	db.contribNorm = ""
 	db.InvalidateUsageIndex()
 	db.InvalidateAssertionIndex()
+	db.InvalidateAxiomTraceIndex()
 }
 
 // InvalidateAssertionIndex drops the leading-constant assertion index.
@@ -496,6 +549,252 @@ func (db *Database) EnsureAssertionIndex() {
 	db.stmtMatchInfo = matchInfo
 	db.maxAssertionReqVars = maxReqVars
 	db.assertIndexReady = true
+}
+
+// AxiomTrace returns the Database's transitive essential-axiom bitset index.
+func (db *Database) AxiomTrace() *AxiomTraceIndex { return &db.axiomTrace }
+
+// InvalidateAxiomTraceIndex drops the cached transitive essential-axiom bitset index.
+func (db *Database) InvalidateAxiomTraceIndex() { db.axiomTrace.Clear() }
+
+// PrepareAxiomMask prepares/caches the restricted-axiom mask and optional 2-word projection.
+func (db *Database) PrepareAxiomMask(allowList, noNewList string) {
+	ax := &db.axiomTrace
+	if !ax.Ready {
+		return
+	}
+	if ax.MaskValid && ax.MaskAllow == allowList && ax.MaskNoNew == noNewList {
+		return
+	}
+	ax.MaskAllow = allowList
+	ax.MaskNoNew = noNewList
+	ax.RestrictedMask = make([]uint64, ax.AxWords)
+	ax.NzWords = ax.NzWords[:0]
+	ax.ProjBits = ax.ProjBits[:0]
+	ax.Proj2 = nil
+	ax.UseProj2 = false
+
+	pop := 0
+	for bit := StmtId(0); bit < ax.NumA; bit++ {
+		aStmt := ax.AStmtIds[bit]
+		lbl := db.StmtMeta[aStmt].LabelName
+		if db.MatchesLabelList(lbl, allowList, '*', '?') && !db.MatchesLabelList(lbl, noNewList, '*', '?') {
+			continue
+		}
+		ax.RestrictedMask[bit>>6] |= uint64(1) << uint(bit&63)
+		if pop < 128 {
+			ax.ProjBits = append(ax.ProjBits, uint16(bit))
+		}
+		pop++
+	}
+	ax.MaskAllZero = (pop == 0)
+	for w := 0; w < ax.AxWords; w++ {
+		if ax.RestrictedMask[w] != 0 {
+			ax.NzWords = append(ax.NzWords, w)
+		}
+	}
+	if pop > 0 && pop <= 128 {
+		ax.UseProj2 = true
+		numAssert := len(ax.EssRefs)
+		ax.Proj2 = make([]uint64, numAssert*2)
+		aw := ax.AxWords
+		for ai := 0; ai < numAssert; ai++ {
+			src := ax.EssAxBits[ai*aw : (ai+1)*aw]
+			var p0, p1 uint64
+			for pi, b := range ax.ProjBits {
+				if (src[b>>6]>>(b&63))&1 != 0 {
+					if pi < 64 {
+						p0 |= uint64(1) << uint(pi)
+					} else {
+						p1 |= uint64(1) << uint(pi-64)
+					}
+				}
+			}
+			ax.Proj2[ai*2] = p0
+			ax.Proj2[ai*2+1] = p1
+		}
+	}
+	ax.MaskValid = true
+}
+
+// ComputeProofAxiomBits computes restricted-axiom bits for rawProof (essential steps only).
+func (db *Database) ComputeProofAxiomBits(rawProof []StmtId, outWords []uint64, ioCtx *ConsoleIO) ([]uint64, uint64, uint64) {
+	ax := &db.axiomTrace
+	if cap(outWords) < ax.AxWords {
+		outWords = make([]uint64, ax.AxWords)
+	} else {
+		outWords = outWords[:ax.AxWords]
+		clear(outWords)
+	}
+	var p0, p1 uint64
+	if !ax.Ready || ax.MaskAllZero || len(rawProof) == 0 {
+		return outWords, 0, 0
+	}
+	ess := db.GetEssential(rawProof, ioCtx)
+	aw := ax.AxWords
+	for i, s := range rawProof {
+		if ess[i] == 0 || s < 1 || s > db.NumStatements {
+			continue
+		}
+		ai := ax.StmtToAssertIdx[s]
+		if ai < 0 {
+			continue
+		}
+		if ax.UseProj2 {
+			base := int(ai) * 2
+			p0 |= ax.Proj2[base]
+			p1 |= ax.Proj2[base+1]
+		} else {
+			src := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
+			for _, w := range ax.NzWords {
+				outWords[w] |= src[w]
+			}
+		}
+	}
+	return outWords, p0, p1
+}
+
+// CandidateAxiomsOk returns true iff cand uses no restricted axioms absent from target.
+func (db *Database) CandidateAxiomsOk(cand StmtId, targetWords []uint64, targetP0, targetP1 uint64) bool {
+	ax := &db.axiomTrace
+	if !ax.Ready || ax.MaskAllZero {
+		return true
+	}
+	if cand < 1 || cand > db.NumStatements {
+		return false
+	}
+	ai := ax.StmtToAssertIdx[cand]
+	if ai < 0 {
+		return true
+	}
+	if ax.UseProj2 {
+		base := int(ai) * 2
+		return ((ax.Proj2[base] &^ targetP0) | (ax.Proj2[base+1] &^ targetP1)) == 0
+	}
+	aw := ax.AxWords
+	src := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
+	for _, w := range ax.NzWords {
+		if src[w]&ax.RestrictedMask[w]&^targetWords[w] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// UpdateAxiomTraceForStmt incrementally updates essAxBits (and essRefs/proj2) for a modified $p proof.
+// Returns true iff any axiom bit shrunk (1 -> 0).
+func (db *Database) UpdateAxiomTraceForStmt(stmt StmtId, rawProof []StmtId, ioCtx *ConsoleIO) bool {
+	ax := &db.axiomTrace
+	if !ax.Ready || stmt < 1 || stmt > db.NumStatements || db.Statements[stmt].Type != StmtP {
+		return false
+	}
+	ai := ax.StmtToAssertIdx[stmt]
+	if ai < 0 {
+		return false
+	}
+	aw := ax.AxWords
+	newBits := make([]uint64, aw)
+	var newRefs []StmtId
+	if len(rawProof) > 0 {
+		ess := db.GetEssential(rawProof, ioCtx)
+		for i, u := range rawProof {
+			if ess[i] == 0 || u < 1 || u > db.NumStatements {
+				continue
+			}
+			uai := ax.StmtToAssertIdx[u]
+			if uai < 0 {
+				continue
+			}
+			newRefs = append(newRefs, u)
+			src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+			for w := 0; w < aw; w++ {
+				newBits[w] |= src[w]
+			}
+		}
+		if len(newRefs) > 1 {
+			slices.Sort(newRefs)
+			newRefs = slices.Compact(newRefs)
+		}
+	}
+	dst := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
+	changed := false
+	shrunk := false
+	for w := 0; w < aw; w++ {
+		if dst[w] != newBits[w] {
+			changed = true
+			if dst[w]&^newBits[w] != 0 {
+				shrunk = true
+			}
+			dst[w] = newBits[w]
+		}
+	}
+	ax.EssRefs[ai] = newRefs
+	if changed {
+		ax.NeedsPropagate = true
+		if ax.MaskValid && ax.UseProj2 {
+			var p0, p1 uint64
+			for pi, b := range ax.ProjBits {
+				if (dst[b>>6]>>(b&63))&1 != 0 {
+					if pi < 64 {
+						p0 |= uint64(1) << uint(pi)
+					} else {
+						p1 |= uint64(1) << uint(pi-64)
+					}
+				}
+			}
+			ax.Proj2[int(ai)*2] = p0
+			ax.Proj2[int(ai)*2+1] = p1
+		}
+	}
+	return shrunk
+}
+
+// PropagateAxiomTrace propagates pending incremental axiom-bit changes forward in topological order.
+func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
+	ax := &db.axiomTrace
+	if !ax.Ready || !ax.NeedsPropagate {
+		return
+	}
+	if startStmt < 1 {
+		startStmt = 1
+	}
+	aw := ax.AxWords
+	for s := startStmt; s <= db.NumStatements; s++ {
+		if db.Statements[s].Type != StmtP {
+			continue
+		}
+		ai := ax.StmtToAssertIdx[s]
+		if ai < 0 {
+			continue
+		}
+		dst := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
+		clear(dst)
+		for _, u := range ax.EssRefs[ai] {
+			uai := ax.StmtToAssertIdx[u]
+			if uai < 0 {
+				continue
+			}
+			src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+			for w := 0; w < aw; w++ {
+				dst[w] |= src[w]
+			}
+		}
+		if ax.MaskValid && ax.UseProj2 {
+			var p0, p1 uint64
+			for pi, b := range ax.ProjBits {
+				if (dst[b>>6]>>(b&63))&1 != 0 {
+					if pi < 64 {
+						p0 |= uint64(1) << uint(pi)
+					} else {
+						p1 |= uint64(1) << uint(pi-64)
+					}
+				}
+			}
+			ax.Proj2[int(ai)*2] = p0
+			ax.Proj2[int(ai)*2+1] = p1
+		}
+	}
+	ax.NeedsPropagate = false
 }
 
 // InvalidateUsageIndex drops the show-usage reference cache.

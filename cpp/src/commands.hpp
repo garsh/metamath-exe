@@ -142,6 +142,12 @@ class Commands {
                       std::vector<uint8_t>& statementUsedFlags,
                       std::vector<StmtId>& unprovedList,
                       std::span<const StmtId> rootProofOverride = {});
+  // Builds (or propagates if stale) the cached transitive essential-axiom bitset table on Database.
+  // Returns false only if database has duplicate labels.
+  bool ensureAxiomTraceIndex();
+  // Builds outUsesForbid[1..numStatements] where 1 means stmt is $a/$p and transitively uses
+  // (essential OR floating steps) any statement matching forbidList (or matches forbidList itself).
+  bool buildForbidVector(std::string_view forbidList, std::vector<uint8_t>& outUsesForbid);
   void traceProofTree(StmtId statemNum, bool essentialFlag, long endIndent);
   struct CountStepsCache {
     bool initialized = false;

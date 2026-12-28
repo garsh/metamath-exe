@@ -142,6 +142,10 @@ class Verifier {
   bool verifyRawProofFast(StmtId statemNum, std::span<const StmtId> rawProof,
                           ProofInProgress* outPip = nullptr);
 
+  enum class DisjointCheck : uint8_t { Ok = 0, Fail = 1, NeedsFallback = 2 };
+  // Pure read-only in-memory $d / proof check (zero compression, zero DB mutation).
+  DisjointCheck checkDisjointVars(StmtId proveStmt, std::span<const StmtId> rawProof);
+
   // Materializes step math strings into db_.wrkProof.stepMathStrings (used by SHOW PROOF).
   void cleanWrkProof();
 
