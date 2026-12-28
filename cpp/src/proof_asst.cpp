@@ -556,6 +556,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
     rsHypList_.resize(uSchReqHyps);
     rsHypSortMap_.resize(uSchReqHyps);
     rsHypProofs_.resize(uSchReqHyps);
+    rsHypProofRefs_.resize(uSchReqHyps);
     rsHypState_.resize(uSchReqHyps);
     rsHypReEntry_.resize(uSchReqHyps);
     rsHypStep_.resize(uSchReqHyps);
@@ -566,6 +567,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
   auto& hypList = rsHypList_;
   auto& hypSortMap = rsHypSortMap_;
   auto& hypProofList = rsHypProofs_;
+  auto& hypProofRefs = rsHypProofRefs_;
 
   for (long hyp = 0; hyp < schReqHyps; ++hyp) {
     const std::size_t uHyp = static_cast<std::size_t>(hyp);
@@ -573,7 +575,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
     hypList[uHyp].assign(hSpan.begin(), hSpan.end());
     applyDummyMap(hypList[uHyp]);
     hypSortMap[uHyp] = hyp;
-    hypProofList[uHyp].clear();
+    hypProofRefs[uHyp].clear();
   }
 
   // Move all $e hypotheses to the front.
@@ -664,9 +666,9 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
           if (hasFloatingProof[uI]) continue;
           const std::size_t mappedI = static_cast<std::size_t>(hypSortMap[uI]);
           if (hypStateVectorList[mappedI].stackTop < 0) continue;
-          hypMakeSubstList[mapped] =
-              unifier_.makeSubstUnif(dummyVarFlag, hypMakeSubstList[mapped],
-                                     hypStateVectorList[mappedI]);
+          unifier_.makeSubstUnifInto(dummyVarFlag, hypMakeSubstList[mapped],
+                                     hypStateVectorList[mappedI], rsHypSubstTmp_);
+          hypMakeSubstList[mapped].swap(rsHypSubstTmp_);
         }
       }
 
@@ -905,7 +907,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
 
         if (!hypOrSubproofFlag) {
           const std::size_t rIdx = static_cast<std::size_t>(trialStep - (scanLowerBound - reqHyps));
-          hypProofList[mapped] = {provReqHyps[rIdx]};
+          hypProofRefs[mapped] = {HypProofRef::Kind::SingleStmt, provReqHyps[rIdx], 0, 1};
         } else {
           const long spLen = (useIndexedHyp &&
                               static_cast<std::size_t>(trialStep) < pipIdx_->stepSublen.size())
@@ -913,8 +915,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
                                  : subproofLen(ap.proof, trialStep);
           const std::size_t spStart = static_cast<std::size_t>(trialStep - spLen + 1);
           const std::size_t spEnd = static_cast<std::size_t>(trialStep + 1);
-          hypProofList[mapped].assign(ap.proof.begin() + static_cast<std::ptrdiff_t>(spStart),
-                                      ap.proof.begin() + static_cast<std::ptrdiff_t>(spEnd));
+          hypProofRefs[mapped] = {HypProofRef::Kind::SubproofSpan, 0, spStart, spEnd - spStart};
         }
         foundTrialStepMatch = true;
         break;
@@ -942,6 +943,8 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
             unifier_.unifTrialCount = saveTrialCount;
             if (!hypProof.empty()) {
               hypProofList[mapped] = std::move(hypProof);
+              hypProofRefs[mapped] = {HypProofRef::Kind::OwnedFloat, 0, 0,
+                                      hypProofList[mapped].size()};
               foundTrialStepMatch = true;
               hypReEntryFlagList[mapped] = static_cast<uint8_t>(HypReEntry::FromProveFloat);
               hasFloatingProof[uHyp] = 1;
@@ -961,9 +964,9 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
             if (hasFloatingProof[uJ]) continue;
             const std::size_t mappedJ = static_cast<std::size_t>(hypSortMap[uJ]);
             bool tmpDummy = false;
-            hypMakeSubstList[mappedI] =
-                unifier_.makeSubstUnif(tmpDummy, hypMakeSubstList[mappedI],
-                                       hypStateVectorList[mappedJ]);
+            unifier_.makeSubstUnifInto(tmpDummy, hypMakeSubstList[mappedI],
+                                       hypStateVectorList[mappedJ], rsHypSubstTmp_);
+            hypMakeSubstList[mappedI].swap(rsHypSubstTmp_);
           }
 
           if (hasDummyVarToken(hypMakeSubstList[mappedI], numMathToks)) {
@@ -979,6 +982,8 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
           unifier_.unifTrialCount = saveTrialCount;
           if (!hypProof.empty()) {
             hypProofList[mappedI] = std::move(hypProof);
+            hypProofRefs[mappedI] = {HypProofRef::Kind::OwnedFloat, 0, 0,
+                                     hypProofList[mappedI].size()};
             foundTrialStepMatch = true;
             hypReEntryFlagList[mappedI] = static_cast<uint8_t>(HypReEntry::FromProveFloat);
             hasFloatingProof[uI] = 1;
@@ -1009,14 +1014,33 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
     std::size_t totalLen = 1;
     for (long hyp = 0; hyp < schReqHyps; ++hyp) {
       const std::size_t uHyp = static_cast<std::size_t>(hyp);
-      if (hypProofList[uHyp].empty()) io_.bug(1852);
-      totalLen += hypProofList[uHyp].size();
+      const std::size_t sz = hypProofRefs[uHyp].size(hypProofList[uHyp]);
+      if (sz == 0) io_.bug(1852);
+      totalLen += sz;
     }
     ProofString proof;
     proof.reserve(totalLen);
     for (long hyp = 0; hyp < schReqHyps; ++hyp) {
-      const ProofString& hp = hypProofList[static_cast<std::size_t>(hyp)];
-      proof.insert(proof.end(), hp.begin(), hp.end());
+      const std::size_t uHyp = static_cast<std::size_t>(hyp);
+      const HypProofRef& ref = hypProofRefs[uHyp];
+      switch (ref.kind) {
+        case HypProofRef::Kind::SingleStmt:
+          proof.push_back(ref.single);
+          break;
+        case HypProofRef::Kind::SubproofSpan:
+          proof.insert(proof.end(),
+                       ap.proof.begin() + static_cast<std::ptrdiff_t>(ref.start),
+                       ap.proof.begin() + static_cast<std::ptrdiff_t>(ref.start + ref.len));
+          break;
+        case HypProofRef::Kind::OwnedFloat: {
+          const ProofString& hp = hypProofList[uHyp];
+          proof.insert(proof.end(), hp.begin(), hp.end());
+          break;
+        }
+        case HypProofRef::Kind::Empty:
+          io_.bug(1852);
+          break;
+      }
     }
     proof.push_back(replStatemNum);
     return proof;

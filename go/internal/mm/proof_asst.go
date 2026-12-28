@@ -190,9 +190,10 @@ type ProofAssistant struct {
 	rsHypProofs  []ProofString
 	rsHypState   []UnifyState
 	rsHypReEntry []byte
-	rsHypStep    []int
-	rsHypSubst   []MathString
-	rsHasFloat   []bool
+	rsHypStep     []int
+	rsHypSubst    []MathString
+	rsHypSubstTmp MathString
+	rsHasFloat    []bool
 	rsTryLater   []bool
 	rsState      UnifyState
 	checkState   UnifyState
@@ -860,7 +861,8 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 						continue
 					}
 					var tmpD bool
-					hypMakeSubstList[mapped], tmpD = pa.unifier.MakeSubstUnif(hypMakeSubstList[mapped], &hypStateVectorList[mappedI])
+					pa.rsHypSubstTmp, tmpD = pa.unifier.MakeSubstUnifInto(hypMakeSubstList[mapped], &hypStateVectorList[mappedI], pa.rsHypSubstTmp)
+					hypMakeSubstList[mapped], pa.rsHypSubstTmp = pa.rsHypSubstTmp, hypMakeSubstList[mapped]
 					dummyVarFlag = tmpD
 				}
 			}
@@ -1075,7 +1077,8 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 				hypReEntryFlagList[mapped] = hypReEntry
 				hypStepList[mapped] = trialStep
 				if !hypOrSubproofFlag {
-					hypProofList[mapped] = ProofString{provReqHyps[trialStep-(scanLowerBound-reqHyps)]}
+					rIdx := trialStep - (scanLowerBound - reqHyps)
+					hypProofList[mapped] = provReqHyps[rIdx : rIdx+1]
 				} else {
 					var spLen int
 					if useIndexedHyp && trialStep < len(pa.pipIdx.stepSublen) {
@@ -1083,7 +1086,7 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 					} else {
 						spLen = pa.SubproofLen(pa.Pip.Proof, trialStep)
 					}
-					hypProofList[mapped] = slices.Clone(pa.Pip.Proof[trialStep-spLen+1 : trialStep+1])
+					hypProofList[mapped] = pa.Pip.Proof[trialStep-spLen+1 : trialStep+1]
 				}
 				foundTrialStepMatch = true
 				break
@@ -1129,7 +1132,8 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 							continue
 						}
 						mappedJ := hypSortMap[j]
-						hypMakeSubstList[mappedI], _ = pa.unifier.MakeSubstUnif(hypMakeSubstList[mappedI], &hypStateVectorList[mappedJ])
+						pa.rsHypSubstTmp, _ = pa.unifier.MakeSubstUnifInto(hypMakeSubstList[mappedI], &hypStateVectorList[mappedJ], pa.rsHypSubstTmp)
+						hypMakeSubstList[mappedI], pa.rsHypSubstTmp = pa.rsHypSubstTmp, hypMakeSubstList[mappedI]
 					}
 					if hasDummyVarToken(hypMakeSubstList[mappedI], numMathToks) {
 						foundTrialStepMatch = false
@@ -1182,9 +1186,13 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 		proof := make(ProofString, 0, totalLen)
 		for hyp := 0; hyp < schReqHyps; hyp++ {
 			proof = append(proof, hypProofList[hyp]...)
+			hypProofList[hyp] = nil
 		}
 		proof = append(proof, replStatemNum)
 		return proof
+	}
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		hypProofList[hyp] = nil
 	}
 	return nil
 }

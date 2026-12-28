@@ -311,15 +311,35 @@ class ProofAssistant {
   StmtId pfOptHypsStmt_ = -1;
   std::vector<StmtId> pfOptHyps_;
 
+  struct HypProofRef {
+    enum class Kind : uint8_t { Empty = 0, SingleStmt, SubproofSpan, OwnedFloat };
+    Kind kind = Kind::Empty;
+    StmtId single = 0;
+    std::size_t start = 0;
+    std::size_t len = 0;
+    void clear() noexcept { kind = Kind::Empty; single = 0; start = 0; len = 0; }
+    std::size_t size(const ProofString& owned) const noexcept {
+      switch (kind) {
+        case Kind::Empty: return 0;
+        case Kind::SingleStmt: return 1;
+        case Kind::SubproofSpan: return len;
+        case Kind::OwnedFloat: return owned.size();
+      }
+      return 0;
+    }
+  };
+
   // Reusable scratch buffers for non-recursive replaceStatement / checkStmtMatch / proveFloating.
   MathString rsScheme_;
   std::vector<MathString> rsHypList_;
   std::vector<long> rsHypSortMap_;
   std::vector<ProofString> rsHypProofs_;
+  std::vector<HypProofRef> rsHypProofRefs_;
   std::vector<UnifyState> rsHypState_;
   std::vector<uint8_t> rsHypReEntry_;
   std::vector<long> rsHypStep_;
   std::vector<MathString> rsHypSubst_;
+  MathString rsHypSubstTmp_;
   std::vector<uint8_t> rsHasFloat_;
   std::vector<uint8_t> rsTryLater_;
   UnifyState rsState_;
