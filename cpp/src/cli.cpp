@@ -366,7 +366,7 @@ bool CommandLine::processCommandLine() {
   if (!toolsMode) {
     const std::string_view topList =
         !pfasMode
-            ? "DBG|HELP|READ|WRITE|PROVE|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|"
+            ? "DBG|HELP|READ|WRITE|PROVE|MINIMIZE_ALL|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|"
               "SET|FILE|BEEP|EXIT|QUIT|ERASE|VERIFY|MARKUP|MORE|TOOLS|MIDI|<HELP>"
             : "DBG|HELP|WRITE|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|"
               "SET|FILE|BEEP|EXIT|_EXIT_PA|QUIT|VERIFY|INITIALIZE|ASSIGN|REPLACE|"
@@ -379,7 +379,7 @@ bool CommandLine::processCommandLine() {
           "LANGUAGE|PROOF_ASSISTANT|MM-PA|BEEP|EXIT|QUIT|READ|ERASE|"
           "OPEN|CLOSE|SHOW|SEARCH|SET|VERIFY|SUBMIT|SYSTEM|PROVE|FILE|WRITE|"
           "MARKUP|ASSIGN|REPLACE|MATCH|UNIFY|LET|INITIALIZE|DELETE|IMPROVE|"
-          "MINIMIZE_WITH|EXPAND|UNDO|REDO|SAVE|DEMO|INVOKE|CLI|EXPLORE|TEX|"
+          "MINIMIZE_WITH|MINIMIZE_ALL|EXPAND|UNDO|REDO|SAVE|DEMO|INVOKE|CLI|EXPLORE|TEX|"
           "LATEX|HTML|COMMENTS|BIBLIOGRAPHY|MORE|TOOLS|MIDI|$|<$>")) return false;
       if (cmdMatches("HELP OPEN") || cmdMatches("HELP CLOSE")) {
         ok = getFullArg(2, "LOG|TEX|<LOG>");
@@ -566,6 +566,33 @@ bool CommandLine::processCommandLine() {
       if (!getFullArg(1, "* What is the label of the statement you want to try proving" +
                              defaultStmtPrompt(db_.proveStatement) + "? ")) return false;
       ok = parseSwitches(1, "OVERRIDE|<OVERRIDE>", [](std::size_t) { return true; }, true);
+    } else if (cmdMatches("MINIMIZE_ALL")) {
+      if (!needSource()) return false;
+      if (!getFullArg(1, "* What statement label match pattern <*>? ")) return false;
+      ok = parseSwitches(1,
+          "WITH|START|END|EXCEPT|ALLOW_NEW_AXIOMS|NO_NEW_AXIOMS_FROM|FORBID|"
+          "INCLUDE_MATHBOXES|OVERRIDE|DRY_RUN|BRIEF|VERBOSE|TIME|JOBS|<WITH>",
+          [&](std::size_t& idx) {
+            if (lastArgMatches("WITH") || lastArgMatches("EXCEPT") ||
+                lastArgMatches("ALLOW_NEW_AXIOMS") || lastArgMatches("NO_NEW_AXIOMS_FROM") ||
+                lastArgMatches("FORBID")) {
+              ++idx;
+              return getFullArg(idx, "* What statement label match pattern? ");
+            }
+            if (lastArgMatches("START")) {
+              ++idx;
+              return getFullArg(idx, "* What starting statement label? ");
+            }
+            if (lastArgMatches("END")) {
+              ++idx;
+              return getFullArg(idx, "* What ending statement label? ");
+            }
+            if (lastArgMatches("JOBS")) {
+              ++idx;
+              return getFullArg(idx, "# How many worker threads? ");
+            }
+            return true;
+          });
     } else if (cmdMatches("MATCH")) {
       if (!getFullArg(1, "STEP|ALL|<ALL>")) return false;
       if (cmdMatches("MATCH STEP")) {

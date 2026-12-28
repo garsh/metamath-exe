@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -494,6 +495,11 @@ func (s *session) run(args []string) {
 
 		if s.cli.CmdMatches("PROVE") {
 			s.handleProve(&proofSavedFlag)
+			continue
+		}
+
+		if s.cli.CmdMatches("MINIMIZE_ALL") {
+			s.handleMinimizeAll()
 			continue
 		}
 
@@ -2565,49 +2571,132 @@ func (s *session) handleImprove() {
 	}
 }
 
-func (s *session) handleMinimizeWith() {
-	printTime := s.cli.SwitchPos("TIME") != 0
-	if printTime {
-		_, _ = s.io.GetRunTime()
+func (s *session) formatAndSaveCompressedProof(outStmt StmtId, pf ProofString, compProof string, updateAxTrace bool) (bool, uint64, uint64) {
+	indent := 2 + s.db.GetSourceIndentation(outStmt)
+	if s.io.PrintString.Len() != 0 {
+		s.io.Bug(1114)
+	}
+	s.io.PrintString.Reset()
+	s.io.OutputToString = true
+	pad := strings.Repeat(" ", indent)
+	s.io.PrintLongLine(pad+compProof+" $.", pad, "& ")
+
+	if !slices.Contains(pf, ProofUnknown) {
+		contrib := s.db.GetContrib(outStmt, GcContributor, s.io)
+		if contrib == "" {
+			d1, d2 := s.db.GetProofDate(outStmt)
+			revDate := ""
+			if d2 != "" {
+				revDate = d1
+				d1 = d2
+			}
+			if d1 == "" {
+				d1 = CurrentDate()
+			}
+			tag := "\n" + strings.Repeat(" ", indent+1) +
+				"(Contributed by " + s.db.ContributorName + ", " + d1 + ".) "
+			if revDate != "" {
+				tag += "\n" + strings.Repeat(" ", indent+1) +
+					"(Revised by " + DefaultContributor + ", " + revDate + ".) "
+			}
+			meta := &s.db.StmtMeta[outStmt]
+			labelSec := meta.LabelSection.View(s.db.SourceBuf)
+			if endCmt := strings.LastIndex(labelSec, "$)"); endCmt >= 0 {
+				labelSec = labelSec[:endCmt] + tag + labelSec[endCmt:]
+				meta.LabelSection.SetOwned(labelSec)
+				_ = s.db.GetContrib(outStmt, GcResetStmt, s.io)
+			}
+		}
 	}
 
+	s.db.SourceChanged = true
+	saved := "\n" + s.io.PrintString.String()
+	s.io.PrintString.Reset()
+	s.io.OutputToString = false
+	if !strings.HasSuffix(saved, " $.\n") {
+		s.io.Bug(1128)
+	}
+	saved = saved[:len(saved)-3]
+	s.db.StmtMeta[outStmt].ProofSection.SetOwned(saved)
+	s.db.InvalidateUsageIndex()
+	if updateAxTrace && s.db.AxiomTrace().Ready {
+		return s.db.UpdateAxiomTraceForStmtRestricted(outStmt, pf, s.io)
+	}
+	return false, 0, 0
+}
+
+type minimizeOptions struct {
+	candPattern        string
+	exceptList         string
+	allowList          string
+	noNewList          string
+	forbidList         string
+	verbose            bool
+	mayGrow            bool
+	mathboxFlag        bool
+	overrideFlag       bool
+	matchAll           bool
+	hasWild            bool
+	emitHeader         bool
+	allowInnerParallel bool
+	maxInnerWorkers    int
+	isOuterWorker      bool
+	useFastAxiomTrace  bool
+	useFastForbid      bool
+	usesForbid         []byte
+}
+
+type minimizeResult struct {
+	changed             bool
+	origCompReady       bool
+	origCompLen         int
+	finalCompLen        int
+	origSteps           int
+	finalSteps          int
+	finalComp           string
+	prntStatus          int
+	hadAxiomReject      bool
+	hadForbidReject     bool
+	needsSerialFallback bool
+	rejAxP0             uint64
+	rejAxP1             uint64
+	rejAxCands          []StmtId
+}
+
+func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif *Unifier, ioCtx *ConsoleIO, proveStmt StmtId, opts minimizeOptions) minimizeResult {
+	var out minimizeResult
 	prntStatus := 0
-	verbose := s.cli.SwitchPos("VERBOSE") != 0
-	mayGrow := s.cli.SwitchPos("MAY_GROW") != 0
-	exceptPos := s.cli.SwitchPos("EXCEPT")
-	allowPos := s.cli.SwitchPos("ALLOW_NEW_AXIOMS")
-	allowList := ""
-	if allowPos != 0 {
-		allowList = s.cli.FullArg[allowPos+1]
-	}
-	noNewPos := s.cli.SwitchPos("NO_NEW_AXIOMS_FROM")
-	noNewList := ""
-	if noNewPos != 0 {
-		noNewList = s.cli.FullArg[noNewPos+1]
-	}
-	forbidPos := s.cli.SwitchPos("FORBID")
-	forbidList := ""
-	if forbidPos != 0 {
-		forbidList = s.cli.FullArg[forbidPos+1]
-	}
-	mathboxFlag := s.cli.SwitchPos("INCLUDE_MATHBOXES") != 0
-	overrideFlag := s.cli.SwitchPos("OVERRIDE") != 0 || !s.db.GlobalDiscouragement
-	hasWild := strings.ContainsAny(s.cli.FullArg[1], "*?~%,")
-	matchAll := s.cli.FullArg[1] == "*"
+	verbose := opts.verbose
+	mayGrow := opts.mayGrow
+	allowList := opts.allowList
+	noNewList := opts.noNewList
+	forbidList := opts.forbidList
+	exceptList := opts.exceptList
+	candPattern := opts.candPattern
+	mathboxFlag := opts.mathboxFlag
+	overrideFlag := opts.overrideFlag
+	hasWild := opts.hasWild
+	matchAll := opts.matchAll
 
-	s.pa.ProofChangedFlag = false
-	s.tex.AssignMathboxInfo()
-	proveStmt := s.db.ProveStatement
+	prevOverride := pa.ActiveProveStmt()
+	pa.SetProveStmtOverride(proveStmt)
+	defer pa.SetProveStmtOverride(prevOverride)
+
+	pa.ProofChangedFlag = false
+	if !opts.isOuterWorker {
+		s.tex.AssignMathboxInfo()
+	}
 	thisMathboxStart := s.tex.MathboxStmt
 	if proveStmt > s.tex.MathboxStmt {
 		mbNum := s.tex.GetMathboxNum(proveStmt)
 		if mbNum <= 0 {
-			s.io.Bug(1116)
+			ioCtx.Bug(1116)
 		}
 		thisMathboxStart = s.tex.MathboxStart[mbNum-1]
 	}
 
-	saveOrig := s.pa.Pip.Clone()
+	saveOrig := pa.Pip.Clone()
+	out.origSteps = len(saveOrig.Proof)
 	var origPipIdx *pipIndex
 	var save1stPass ProofInProgress
 	origCompReady := false
@@ -2622,7 +2711,7 @@ func (s *session) handleMinimizeWith() {
 		if origCompReady {
 			return
 		}
-		origComp = CompressProof(s.db, SquishProof(s.db, saveOrig.Proof, s.io), proveStmt, false, s.io)
+		origComp = CompressProof(s.db, SquishProof(s.db, saveOrig.Proof, ioCtx), proveStmt, false, ioCtx)
 		origCompLen = len(origComp)
 		oldCompLen = origCompLen
 		curComp = origComp
@@ -2632,24 +2721,25 @@ func (s *session) handleMinimizeWith() {
 	traceTrialFlags := make([]byte, s.db.NumStatements+1)
 	var dummyUnproved []StmtId
 
-	saveOrigHasUnknown := slices.Contains(saveOrig.Proof, ProofUnknown)
-	useFastAxiomTrace := !s.db.HasDuplicateLabels && !saveOrigHasUnknown && s.cmds.EnsureAxiomTraceIndex()
+	useFastAxiomTrace := opts.useFastAxiomTrace
 	var targetAxWords []uint64
 	var targetAxP0, targetAxP1 uint64
 	if useFastAxiomTrace {
-		s.db.PrepareAxiomMask(allowList, noNewList)
-		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(saveOrig.Proof, nil, s.io)
+		targetAxWords, targetAxP0, targetAxP1 = s.db.ComputeProofAxiomBits(saveOrig.Proof, nil, ioCtx)
 	}
-	var usesForbid []byte
-	useFastForbid := false
-	if forbidList != "" && !s.db.HasDuplicateLabels {
-		usesForbid, useFastForbid = s.cmds.BuildForbidVector(forbidList)
+	usesForbid := opts.usesForbid
+	useFastForbid := opts.useFastForbid && len(usesForbid) > 0
+	if opts.isOuterWorker && (!useFastAxiomTrace || (forbidList != "" && !useFastForbid)) {
+		out.needsSerialFallback = true
+		return out
 	}
 
-	s.pa.SetProveFloatMemo(true, proveStmt)
-	defer s.pa.SetProveFloatMemo(false, 0)
+	pa.SetProveFloatMemo(true, proveStmt)
+	defer pa.SetProveFloatMemo(false, 0)
 
-	s.io.Print("Bytes refer to compressed proof size, steps to uncompressed length.\n")
+	if opts.emitHeader {
+		ioCtx.Print("Bytes refer to compressed proof size, steps to uncompressed length.\n")
+	}
 
 	verifyTrialDisjoint := func(compProof string) bool {
 		saved := s.db.StmtMeta[proveStmt].ProofSection
@@ -2673,34 +2763,40 @@ func (s *session) handleMinimizeWith() {
 		forwFlag := true
 		if pass == 1 {
 			if hasWild {
-				s.io.Print("Scanning forward through statements...\n")
+				ioCtx.Print("Scanning forward through statements...\n")
 			}
 			forwFlag = true
 		} else {
-			if mayGrow || !s.pa.ProofChangedFlag || !hasWild {
+			if mayGrow || !pa.ProofChangedFlag || !hasWild {
 				break
 			}
-			s.io.Print("Scanning backward through statements...\n")
+			ioCtx.Print("Scanning backward through statements...\n")
 			forwFlag = false
-			save1stPass = s.pa.Pip.Clone()
-			forwardLen = len(s.pa.Pip.Proof)
+			save1stPass = pa.Pip.Clone()
+			forwardLen = len(pa.Pip.Proof)
 			forwardCompLen = oldCompLen
 			forwardComp = curComp
 			curComp = origComp
-			s.pa.Pip = saveOrig.Clone()
+			pa.Pip = saveOrig.Clone()
 			if origPipIdx != nil {
-				s.pa.RestorePipIndexSnapshot(origPipIdx)
+				pa.RestorePipIndexSnapshot(origPipIdx)
 			} else {
-				s.pa.InvalidatePipIndex()
+				pa.InvalidatePipIndex()
 			}
 		}
 
-		saveRevert := s.pa.Pip.Clone()
+		saveRevert := pa.Pip.Clone()
 		var saveRevertPipIdx *pipIndex
 		oldCompLen = origCompLen
 
-		numWorkers := runtime.GOMAXPROCS(0)
-		useParallel := hasWild && !mayGrow && numWorkers > 1 && len(s.pa.Pip.Proof) >= 64
+		numWorkers := opts.maxInnerWorkers
+		if numWorkers < 1 {
+			numWorkers = runtime.GOMAXPROCS(0)
+		}
+		if numWorkers < 1 {
+			numWorkers = 1
+		}
+		useParallel := opts.allowInnerParallel && hasWild && !mayGrow && numWorkers > 1 && len(pa.Pip.Proof) >= 64
 		var workers []*ProofAssistant
 		var workerHits []MinimizeHit
 		workersSynced := false
@@ -2708,35 +2804,52 @@ func (s *session) handleMinimizeWith() {
 			workers = make([]*ProofAssistant, numWorkers)
 			workerHits = make([]MinimizeHit, numWorkers)
 			s.db.EnsureAssertionIndex()
-			s.unifier.ensureConstAndBracketCaches()
-			s.unifier.ensureBracketClass()
+			unif.ensureConstAndBracketCaches()
+			unif.ensureBracketClass()
 		}
 
-		isEligible := func(k StmtId) (StmtId, byte, string, bool) {
+		passesNonAxFilters := func(k StmtId) (byte, string, bool) {
 			if !mathboxFlag && k >= s.tex.MathboxStmt && k < thisMathboxStart {
-				return k, 0, "", false
+				return 0, "", false
 			}
 			t := s.db.Statements[k].Type
 			if t != StmtP && t != StmtA {
-				return k, t, "", false
+				return t, "", false
 			}
 			kLbl := s.stmtLabel(k)
-			if !matchAll && !s.db.MatchesLabelList(kLbl, s.cli.FullArg[1], '*', '?') {
-				return k, t, kLbl, false
+			if !matchAll && !s.db.MatchesLabelList(kLbl, candPattern, '*', '?') {
+				return t, kLbl, false
 			}
-			if exceptPos != 0 && s.db.MatchesLabelList(kLbl, s.cli.FullArg[exceptPos+1], '*', '?') {
-				return k, t, kLbl, false
+			if exceptList != "" && s.db.MatchesLabelList(kLbl, exceptList, '*', '?') {
+				return t, kLbl, false
 			}
 			if forbidList != "" && s.db.MatchesLabelList(kLbl, forbidList, '*', '?') {
+				return t, kLbl, false
+			}
+			if !overrideFlag && s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
+				return t, kLbl, false
+			}
+			return t, kLbl, true
+		}
+
+		isEligible := func(k StmtId) (StmtId, byte, string, bool) {
+			t, kLbl, ok := passesNonAxFilters(k)
+			if !ok {
 				return k, t, kLbl, false
 			}
 			if useFastForbid && t == StmtP && usesForbid[k] != 0 {
+				out.hadForbidReject = true
 				return k, t, kLbl, false
 			}
 			if useFastAxiomTrace && !s.db.CandidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1) {
-				return k, t, kLbl, false
-			}
-			if !overrideFlag && s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
+				out.hadAxiomReject = true
+				if opts.isOuterWorker {
+					out.rejAxCands = append(out.rejAxCands, k)
+					if m0, m1, ok := s.db.CandidateMissingAxiomProj2(k, targetAxP0, targetAxP1); ok {
+						out.rejAxP0 |= m0
+						out.rejAxP1 |= m1
+					}
+				}
 				return k, t, kLbl, false
 			}
 			return k, t, kLbl, true
@@ -2750,14 +2863,14 @@ func (s *session) handleMinimizeWith() {
 			return (forwFlag && k < kEnd) || (!forwFlag && k > kEnd)
 		}
 
-		exactLabelList := !s.db.HasDuplicateLabels && !strings.ContainsAny(s.cli.FullArg[1], "*?~%")
+		exactLabelList := !s.db.HasDuplicateLabels && !strings.ContainsAny(candPattern, "*?~%")
 		var eligible []StmtId
 		eligPos := 0
 		if exactLabelList {
-			nEntries := NumEntries(s.cli.FullArg[1])
+			nEntries := NumEntries(candPattern)
 			eligible = make([]StmtId, 0, nEntries)
 			for ei := 1; ei <= nEntries; ei++ {
-				sk := s.db.LookupLabel(Entry(ei, s.cli.FullArg[1]))
+				sk := s.db.LookupLabel(Entry(ei, candPattern))
 				if sk < 1 || sk >= proveStmt {
 					continue
 				}
@@ -2795,7 +2908,7 @@ func (s *session) handleMinimizeWith() {
 		scanTargetKeys := func() bool {
 			expanded := false
 			ci := s.db.MinCandIdx()
-			pidx := s.pa.PipIdxSnapshot()
+			pidx := pa.PipIdxSnapshot()
 			nToks := int(s.db.NumMathTokens)
 			isVar := s.db.TokenIsVar
 			isVarLen := len(isVar)
@@ -2827,7 +2940,7 @@ func (s *session) handleMinimizeWith() {
 				candUidMaxSl = candUidMaxSl[:numU]
 				clear(candUidMaxSl)
 			}
-			for step := 0; step < len(s.pa.Pip.Proof); step++ {
+			for step := 0; step < len(pa.Pip.Proof); step++ {
 				if pidx.stepHasDummy[step] {
 					continue
 				}
@@ -2904,10 +3017,10 @@ func (s *session) handleMinimizeWith() {
 			return expanded
 		}
 
-		fillFromCandIndex := func(afterStmt StmtId, useAfter bool, out []StmtId) []StmtId {
+		fillFromCandIndex := func(afterStmt StmtId, useAfter bool, outCands []StmtId) []StmtId {
 			ci := s.db.MinCandIdx()
 			consData := ci.ConsPool
-			out = out[:0]
+			outCands = outCands[:0]
 			checkEntry := func(e *CandEntry, bMaxSl int32) {
 				if e.Stmt >= proveStmt {
 					return
@@ -2935,9 +3048,6 @@ func (s *session) handleMinimizeWith() {
 				if e.EHypMask&^candHypMask != 0 {
 					return
 				}
-				if useFastAxiomTrace && !s.db.CandidateAxiomsOk(e.Stmt, targetAxWords, targetAxP0, targetAxP1) {
-					return
-				}
 				for i := uint16(0); i < e.ConclConsLen; i++ {
 					if candHasCon[consData[int(e.ConclConsOff)+int(i)]] == 0 {
 						return
@@ -2948,10 +3058,23 @@ func (s *session) handleMinimizeWith() {
 						return
 					}
 				}
+				if useFastAxiomTrace && !s.db.CandidateAxiomsOk(e.Stmt, targetAxWords, targetAxP0, targetAxP1) {
+					if _, _, ok := passesNonAxFilters(e.Stmt); ok {
+						out.hadAxiomReject = true
+						if opts.isOuterWorker {
+							out.rejAxCands = append(out.rejAxCands, e.Stmt)
+							if m0, m1, ok2 := s.db.CandidateMissingAxiomProj2(e.Stmt, targetAxP0, targetAxP1); ok2 {
+								out.rejAxP0 |= m0
+								out.rejAxP1 |= m1
+							}
+						}
+					}
+					return
+				}
 				if _, _, _, ok := isEligible(e.Stmt); !ok {
 					return
 				}
-				out = append(out, e.Stmt)
+				outCands = append(outCands, e.Stmt)
 			}
 			for _, bid := range candActiveBuckets {
 				bMaxSl := candBucketMaxSl[bid]
@@ -2970,9 +3093,9 @@ func (s *session) handleMinimizeWith() {
 				checkEntry(&ci.Fallback[i], int32(1<<30))
 			}
 			if forwFlag {
-				slices.Sort(out)
+				slices.Sort(outCands)
 			} else {
-				slices.SortFunc(out, func(a, b StmtId) int {
+				slices.SortFunc(outCands, func(a, b StmtId) int {
 					if a > b {
 						return -1
 					}
@@ -2982,21 +3105,26 @@ func (s *session) handleMinimizeWith() {
 					return 0
 				})
 			}
-			return out
+			return outCands
 		}
 
 		if !exactLabelList && hasWild && !mayGrow && !s.db.HasDuplicateLabels {
-			s.db.EnsureAssertionIndex()
-			s.unifier.ensureConstAndBracketCaches()
-			s.unifier.ensureBracketClass()
-			bmOn = s.unifier.BracketMatchOn()
-			bcRef = s.unifier.BracketClass()
-			s.db.EnsureMinimizeCandIndex(bcRef, bmOn)
-			s.pa.ensurePipIndex()
-			if pass == 1 && origPipIdx == nil && !s.pa.ProofChangedFlag {
-				origPipIdx = s.pa.PipIdxSnapshot()
+			if !opts.isOuterWorker {
+				s.db.EnsureAssertionIndex()
+				unif.ensureConstAndBracketCaches()
+				unif.ensureBracketClass()
+				bmOn = unif.BracketMatchOn()
+				bcRef = unif.BracketClass()
+				s.db.EnsureMinimizeCandIndex(bcRef, bmOn)
+			} else {
+				bmOn = unif.BracketMatchOn()
+				bcRef = unif.BracketClass()
 			}
-			if p := s.pa.PipIdxSnapshot(); p != nil && len(p.dummySteps) == 0 {
+			pa.ensurePipIndex()
+			if pass == 1 && origPipIdx == nil && !pa.ProofChangedFlag {
+				origPipIdx = pa.PipIdxSnapshot()
+			}
+			if p := pa.PipIdxSnapshot(); p != nil && len(p.dummySteps) == 0 {
 				useCandIndex = true
 				scanTargetKeys()
 				eligible = fillFromCandIndex(0, false, eligible)
@@ -3032,24 +3160,24 @@ func (s *session) handleMinimizeWith() {
 					prntStatus = 1
 				}
 				rem := len(eligible) - eligPos
-				if useParallel && len(s.pa.Pip.Proof) >= 64 && rem >= 8 {
+				if useParallel && len(pa.Pip.Proof) >= 64 && rem >= 8 {
 					s.db.EnsureAssertionIndex()
-					if TokenId(s.db.maxAssertionReqVars)+s.pa.PipDummyVars > s.db.DummyVars {
-						s.pa.DeclareDummyVars(TokenId(s.db.maxAssertionReqVars) + s.pa.PipDummyVars - s.db.DummyVars)
+					if TokenId(s.db.maxAssertionReqVars)+pa.PipDummyVars > s.db.DummyVars {
+						pa.DeclareDummyVars(TokenId(s.db.maxAssertionReqVars) + pa.PipDummyVars - s.db.DummyVars)
 						workersSynced = false
 					}
-					s.unifier.ensureConstAndBracketCaches()
-					s.unifier.ensureBracketClass()
-					s.pa.ensurePipIndex()
-					if pass == 1 && origPipIdx == nil && !s.pa.ProofChangedFlag {
-						origPipIdx = s.pa.PipIdxSnapshot()
+					unif.ensureConstAndBracketCaches()
+					unif.ensureBracketClass()
+					pa.ensurePipIndex()
+					if pass == 1 && origPipIdx == nil && !pa.ProofChangedFlag {
+						origPipIdx = pa.PipIdxSnapshot()
 					}
 					if !workersSynced {
 						for wi := 0; wi < numWorkers; wi++ {
 							if workers[wi] == nil {
-								workers[wi] = NewMinimizeWorker(s.pa)
+								workers[wi] = NewMinimizeWorker(pa)
 							} else {
-								workers[wi].SyncMinimizeWorker(s.pa)
+								workers[wi].SyncMinimizeWorker(pa)
 							}
 						}
 						workersSynced = true
@@ -3114,7 +3242,7 @@ func (s *session) handleMinimizeWith() {
 				}
 				t = s.db.Statements[k].Type
 				kLbl = s.stmtLabel(k)
-				if tinyExactSkip && len(s.pa.Pip.Proof) <= 1+len(s.db.ReqHypSpan(k)) {
+				if tinyExactSkip && len(pa.Pip.Proof) <= 1+len(s.db.ReqHypSpan(k)) {
 					continue
 				}
 			} else {
@@ -3130,35 +3258,39 @@ func (s *session) handleMinimizeWith() {
 			}
 
 			if useParallel {
-				saveRevertPipIdx = s.pa.PipIdxSnapshot()
+				saveRevertPipIdx = pa.PipIdxSnapshot()
 			}
-			m := len(s.pa.Pip.Proof)
+			m := len(pa.Pip.Proof)
 			// MAY_GROW can replace a subproof with different steps of the same
 			// length, so only that path needs the before-image. The default path
 			// commits a replacement only when the subproof gets shorter.
 			var beforePf ProofString
 			if mayGrow {
-				beforePf = slices.Clone(s.pa.Pip.Proof)
+				beforePf = slices.Clone(pa.Pip.Proof)
 			}
-			changed := s.pa.MinimizeProofWithFirstHit(k, proveStmt, mayGrow, firstHit)
-			n := len(s.pa.Pip.Proof)
-			if !changed || (mayGrow && slices.Equal(s.pa.Pip.Proof, beforePf)) {
+			changed := pa.MinimizeProofWithFirstHit(k, proveStmt, mayGrow, firstHit)
+			if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+				out.needsSerialFallback = true
+				return out
+			}
+			n := len(pa.Pip.Proof)
+			if !changed || (mayGrow && slices.Equal(pa.Pip.Proof, beforePf)) {
 				k += kStep
 				continue
 			}
 
 			restoreOnRevert := func() {
-				s.pa.Pip = saveRevert.Clone()
+				pa.Pip = saveRevert.Clone()
 				if saveRevertPipIdx != nil {
-					s.pa.RestorePipIndexSnapshot(saveRevertPipIdx)
+					pa.RestorePipIndexSnapshot(saveRevertPipIdx)
 					for wi := 0; wi < numWorkers; wi++ {
 						if workers[wi] != nil {
-							workers[wi].Pip = s.pa.Pip
+							workers[wi].Pip = pa.Pip
 							workers[wi].pipIdx = saveRevertPipIdx
 						}
 					}
 				} else {
-					s.pa.InvalidatePipIndex()
+					pa.InvalidatePipIndex()
 					workersSynced = false
 				}
 			}
@@ -3207,13 +3339,13 @@ func (s *session) handleMinimizeWith() {
 			hasReqDv := len(s.db.ReqDisjASpan(k)) > 0
 			if !mayGrow {
 				ensureOrigComp()
-				newComp = CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
+				newComp = CompressProof(s.db, SquishProof(s.db, pa.Pip.Proof, ioCtx), proveStmt, false, ioCtx)
 				newCompLen = len(newComp)
 				if newCompLen > oldCompLen {
 					if verbose {
-						s.io.Print("Reverting \"%s\": Uncompressed steps:  old = %d, new = %d\n",
+						ioCtx.Print("Reverting \"%s\": Uncompressed steps:  old = %d, new = %d\n",
 							kLbl, m, n)
-						s.io.Print("    but compressed size:  old = %d bytes, new = %d bytes\n",
+						ioCtx.Print("    but compressed size:  old = %d bytes, new = %d bytes\n",
 							oldCompLen, newCompLen)
 					}
 					restoreOnRevert()
@@ -3223,11 +3355,15 @@ func (s *session) handleMinimizeWith() {
 			}
 
 			if hasReqDv {
-				dc := s.verifier.CheckDisjointVars(proveStmt, s.pa.Pip.Proof)
+				dc := ver.CheckDisjointVars(proveStmt, pa.Pip.Proof)
 				dvOk := dc == DisjointOk
 				if dc == DisjointNeedsFallback {
+					if opts.isOuterWorker {
+						out.needsSerialFallback = true
+						return out
+					}
 					if newComp == "" {
-						newComp = CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
+						newComp = CompressProof(s.db, SquishProof(s.db, pa.Pip.Proof, ioCtx), proveStmt, false, ioCtx)
 					}
 					dvOk = verifyTrialDisjoint(newComp)
 				}
@@ -3240,23 +3376,23 @@ func (s *session) handleMinimizeWith() {
 
 			if s.db.GetMarkupFlag(k, MarkupUsageDiscouraged) {
 				if !overrideFlag {
-					s.io.Bug(1126)
+					ioCtx.Bug(1126)
 				}
-				s.io.Print(">>> ?Warning: Overriding discouraged usage of \"%s\".\n", kLbl)
+				ioCtx.Print(">>> ?Warning: Overriding discouraged usage of \"%s\".\n", kLbl)
 			}
 
 			proveLbl := s.stmtLabel(proveStmt)
 			if !mayGrow {
 				if newCompLen < oldCompLen {
-					s.io.Print("Proof of \"%s\" decreased from %d to %d bytes using \"%s\".\n",
+					ioCtx.Print("Proof of \"%s\" decreased from %d to %d bytes using \"%s\".\n",
 						proveLbl, oldCompLen, newCompLen, kLbl)
 				} else {
 					if newCompLen > oldCompLen {
-						s.io.Bug(1123)
+						ioCtx.Bug(1123)
 					}
-					s.io.Print("Proof of \"%s\" stayed at %d bytes using \"%s\".\n",
+					ioCtx.Print("Proof of \"%s\" stayed at %d bytes using \"%s\".\n",
 						proveLbl, oldCompLen, kLbl)
-					s.io.Print("    (Uncompressed steps decreased from %d to %d).\n", m, n)
+					ioCtx.Print("    (Uncompressed steps decreased from %d to %d).\n", m, n)
 				}
 				oldCompLen = newCompLen
 				curComp = newComp
@@ -3266,30 +3402,32 @@ func (s *session) handleMinimizeWith() {
 				if mayGrow {
 					indentPrefix = ""
 				}
-				s.io.Print("%sProof of \"%s\" decreased from %d to %d steps using \"%s\".\n",
+				ioCtx.Print("%sProof of \"%s\" decreased from %d to %d steps using \"%s\".\n",
 					indentPrefix, proveLbl, m, n, kLbl)
 			}
 			if m < n {
-				s.io.Print("Proof of \"%s\" increased from %d to %d steps using \"%s\".\n",
+				ioCtx.Print("Proof of \"%s\" increased from %d to %d steps using \"%s\".\n",
 					proveLbl, m, n, kLbl)
 			}
 			if m == n {
-				s.io.Print("Proof of \"%s\" remained at %d steps using \"%s\".\n",
+				ioCtx.Print("Proof of \"%s\" remained at %d steps using \"%s\".\n",
 					proveLbl, m, kLbl)
 			}
-			s.tex.AssignMathboxInfo()
+			if !opts.isOuterWorker {
+				s.tex.AssignMathboxInfo()
+			}
 			if s.tex.InDiffMathboxes(k, proveStmt) {
-				s.io.PrintLongLine("\""+kLbl+"\" is in the mathbox for "+
+				ioCtx.PrintLongLine("\""+kLbl+"\" is in the mathbox for "+
 					s.tex.GetMathboxUser(k)+".",
 					"  ", " ")
 			}
 			prntStatus = 2
-			s.pa.ProofChangedFlag = true
-			saveRevert = s.pa.Pip.Clone()
+			pa.ProofChangedFlag = true
+			saveRevert = pa.Pip.Clone()
 			workersSynced = false
 			if useCandIndex {
-				s.pa.ensurePipIndex()
-				if len(s.pa.PipIdxSnapshot().dummySteps) == 0 {
+				pa.ensurePipIndex()
+				if len(pa.PipIdxSnapshot().dummySteps) == 0 {
 					if scanTargetKeys() {
 						eligible = fillFromCandIndex(k, true, eligible)
 						eligPos = 0
@@ -3308,59 +3446,522 @@ func (s *session) handleMinimizeWith() {
 			k += kStep
 		}
 
-		if s.pa.ProofChangedFlag && pass == 2 {
+		if pa.ProofChangedFlag && pass == 2 {
 			if verbose {
-				s.io.Print("Forward vs. backward: %d vs. %d bytes; %d vs. %d steps\n",
-					forwardCompLen, oldCompLen, forwardLen, len(s.pa.Pip.Proof))
+				ioCtx.Print("Forward vs. backward: %d vs. %d bytes; %d vs. %d steps\n",
+					forwardCompLen, oldCompLen, forwardLen, len(pa.Pip.Proof))
 			}
 			if oldCompLen < forwardCompLen ||
-				(oldCompLen == forwardCompLen && len(s.pa.Pip.Proof) < forwardLen) {
-				s.io.Print("The backward scan results were used.\n")
+				(oldCompLen == forwardCompLen && len(pa.Pip.Proof) < forwardLen) {
+				ioCtx.Print("The backward scan results were used.\n")
 			} else {
-				s.pa.Pip = save1stPass.Clone()
-				s.pa.InvalidatePipIndex()
+				pa.Pip = save1stPass.Clone()
+				pa.InvalidatePipIndex()
 				curComp = forwardComp
-				s.io.Print("The forward scan results were used.\n")
+				oldCompLen = forwardCompLen
+				ioCtx.Print("The forward scan results were used.\n")
 			}
 		}
 	}
 
-	if !mayGrow && origCompReady && curComp != "" {
+	if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+		out.needsSerialFallback = true
+		return out
+	}
+
+	out.changed = pa.ProofChangedFlag
+	out.origCompReady = origCompReady
+	out.origCompLen = origCompLen
+	out.finalCompLen = oldCompLen
+	out.finalSteps = len(pa.Pip.Proof)
+	out.finalComp = curComp
+	out.prntStatus = prntStatus
+	return out
+}
+
+
+func (s *session) handleMinimizeWith() {
+	printTime := s.cli.SwitchPos("TIME") != 0
+	if printTime {
+		_, _ = s.io.GetRunTime()
+	}
+
+	opts := minimizeOptions{
+		candPattern:        s.cli.FullArg[1],
+		verbose:            s.cli.SwitchPos("VERBOSE") != 0,
+		mayGrow:            s.cli.SwitchPos("MAY_GROW") != 0,
+		mathboxFlag:        s.cli.SwitchPos("INCLUDE_MATHBOXES") != 0,
+		overrideFlag:       s.cli.SwitchPos("OVERRIDE") != 0 || !s.db.GlobalDiscouragement,
+		hasWild:            strings.ContainsAny(s.cli.FullArg[1], "*?~%,"),
+		matchAll:           s.cli.FullArg[1] == "*",
+		emitHeader:         true,
+		allowInnerParallel: true,
+		isOuterWorker:      false,
+	}
+	if p := s.cli.SwitchPos("EXCEPT"); p != 0 {
+		opts.exceptList = s.cli.FullArg[p+1]
+	}
+	if p := s.cli.SwitchPos("ALLOW_NEW_AXIOMS"); p != 0 {
+		opts.allowList = s.cli.FullArg[p+1]
+	}
+	if p := s.cli.SwitchPos("NO_NEW_AXIOMS_FROM"); p != 0 {
+		opts.noNewList = s.cli.FullArg[p+1]
+	}
+	if p := s.cli.SwitchPos("FORBID"); p != 0 {
+		opts.forbidList = s.cli.FullArg[p+1]
+	}
+
+	proveStmt := s.db.ProveStatement
+	hasUnknown := slices.Contains(s.pa.Pip.Proof, ProofUnknown)
+	opts.useFastAxiomTrace = !s.db.HasDuplicateLabels && !hasUnknown && s.cmds.EnsureAxiomTraceIndex()
+	if opts.useFastAxiomTrace {
+		s.db.PrepareAxiomMask(opts.allowList, opts.noNewList)
+	}
+	if opts.forbidList != "" && !s.db.HasDuplicateLabels {
+		opts.usesForbid, opts.useFastForbid = s.cmds.BuildForbidVector(opts.forbidList)
+	}
+
+	res := s.minimizeSingleTheorem(s.pa, s.verifier, s.unifier, s.io, proveStmt, opts)
+
+	if !opts.mayGrow && res.origCompReady && res.finalComp != "" {
 		s.cachedCompStmt = proveStmt
 		s.cachedCompSource = slices.Clone(s.pa.Pip.Proof)
-		s.cachedCompStr = curComp
+		s.cachedCompStr = res.finalComp
 	} else {
 		s.clearCachedComp()
 	}
 
-	if prntStatus == 1 && !mayGrow {
+	if res.prntStatus == 1 && !opts.mayGrow {
 		s.io.Print("No shorter proof was found.\n")
 	}
-	if prntStatus == 1 && mayGrow {
+	if res.prntStatus == 1 && opts.mayGrow {
 		s.io.Print("The proof was not changed.\n")
 	}
-	if prntStatus == 0 {
+	if res.prntStatus == 0 {
 		prefix := "(allowed) "
-		if overrideFlag {
+		if opts.overrideFlag {
 			prefix = ""
 		}
-		s.io.Print("?No earlier %s$p or $a label matches \"%s\".\n",
-			prefix, s.cli.FullArg[1])
+		s.io.Print("?No earlier %s$p or $a label matches \"%s\".\n", prefix, opts.candPattern)
 	}
-	if !mathboxFlag && proveStmt >= s.tex.MathboxStmt {
+	if !opts.mathboxFlag && proveStmt >= s.tex.MathboxStmt {
 		s.io.Print("(Other mathboxes were not checked.  Use / INCLUDE_MATHBOXES to include them.)\n")
 	}
 	if printTime {
 		_, dt := s.io.GetRunTime()
-		s.io.Print("MINIMIZE_WITH run time = %7.2f sec for \"%s\"\n", dt,
-			s.stmtLabel(proveStmt))
+		s.io.Print("MINIMIZE_WITH run time = %7.2f sec for \"%s\"\n", dt, s.stmtLabel(proveStmt))
 	}
-	if s.pa.ProofChangedFlag {
+	if res.changed {
 		s.cli.ProofChanged = true
 		s.pa.ProcessUndoStack(UndoPush, s.cli.FullArgString, 0)
 	}
 }
 
+func (s *session) handleMinimizeAll() {
+	printTime := s.cli.SwitchPos("TIME") != 0
+	wallStart := time.Now()
+	if printTime {
+		_, _ = s.io.GetRunTime()
+	}
+
+	targetPattern := "*"
+	if len(s.cli.FullArg) > 1 && s.cli.FullArg[1] != "" {
+		targetPattern = s.cli.FullArg[1]
+	}
+	candPattern := "*"
+	if p := s.cli.SwitchPos("WITH"); p != 0 {
+		candPattern = s.cli.FullArg[p+1]
+	}
+	startPos := s.cli.SwitchPos("START")
+	endPos := s.cli.SwitchPos("END")
+	exceptPos := s.cli.SwitchPos("EXCEPT")
+	allowPos := s.cli.SwitchPos("ALLOW_NEW_AXIOMS")
+	noNewPos := s.cli.SwitchPos("NO_NEW_AXIOMS_FROM")
+	forbidPos := s.cli.SwitchPos("FORBID")
+	jobsPos := s.cli.SwitchPos("JOBS")
+
+	mathboxFlag := s.cli.SwitchPos("INCLUDE_MATHBOXES") != 0
+	overrideFlag := s.cli.SwitchPos("OVERRIDE") != 0 || !s.db.GlobalDiscouragement
+	dryRun := s.cli.SwitchPos("DRY_RUN") != 0
+	brief := s.cli.SwitchPos("BRIEF") != 0
+	verbose := s.cli.SwitchPos("VERBOSE") != 0
+
+	startStmt := StmtId(1)
+	endStmt := s.db.NumStatements
+	if startPos != 0 {
+		lbl := s.cli.FullArg[startPos+1]
+		startStmt = s.db.LookupLabel(lbl)
+		if startStmt < 1 {
+			s.io.Print("?There is no statement with label \"%s\".\n", lbl)
+			return
+		}
+	}
+	if endPos != 0 {
+		lbl := s.cli.FullArg[endPos+1]
+		endStmt = s.db.LookupLabel(lbl)
+		if endStmt < 1 {
+			s.io.Print("?There is no statement with label \"%s\".\n", lbl)
+			return
+		}
+	}
+	if startStmt > endStmt {
+		s.io.Print("?The /START statement must not come after /END.\n")
+		return
+	}
+
+	numJobs := runtime.GOMAXPROCS(0)
+	if numJobs < 1 {
+		numJobs = 1
+	}
+	if jobsPos != 0 {
+		jStr := s.cli.FullArg[jobsPos+1]
+		parsed, err := strconv.Atoi(jStr)
+		if err != nil || parsed < 1 {
+			s.io.Print("?The /JOBS value must be a positive integer.\n")
+			return
+		}
+		numJobs = parsed
+	}
+
+	targetAll := targetPattern == "*"
+	s.db.EnsureMarkupCache()
+	var targets []StmtId
+	for st := startStmt; st <= endStmt; st++ {
+		if s.db.Statements[st].Type != StmtP {
+			continue
+		}
+		if !targetAll && !s.db.MatchesLabelList(s.stmtLabel(st), targetPattern, '*', '?') {
+			continue
+		}
+		if !overrideFlag && s.db.GetMarkupFlag(st, MarkupProofDiscouraged) {
+			continue
+		}
+		targets = append(targets, st)
+	}
+
+	if len(targets) == 0 {
+		s.io.Print("MINIMIZE_ALL: checked 0 theorem(s), shortened 0, saved 0 byte(s) (0 step(s)).\n")
+		if printTime {
+			_, cpuDt := s.io.GetRunTime()
+			s.io.Print("MINIMIZE_ALL run time = %7.2f sec wall, %7.2f sec CPU (%d job(s))\n",
+				time.Since(wallStart).Seconds(), cpuDt, numJobs)
+		}
+		return
+	}
+
+	baseOpts := minimizeOptions{
+		candPattern:  candPattern,
+		verbose:      verbose,
+		mayGrow:      false,
+		mathboxFlag:  mathboxFlag,
+		overrideFlag: overrideFlag,
+		matchAll:     candPattern == "*",
+		hasWild:      strings.ContainsAny(candPattern, "*?~%,"),
+		emitHeader:   false,
+	}
+	if exceptPos != 0 {
+		baseOpts.exceptList = s.cli.FullArg[exceptPos+1]
+	}
+	if allowPos != 0 {
+		baseOpts.allowList = s.cli.FullArg[allowPos+1]
+	}
+	if noNewPos != 0 {
+		baseOpts.noNewList = s.cli.FullArg[noNewPos+1]
+	}
+	if forbidPos != 0 {
+		baseOpts.forbidList = s.cli.FullArg[forbidPos+1]
+	}
+
+	// Exact upfront read-only preparation order on main goroutine.
+	s.tex.AssignMathboxInfo()
+	s.db.EnsureMarkupCache()
+	s.db.EnsureAssertionIndex()
+	needDummies := TokenId(s.db.maxAssertionReqVars)*2 + 128
+	if needDummies > s.db.DummyVars {
+		s.pa.DeclareDummyVars(needDummies - s.db.DummyVars)
+	}
+	s.unifier.ensureConstAndBracketCaches()
+	s.unifier.ensureBracketClass()
+	s.db.EnsureMinimizeCandIndex(s.unifier.BracketClass(), s.unifier.BracketMatchOn())
+
+	useFastAxiomTrace := !s.db.HasDuplicateLabels && s.cmds.EnsureAxiomTraceIndex()
+	if useFastAxiomTrace {
+		s.db.PrepareAxiomMask(baseOpts.allowList, baseOpts.noNewList)
+	}
+	var usesForbid []byte
+	useFastForbid := false
+	if baseOpts.forbidList != "" && !s.db.HasDuplicateLabels {
+		usesForbid, useFastForbid = s.cmds.BuildForbidVector(baseOpts.forbidList)
+	}
+	baseOpts.useFastAxiomTrace = useFastAxiomTrace
+	baseOpts.useFastForbid = useFastForbid
+	baseOpts.usesForbid = usesForbid
+
+	type targetResult struct {
+		minRes   minimizeResult
+		newProof ProofString
+		log      string
+	}
+	results := make([]targetResult, len(targets))
+
+	savedProveStmt := s.db.ProveStatement
+	defer func() { s.db.ProveStatement = savedProveStmt }()
+
+	runSerialTarget := func(stmt StmtId, outRes *targetResult) {
+		*outRes = targetResult{}
+		s.db.ProveStatement = stmt
+		sIo := NewConsoleIO()
+		sIo.OutputToString = true
+		sIo.ScreenWidth = s.io.ScreenWidth
+		sVer := NewVerifier(s.db, s.parser, sIo)
+		sUnif := NewWorkerUnifier(s.unifier, sIo)
+		sPa := NewProofAssistant(s.db, s.parser, sVer, sUnif, sIo)
+		sPa.InDiffMathboxesFn = s.pa.InDiffMathboxesFn
+		sPa.GetMathboxUserFn = s.pa.GetMathboxUserFn
+		sPa.UserMaxProveFloat = s.pa.UserMaxProveFloat
+
+		s.parser.ParseProof(stmt)
+		sVer.VerifyProof(stmt, false)
+		if s.db.WrkProof.ErrorSeverity > 1 {
+			sVer.CleanWrkProof()
+			return
+		}
+		startPf := slices.Clone(s.db.WrkProof.ProofString)
+		sev := s.db.WrkProof.ErrorSeverity
+		sVer.CleanWrkProof()
+		if sev == 0 {
+			sPa.InitProofStructFast(startPf, stmt)
+		} else {
+			sPa.InitProofStruct(startPf, stmt)
+		}
+		hasUnknown := slices.Contains(sPa.Pip.Proof, ProofUnknown)
+
+		sOpts := baseOpts
+		sOpts.isOuterWorker = false
+		sOpts.allowInnerParallel = numJobs > 1
+		sOpts.maxInnerWorkers = numJobs
+		sOpts.useFastAxiomTrace = useFastAxiomTrace && !hasUnknown
+
+		outRes.minRes = s.minimizeSingleTheorem(sPa, sVer, sUnif, sIo, stmt, sOpts)
+		if outRes.minRes.changed {
+			outRes.newProof = slices.Clone(sPa.Pip.Proof)
+			if verbose {
+				outRes.log = sIo.PrintString.String()
+			}
+		}
+	}
+
+	useOuterParallel := numJobs > 1 && len(targets) >= 2*numJobs
+	if useOuterParallel {
+		order := make([]int, len(targets))
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortFunc(order, func(a, b int) int {
+			la := s.db.StmtMeta[targets[a]].ProofSection.Length
+			lb := s.db.StmtMeta[targets[b]].ProofSection.Length
+			if la != lb {
+				if la > lb {
+					return -1
+				}
+				return 1
+			}
+			return a - b
+		})
+
+		workerOpts := baseOpts
+		workerOpts.isOuterWorker = true
+		workerOpts.allowInnerParallel = false
+		workerOpts.maxInnerWorkers = 1
+
+		var nextOrder atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(numJobs)
+		for wi := 0; wi < numJobs; wi++ {
+			go func() {
+				defer wg.Done()
+				wIo := NewConsoleIO()
+				wIo.OutputToString = true
+				wIo.ScreenWidth = s.io.ScreenWidth
+				wVer := NewVerifier(s.db, s.parser, wIo)
+				wUnif := NewWorkerUnifier(s.unifier, wIo)
+				wPa := NewProofAssistant(s.db, s.parser, wVer, wUnif, wIo)
+				wPa.SetForbidDummyAlloc(true)
+				wPa.InDiffMathboxesFn = s.pa.InDiffMathboxesFn
+				wPa.GetMathboxUserFn = s.pa.GetMathboxUserFn
+				wPa.UserMaxProveFloat = s.pa.UserMaxProveFloat
+				var wp WorkingProof
+
+				for {
+					oi := int(nextOrder.Add(1) - 1)
+					if oi >= len(order) {
+						break
+					}
+					ti := order[oi]
+					stmt := targets[ti]
+					res := &results[ti]
+
+					if !s.parser.ParseCompressedProofFast(stmt, &wp) {
+						res.minRes.needsSerialFallback = true
+						continue
+					}
+					rawPf := UnsquishProof(s.db, wp.ProofString, wIo)
+					if !wVer.VerifyRawProofFast(stmt, rawPf, &wPa.Pip) {
+						wPa.Pip.Proof = wPa.Pip.Proof[:0]
+						res.minRes.needsSerialFallback = true
+						continue
+					}
+					wPa.PipDummyVars = 0
+					wPa.InvalidatePipIndex()
+					_ = wPa.TakeWorkerNeedsFallback()
+					wIo.PrintString.Reset()
+
+					res.minRes = s.minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts)
+					if wPa.TakeWorkerNeedsFallback() {
+						res.minRes.needsSerialFallback = true
+					} else if !res.minRes.needsSerialFallback && res.minRes.changed {
+						res.newProof = slices.Clone(wPa.Pip.Proof)
+						if verbose {
+							res.log = wIo.PrintString.String()
+						}
+					}
+					wPa.Pip.Proof = wPa.Pip.Proof[:0]
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Ordered ascending-StmtId commit with exact sequential-parity re-run guard.
+	anyAxShrunk := false
+	var firstShrunkStmt StmtId
+	axPropagated := true
+	var stmtAxShrunk []byte
+	var shrunkAxP0, shrunkAxP1 uint64
+	anyForbidShrunk := false
+	forbidRebuilt := true
+	shortenedCount := 0
+	totalSavedBytes := 0
+	totalSavedSteps := 0
+
+	for ti, stmt := range targets {
+		res := &results[ti]
+		needRerun := !useOuterParallel || res.minRes.needsSerialFallback
+		if !needRerun && anyAxShrunk {
+			if !axPropagated {
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1)
+				axPropagated = true
+				firstShrunkStmt = 0
+			}
+			if res.minRes.changed && int(stmt) < len(stmtAxShrunk) && stmtAxShrunk[stmt] != 0 {
+				needRerun = true
+			} else if res.minRes.hadAxiomReject {
+				projOk := !s.db.AxiomTrace().UseProj2 || ((res.minRes.rejAxP0&shrunkAxP0)|(res.minRes.rejAxP1&shrunkAxP1)) != 0
+				if projOk {
+					for _, c := range res.minRes.rejAxCands {
+						if c >= 1 && int(c) < len(stmtAxShrunk) && stmtAxShrunk[c] != 0 {
+							needRerun = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !needRerun && anyForbidShrunk && res.minRes.hadForbidReject {
+			needRerun = true
+		}
+
+		if needRerun {
+			if anyAxShrunk && !axPropagated {
+				s.db.PropagateAxiomTraceTracked(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1)
+				axPropagated = true
+				firstShrunkStmt = 0
+			}
+			if anyForbidShrunk && !forbidRebuilt {
+				usesForbid, _ = s.cmds.BuildForbidVector(baseOpts.forbidList)
+				baseOpts.usesForbid = usesForbid
+				forbidRebuilt = true
+			}
+			runSerialTarget(stmt, res)
+		}
+
+		if res.minRes.changed {
+			shortenedCount++
+			savedBytes := 0
+			if res.minRes.origCompReady {
+				savedBytes = res.minRes.origCompLen - res.minRes.finalCompLen
+			}
+			savedSteps := res.minRes.origSteps - res.minRes.finalSteps
+			totalSavedBytes += savedBytes
+			totalSavedSteps += savedSteps
+			if verbose {
+				if res.log != "" {
+					s.io.PrintRaw(res.log)
+				}
+			} else if !brief {
+				if res.minRes.finalCompLen < res.minRes.origCompLen {
+					s.io.Print("Proof of \"%s\" decreased from %d to %d bytes (%d to %d steps).\n",
+						s.stmtLabel(stmt), res.minRes.origCompLen, res.minRes.finalCompLen,
+						res.minRes.origSteps, res.minRes.finalSteps)
+				} else {
+					s.io.Print("Proof of \"%s\" stayed at %d bytes (%d to %d steps).\n",
+						s.stmtLabel(stmt), res.minRes.origCompLen,
+						res.minRes.origSteps, res.minRes.finalSteps)
+				}
+			}
+			if !dryRun {
+				shrunk, sp0, sp1 := s.formatAndSaveCompressedProof(stmt, res.newProof, res.minRes.finalComp, useFastAxiomTrace)
+				if shrunk {
+					anyAxShrunk = true
+					axPropagated = false
+					if len(stmtAxShrunk) == 0 {
+						stmtAxShrunk = make([]byte, int(s.db.NumStatements)+1)
+					}
+					stmtAxShrunk[stmt] = 1
+					shrunkAxP0 |= sp0
+					shrunkAxP1 |= sp1
+					if firstShrunkStmt == 0 || stmt < firstShrunkStmt {
+						firstShrunkStmt = stmt
+					}
+				}
+				if useFastForbid && usesForbid[stmt] != 0 &&
+					!s.db.MatchesLabelList(s.stmtLabel(stmt), baseOpts.forbidList, '*', '?') {
+					stillForbid := false
+					for _, u := range res.newProof {
+						if u >= 1 && u <= s.db.NumStatements && usesForbid[u] != 0 {
+							ut := s.db.Statements[u].Type
+							if ut == StmtA || ut == StmtP {
+								stillForbid = true
+								break
+							}
+						}
+					}
+					if !stillForbid {
+						anyForbidShrunk = true
+						forbidRebuilt = false
+					}
+				}
+			}
+		}
+	}
+
+	if anyAxShrunk && !axPropagated {
+		s.db.PropagateAxiomTrace(firstShrunkStmt)
+	}
+
+	s.io.Print("MINIMIZE_ALL: checked %d theorem(s), shortened %d, saved %d byte(s) (%d step(s)).\n",
+		len(targets), shortenedCount, totalSavedBytes, totalSavedSteps)
+	if dryRun {
+		s.io.Print("Dry run: no proofs were modified.\n")
+	} else if shortenedCount > 0 {
+		s.io.Print("Use WRITE SOURCE ... / REWRAP to write the updated proofs to disk.\n")
+	}
+	if printTime {
+		_, cpuDt := s.io.GetRunTime()
+		s.io.Print("MINIMIZE_ALL run time = %7.2f sec wall, %7.2f sec CPU (%d job(s))\n",
+			time.Since(wallStart).Seconds(), cpuDt, numJobs)
+	}
+}
 func (s *session) handleExpand() {
 	s.pa.ProofChangedFlag = false
 	cur := slices.Clone(s.pa.Pip.Proof)

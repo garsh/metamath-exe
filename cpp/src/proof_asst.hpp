@@ -196,6 +196,16 @@ class ProofAssistant {
     pipIndexValid_ = (pipIdx_ != nullptr);
   }
   void setProveFloatMemo(bool enabled, StmtId stmt);
+  void setForbidDummyAlloc(bool v) noexcept { forbidDummyAlloc_ = v; }
+  void setProveStmtOverride(StmtId s) noexcept { proveStmtOverride_ = s; }
+  StmtId activeProveStmt() const noexcept {
+    return proveStmtOverride_ != 0 ? proveStmtOverride_ : db_.proveStatement;
+  }
+  bool takeWorkerNeedsFallback() noexcept {
+    const bool r = workerNeedsFallback_;
+    workerNeedsFallback_ = false;
+    return r;
+  }
 
   // Read-only speculative check (used by MinimizeWorker threads).
   bool screenCandidate(StmtId repStatemNum, StmtId prvStatemNum, MinimizeHit* outHit = nullptr);
@@ -422,10 +432,12 @@ class ProofAssistant {
   };
   std::deque<PfFrame> pfFrames_;
 
-  // Worker-only isolation fields for parallel screenCandidate.
+  // Worker-only isolation fields for parallel screenCandidate / MINIMIZE_ALL.
   const ProofInProgress* pipView_ = nullptr;
   bool isMinimizeWorker_ = false;
+  bool forbidDummyAlloc_ = false;
   bool workerNeedsFallback_ = false;
+  StmtId proveStmtOverride_ = 0;
 };
 
 // Isolated worker owning quiet ConsoleIO, worker Unifier, and worker ProofAssistant.

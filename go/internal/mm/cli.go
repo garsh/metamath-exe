@@ -451,7 +451,7 @@ func (c *CommandLine) ProcessCommandLine() bool {
 
 	ok := false
 	if !c.ToolsMode {
-		topList := "DBG|HELP|READ|WRITE|PROVE|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|" +
+		topList := "DBG|HELP|READ|WRITE|PROVE|MINIMIZE_ALL|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|" +
 			"SET|FILE|BEEP|EXIT|QUIT|ERASE|VERIFY|MARKUP|MORE|TOOLS|MIDI|<HELP>"
 		if c.PfasMode {
 			topList = "DBG|HELP|WRITE|SHOW|SEARCH|SAVE|SUBMIT|OPEN|CLOSE|" +
@@ -467,7 +467,7 @@ func (c *CommandLine) ProcessCommandLine() bool {
 			if !c.getFullArg(1, "LANGUAGE|PROOF_ASSISTANT|MM-PA|BEEP|EXIT|QUIT|READ|ERASE|"+
 				"OPEN|CLOSE|SHOW|SEARCH|SET|VERIFY|SUBMIT|SYSTEM|PROVE|FILE|WRITE|"+
 				"MARKUP|ASSIGN|REPLACE|MATCH|UNIFY|LET|INITIALIZE|DELETE|IMPROVE|"+
-				"MINIMIZE_WITH|EXPAND|UNDO|REDO|SAVE|DEMO|INVOKE|CLI|EXPLORE|TEX|"+
+				"MINIMIZE_WITH|MINIMIZE_ALL|EXPAND|UNDO|REDO|SAVE|DEMO|INVOKE|CLI|EXPLORE|TEX|"+
 				"LATEX|HTML|COMMENTS|BIBLIOGRAPHY|MORE|TOOLS|MIDI|$|<$>") {
 				return false
 			}
@@ -729,6 +729,37 @@ func (c *CommandLine) ProcessCommandLine() bool {
 				return false
 			}
 			ok = parseSwitches(1, "OVERRIDE|<OVERRIDE>", nil, true)
+		} else if c.CmdMatches("MINIMIZE_ALL") {
+			if !needSource() {
+				return false
+			}
+			if !c.getFullArg(1, "* What statement label match pattern <*>? ") {
+				return false
+			}
+			ok = parseSwitches(1,
+				"WITH|START|END|EXCEPT|ALLOW_NEW_AXIOMS|NO_NEW_AXIOMS_FROM|FORBID|"+
+					"INCLUDE_MATHBOXES|OVERRIDE|DRY_RUN|BRIEF|VERBOSE|TIME|JOBS|<WITH>",
+				func(idx *int) bool {
+					if c.LastArgMatches("WITH") || c.LastArgMatches("EXCEPT") ||
+						c.LastArgMatches("ALLOW_NEW_AXIOMS") || c.LastArgMatches("NO_NEW_AXIOMS_FROM") ||
+						c.LastArgMatches("FORBID") {
+						*idx++
+						return c.getFullArg(*idx, "* What statement label match pattern? ")
+					}
+					if c.LastArgMatches("START") {
+						*idx++
+						return c.getFullArg(*idx, "* What starting statement label? ")
+					}
+					if c.LastArgMatches("END") {
+						*idx++
+						return c.getFullArg(*idx, "* What ending statement label? ")
+					}
+					if c.LastArgMatches("JOBS") {
+						*idx++
+						return c.getFullArg(*idx, "# How many worker threads? ")
+					}
+					return true
+				}, false)
 		} else if c.CmdMatches("MATCH") {
 			if !c.getFullArg(1, "STEP|ALL|<ALL>") {
 				return false

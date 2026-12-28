@@ -429,11 +429,21 @@ struct StmtMatchInfo {
   // Returns true iff assertion cand uses NO restricted axioms absent from target.
   bool candidateAxiomsOk(StmtId cand, std::span<const uint64_t> targetWords,
                          uint64_t targetP0, uint64_t targetP1) const noexcept;
+  // When axiomTrace_.useProj2 is true, writes missing restricted axiom bits
+  // (cand & ~target) into outM0, outM1 and returns true; otherwise returns false.
+  bool candidateMissingAxiomProj2(StmtId cand, uint64_t targetP0, uint64_t targetP1,
+                                  uint64_t& outM0, uint64_t& outM1) const noexcept;
   // Incrementally updates essAxBits (and essRefs / proj2) for a modified $p proof.
-  // Returns true iff any bit changed from 1 -> 0 (shrunk).
-  bool updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io);
+  // Returns true iff any restricted axiom bit (or any bit when !maskValid) went 1 -> 0.
+  bool updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io,
+                               uint64_t* outShrunkP0 = nullptr,
+                               uint64_t* outShrunkP1 = nullptr);
   // Propagates any pending incremental changes forward in topological order.
-  void propagateAxiomTrace(StmtId startStmt = 1);
+  // If outRestrictedShrunk is non-null, marks statements whose restricted axiom bits shrunk.
+  void propagateAxiomTrace(StmtId startStmt = 1,
+                           std::vector<uint8_t>* outRestrictedShrunk = nullptr,
+                           uint64_t* outShrunkP0 = nullptr,
+                           uint64_t* outShrunkP1 = nullptr);
 
   // Bracket-depth helper constants and utilities (mirroring Unifier bracket opcodes 1..10).
   static constexpr uint16_t kDepthUnknown = 0xFFFF;

@@ -439,9 +439,32 @@ type ProofAssistant struct {
 	pfStates     []UnifyState
 	pfFrames     []pfFrame
 
-	// Worker-only isolation flags for parallel ScreenCandidate.
+	// Worker-only isolation flags for parallel ScreenCandidate / MINIMIZE_ALL.
 	isMinimizeWorker    bool
+	forbidDummyAlloc    bool
 	workerNeedsFallback bool
+	proveStmtOverride   StmtId
+}
+
+func (pa *ProofAssistant) SetForbidDummyAlloc(v bool) {
+	pa.forbidDummyAlloc = v
+}
+
+func (pa *ProofAssistant) SetProveStmtOverride(s StmtId) {
+	pa.proveStmtOverride = s
+}
+
+func (pa *ProofAssistant) ActiveProveStmt() StmtId {
+	if pa.proveStmtOverride != 0 {
+		return pa.proveStmtOverride
+	}
+	return pa.db.ProveStatement
+}
+
+func (pa *ProofAssistant) TakeWorkerNeedsFallback() bool {
+	r := pa.workerNeedsFallback
+	pa.workerNeedsFallback = false
+	return r
 }
 
 type pfFrame struct {
@@ -859,7 +882,7 @@ func (pa *ProofAssistant) lacksDummyVarMapping(stmtNum StmtId) bool {
 
 func (pa *ProofAssistant) mapReqVarsToDummyVars(stmtNum StmtId, numVars int) {
 	if TokenId(numVars)+pa.PipDummyVars > pa.db.DummyVars {
-		if pa.isMinimizeWorker {
+		if pa.isMinimizeWorker || pa.forbidDummyAlloc {
 			pa.workerNeedsFallback = true
 			return
 		}
@@ -888,10 +911,15 @@ func (pa *ProofAssistant) mapReqVarsToDummyVars(stmtNum StmtId, numVars int) {
 func (pa *ProofAssistant) applyDummyMap(tokens MathString) {
 	nToks := len(pa.db.MathTokens)
 	vmap := pa.varDummyMap
+	mapSz := len(vmap)
 	mathToks := pa.db.MathTokens
 	for i, sym := range tokens {
 		if sym >= 0 && int(sym) < nToks && mathToks[sym].TokenType == TokVar {
-			tokens[i] = vmap[sym]
+			if int(sym) < mapSz {
+				tokens[i] = vmap[sym]
+			} else {
+				tokens[i] = 0
+			}
 		}
 	}
 }
@@ -922,7 +950,7 @@ func (pa *ProofAssistant) InteractiveMatch(step, maxEssential int) {
 		pa.io.PrintLongLine("Step "+FormatInt(int64(step+1))+"(user):  "+pa.db.CvtMToString(pa.Pip.User[step]), "  ", " ")
 	}
 
-	proveStmt := pa.db.ProveStatement
+	proveStmt := pa.ActiveProveStmt()
 	var matchList, timeoutList []StmtId
 
 	for stmt := StmtId(1); stmt < proveStmt && stmt <= pa.db.NumStatements; stmt++ {
@@ -1119,6 +1147,9 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 	pa.rsScheme = append(pa.rsScheme[:0], replMath...)
 	scheme := pa.rsScheme
 	pa.mapReqVarsToDummyVars(replStatemNum, reqVars)
+	if pa.workerNeedsFallback {
+		return nil
+	}
 	pa.applyDummyMap(scheme)
 
 	if cap(pa.rsHypList) < schReqHyps {
@@ -1832,11 +1863,12 @@ func (pa *ProofAssistant) CheckStmtMatch(statemNum StmtId, step int) byte {
 	userFlag := byte(1)
 
 	if t == StmtE || t == StmtF {
-		if pa.db.ProveStatement < 1 || pa.db.ProveStatement > pa.db.NumStatements {
+		pStmt := pa.ActiveProveStmt()
+		if pStmt < 1 || pStmt > pa.db.NumStatements {
 			return 0
 		}
-		isHyp := pa.db.IsReqHyp(pa.db.ProveStatement, statemNum) ||
-			pa.db.IsOptHyp(pa.db.ProveStatement, statemNum)
+		isHyp := pa.db.IsReqHyp(pStmt, statemNum) ||
+			pa.db.IsOptHyp(pStmt, statemNum)
 		if !isHyp {
 			return 0
 		}
@@ -2150,6 +2182,9 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 		frame.scheme = append(frame.scheme[:0], stmtMath...)
 		scheme := frame.scheme
 		pa.mapReqVarsToDummyVars(stmt, len(stmtReqVars))
+		if pa.workerNeedsFallback {
+			return nil
+		}
 		pa.applyDummyMap(scheme)
 
 		if cap(frame.hypList) < schReqHyps {
@@ -2246,7 +2281,7 @@ func (pa *ProofAssistant) ProveFloating(mString []TokenId, statemNum StmtId, max
 					pa.io.Bug(1870)
 				}
 			}
-			if mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(stmt, pa.db.ProveStatement) {
+			if mathboxFlag && pa.InDiffMathboxesFn != nil && pa.InDiffMathboxesFn(stmt, pa.ActiveProveStmt()) {
 				pa.pfSawMathbox = true
 				mboxUser := ""
 				if pa.GetMathboxUserFn != nil {
@@ -3526,6 +3561,9 @@ func (pa *ProofAssistant) InitStep(step int) {
 	}
 	reqVars := len(pa.db.ReqVarSpan(stmt))
 	pa.mapReqVarsToDummyVars(stmt, reqVars)
+	if pa.workerNeedsFallback {
+		return
+	}
 	pa.applyDummyMap(pa.Pip.Source[step])
 	for hyp := 0; hyp < numHyps; hyp++ {
 		hPos := reqHypPos[hyp]
@@ -3607,6 +3645,9 @@ func (pa *ProofAssistant) AssignKnownSteps(startStep, sbProofLen int) {
 			return
 		}
 		pa.mapReqVarsToDummyVars(stmt, len(pa.db.ReqVarSpan(stmt)))
+		if pa.workerNeedsFallback {
+			return
+		}
 		pa.applyDummyMap(scheme)
 		assertion = append(assertion[:0], pa.db.MathSpan(stmt)...)
 		pa.applyDummyMap(assertion)

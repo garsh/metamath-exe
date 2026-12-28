@@ -832,15 +832,37 @@ func (db *Database) CandidateAxiomsOk(cand StmtId, targetWords []uint64, targetP
 }
 
 // UpdateAxiomTraceForStmt incrementally updates essAxBits (and essRefs/proj2) for a modified $p proof.
-// Returns true iff any axiom bit shrunk (1 -> 0).
+// CandidateMissingAxiomProj2 returns missing restricted axiom proj2 bits (cand & ~target)
+// when AxiomTrace uses 2-word projection.
+func (db *Database) CandidateMissingAxiomProj2(cand StmtId, targetP0, targetP1 uint64) (uint64, uint64, bool) {
+	ax := &db.axiomTrace
+	if !ax.Ready || ax.MaskAllZero || !ax.UseProj2 || cand < 1 || cand > db.NumStatements {
+		return 0, 0, false
+	}
+	ai := ax.StmtToAssertIdx[cand]
+	if ai < 0 {
+		return 0, 0, false
+	}
+	base := int(ai) * 2
+	return ax.Proj2[base] &^ targetP0, ax.Proj2[base+1] &^ targetP1, true
+}
+
+// Returns true iff any restricted axiom bit (or any bit when !MaskValid) shrunk (1 -> 0).
 func (db *Database) UpdateAxiomTraceForStmt(stmt StmtId, rawProof []StmtId, ioCtx *ConsoleIO) bool {
+	shrunk, _, _ := db.UpdateAxiomTraceForStmtRestricted(stmt, rawProof, ioCtx)
+	return shrunk
+}
+
+// UpdateAxiomTraceForStmtRestricted updates essAxBits/essRefs/proj2 for a modified $p proof
+// and reports whether any restricted axiom bit shrunk along with the shrunk proj2 bit masks.
+func (db *Database) UpdateAxiomTraceForStmtRestricted(stmt StmtId, rawProof []StmtId, ioCtx *ConsoleIO) (bool, uint64, uint64) {
 	ax := &db.axiomTrace
 	if !ax.Ready || stmt < 1 || stmt > db.NumStatements || db.Statements[stmt].Type != StmtP {
-		return false
+		return false, 0, 0
 	}
 	ai := ax.StmtToAssertIdx[stmt]
 	if ai < 0 {
-		return false
+		return false, 0, 0
 	}
 	aw := ax.AxWords
 	newBits := make([]uint64, aw)
@@ -868,12 +890,18 @@ func (db *Database) UpdateAxiomTraceForStmt(stmt StmtId, rawProof []StmtId, ioCt
 	}
 	dst := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
 	changed := false
-	shrunk := false
+	anyShrunk := false
+	restrictedShrunk := false
+	var shrunkP0, shrunkP1 uint64
 	for w := 0; w < aw; w++ {
 		if dst[w] != newBits[w] {
 			changed = true
-			if dst[w]&^newBits[w] != 0 {
-				shrunk = true
+			dropped := dst[w] &^ newBits[w]
+			if dropped != 0 {
+				anyShrunk = true
+				if ax.MaskValid && !ax.MaskAllZero && !ax.UseProj2 && (dropped&ax.RestrictedMask[w]) != 0 {
+					restrictedShrunk = true
+				}
 			}
 			dst[w] = newBits[w]
 		}
@@ -882,6 +910,8 @@ func (db *Database) UpdateAxiomTraceForStmt(stmt StmtId, rawProof []StmtId, ioCt
 	if changed {
 		ax.NeedsPropagate = true
 		if ax.MaskValid && ax.UseProj2 {
+			base := int(ai) * 2
+			oldP0, oldP1 := ax.Proj2[base], ax.Proj2[base+1]
 			var p0, p1 uint64
 			for pi, b := range ax.ProjBits {
 				if (dst[b>>6]>>(b&63))&1 != 0 {
@@ -892,15 +922,34 @@ func (db *Database) UpdateAxiomTraceForStmt(stmt StmtId, rawProof []StmtId, ioCt
 					}
 				}
 			}
-			ax.Proj2[int(ai)*2] = p0
-			ax.Proj2[int(ai)*2+1] = p1
+			ax.Proj2[base] = p0
+			ax.Proj2[base+1] = p1
+			sp0 := oldP0 &^ p0
+			sp1 := oldP1 &^ p1
+			if (sp0 | sp1) != 0 {
+				restrictedShrunk = true
+				shrunkP0 = sp0
+				shrunkP1 = sp1
+			}
 		}
 	}
-	return shrunk
+	if !ax.MaskValid {
+		return anyShrunk, 0, 0
+	}
+	if ax.MaskAllZero {
+		return false, 0, 0
+	}
+	return restrictedShrunk, shrunkP0, shrunkP1
 }
 
 // PropagateAxiomTrace propagates pending incremental axiom-bit changes forward in topological order.
 func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
+	db.PropagateAxiomTraceTracked(startStmt, nil, nil, nil)
+}
+
+// PropagateAxiomTraceTracked propagates pending incremental axiom-bit changes forward in
+// topological order and optionally marks statements whose restricted axiom bits shrunk.
+func (db *Database) PropagateAxiomTraceTracked(startStmt StmtId, outRestrictedShrunk *[]byte, outShrunkP0, outShrunkP1 *uint64) {
 	ax := &db.axiomTrace
 	if !ax.Ready || !ax.NeedsPropagate {
 		return
@@ -909,6 +958,17 @@ func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
 		startStmt = 1
 	}
 	aw := ax.AxWords
+	trackShrunk := outRestrictedShrunk != nil && ax.MaskValid && !ax.MaskAllZero
+	var tmpBits []uint64
+	if trackShrunk {
+		needLen := int(db.NumStatements) + 1
+		if len(*outRestrictedShrunk) < needLen {
+			grown := make([]byte, needLen)
+			copy(grown, *outRestrictedShrunk)
+			*outRestrictedShrunk = grown
+		}
+		tmpBits = make([]uint64, aw)
+	}
 	for s := startStmt; s <= db.NumStatements; s++ {
 		if db.Statements[s].Type != StmtP {
 			continue
@@ -918,30 +978,81 @@ func (db *Database) PropagateAxiomTrace(startStmt StmtId) {
 			continue
 		}
 		dst := ax.EssAxBits[int(ai)*aw : (int(ai)+1)*aw]
-		clear(dst)
-		for _, u := range ax.EssRefs[ai] {
-			uai := ax.StmtToAssertIdx[u]
-			if uai < 0 {
-				continue
+		if trackShrunk {
+			clear(tmpBits)
+			for _, u := range ax.EssRefs[ai] {
+				uai := ax.StmtToAssertIdx[u]
+				if uai < 0 {
+					continue
+				}
+				src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+				for w := 0; w < aw; w++ {
+					tmpBits[w] |= src[w]
+				}
 			}
-			src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+			stmtShrunk := false
 			for w := 0; w < aw; w++ {
-				dst[w] |= src[w]
+				if !ax.UseProj2 && ((dst[w]&^tmpBits[w])&ax.RestrictedMask[w]) != 0 {
+					stmtShrunk = true
+				}
+				dst[w] = tmpBits[w]
 			}
-		}
-		if ax.MaskValid && ax.UseProj2 {
-			var p0, p1 uint64
-			for pi, b := range ax.ProjBits {
-				if (dst[b>>6]>>(b&63))&1 != 0 {
-					if pi < 64 {
-						p0 |= uint64(1) << uint(pi)
-					} else {
-						p1 |= uint64(1) << uint(pi-64)
+			if ax.UseProj2 {
+				base := int(ai) * 2
+				oldP0, oldP1 := ax.Proj2[base], ax.Proj2[base+1]
+				var p0, p1 uint64
+				for pi, b := range ax.ProjBits {
+					if (dst[b>>6]>>(b&63))&1 != 0 {
+						if pi < 64 {
+							p0 |= uint64(1) << uint(pi)
+						} else {
+							p1 |= uint64(1) << uint(pi-64)
+						}
+					}
+				}
+				ax.Proj2[base] = p0
+				ax.Proj2[base+1] = p1
+				sp0 := oldP0 &^ p0
+				sp1 := oldP1 &^ p1
+				if (sp0 | sp1) != 0 {
+					stmtShrunk = true
+					if outShrunkP0 != nil {
+						*outShrunkP0 |= sp0
+					}
+					if outShrunkP1 != nil {
+						*outShrunkP1 |= sp1
 					}
 				}
 			}
-			ax.Proj2[int(ai)*2] = p0
-			ax.Proj2[int(ai)*2+1] = p1
+			if stmtShrunk {
+				(*outRestrictedShrunk)[s] = 1
+			}
+		} else {
+			clear(dst)
+			for _, u := range ax.EssRefs[ai] {
+				uai := ax.StmtToAssertIdx[u]
+				if uai < 0 {
+					continue
+				}
+				src := ax.EssAxBits[int(uai)*aw : (int(uai)+1)*aw]
+				for w := 0; w < aw; w++ {
+					dst[w] |= src[w]
+				}
+			}
+			if ax.MaskValid && ax.UseProj2 {
+				var p0, p1 uint64
+				for pi, b := range ax.ProjBits {
+					if (dst[b>>6]>>(b&63))&1 != 0 {
+						if pi < 64 {
+							p0 |= uint64(1) << uint(pi)
+						} else {
+							p1 |= uint64(1) << uint(pi-64)
+						}
+					}
+				}
+				ax.Proj2[int(ai)*2] = p0
+				ax.Proj2[int(ai)*2+1] = p1
+			}
 		}
 	}
 	ax.NeedsPropagate = false

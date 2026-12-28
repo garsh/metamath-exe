@@ -2039,6 +2039,25 @@ void help3(ConsoleIO& io, std::string_view helpCmd) {
     H(io, "\n");
     return;
   }
+  if (helpCmd == "HELP MINIMIZE_ALL") {
+    H(io, "Syntax:  MINIMIZE_ALL <target-label-match> [/ WITH <cand-label-match>]\n");
+    H(io, "            [/ START <label>] [/ END <label>] [/ EXCEPT <label-match>]\n");
+    H(io, "            [/ ALLOW_NEW_AXIOMS <label-match>]\n");
+    H(io, "            [/ NO_NEW_AXIOMS_FROM <label-match>] [/ FORBID <label-match>]\n");
+    H(io, "            [/ INCLUDE_MATHBOXES] [/ OVERRIDE] [/ DRY_RUN] [/ BRIEF]\n");
+    H(io, "            [/ VERBOSE] [/ TIME] [/ JOBS <n>]\n");
+    H(io, "\n");
+    H(io, "Minimizes all matching $p statements in the database using earlier\n");
+    H(io, "assertions matching / WITH (default \"*\").  By default, no new axioms\n");
+    H(io, "are allowed (matching MINIMIZE_WITH).  For set.mm, the standard call is:\n");
+    H(io, "    MINIMIZE_ALL * / ALLOW_NEW_AXIOMS * / NO_NEW_AXIOMS_FROM ax-*\n");
+    H(io, "\n");
+    H(io, "Proofs that become shorter are saved internally in compressed format\n");
+    H(io, "unless / DRY_RUN is specified.  Use WRITE SOURCE ... / REWRAP to write\n");
+    H(io, "changes to disk.  Runs in parallel across / JOBS <n> threads (default:\n");
+    H(io, "hardware concurrency) with exact sequential-parity guarantees.\n");
+    return;
+  }
   if (helpCmd == "HELP REPLACE") {
     H(io, "Syntax:  REPLACE <step> <label> [/ OVERRIDE]\n");
     H(io, "Syntax:  REPLACE FIRST <label> [/ OVERRIDE]\n");

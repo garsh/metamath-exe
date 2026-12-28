@@ -256,7 +256,25 @@ bool Database::candidateAxiomsOk(StmtId cand, std::span<const uint64_t> targetWo
   return true;
 }
 
-bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io) {
+bool Database::candidateMissingAxiomProj2(StmtId cand, uint64_t targetP0, uint64_t targetP1,
+                                          uint64_t& outM0, uint64_t& outM1) const noexcept {
+  outM0 = 0;
+  outM1 = 0;
+  const auto& ax = axiomTrace_;
+  if (!ax.ready || ax.maskAllZero || !ax.useProj2) return false;
+  if (cand < 1 || cand > numStatements) return false;
+  const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(cand)];
+  if (ai < 0) return false;
+  const std::size_t base = static_cast<std::size_t>(ai) * 2;
+  outM0 = ax.proj2[base] & ~targetP0;
+  outM1 = ax.proj2[base + 1] & ~targetP1;
+  return true;
+}
+
+bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawProof, ConsoleIO& io,
+                                       uint64_t* outShrunkP0, uint64_t* outShrunkP1) {
+  if (outShrunkP0) *outShrunkP0 = 0;
+  if (outShrunkP1) *outShrunkP1 = 0;
   auto& ax = axiomTrace_;
   if (!ax.ready || stmt < 1 || stmt > numStatements) return false;
   if (statements[static_cast<std::size_t>(stmt)].type != kStmtP) return false;
@@ -283,11 +301,19 @@ bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawP
 
   uint64_t* dst = ax.essAxBits.data() + static_cast<std::size_t>(ai) * ax.axWords;
   bool changed = false;
-  bool shrunk = false;
+  bool anyShrunk = false;
+  bool restrictedShrunk = false;
   for (std::size_t w = 0; w < ax.axWords; ++w) {
     if (dst[w] != newBits[w]) {
       changed = true;
-      if ((dst[w] & ~newBits[w]) != 0) shrunk = true;
+      const uint64_t dropped = dst[w] & ~newBits[w];
+      if (dropped != 0) {
+        anyShrunk = true;
+        if (ax.maskValid && !ax.maskAllZero && !ax.useProj2 &&
+            (dropped & ax.restrictedMask[w]) != 0) {
+          restrictedShrunk = true;
+        }
+      }
       dst[w] = newBits[w];
     }
   }
@@ -295,6 +321,9 @@ bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawP
   if (changed) {
     ax.needsPropagate = true;
     if (ax.maskValid && ax.useProj2) {
+      const std::size_t base = static_cast<std::size_t>(ai) * 2;
+      const uint64_t oldP0 = ax.proj2[base];
+      const uint64_t oldP1 = ax.proj2[base + 1];
       uint64_t p0 = 0, p1 = 0;
       for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
         const uint16_t b = ax.projBits[pi];
@@ -303,41 +332,103 @@ bool Database::updateAxiomTraceForStmt(StmtId stmt, std::span<const StmtId> rawP
           else p1 |= (uint64_t{1} << (pi - 64));
         }
       }
-      ax.proj2[static_cast<std::size_t>(ai) * 2] = p0;
-      ax.proj2[static_cast<std::size_t>(ai) * 2 + 1] = p1;
+      ax.proj2[base] = p0;
+      ax.proj2[base + 1] = p1;
+      const uint64_t sp0 = oldP0 & ~p0;
+      const uint64_t sp1 = oldP1 & ~p1;
+      if ((sp0 | sp1) != 0) {
+        restrictedShrunk = true;
+        if (outShrunkP0) *outShrunkP0 = sp0;
+        if (outShrunkP1) *outShrunkP1 = sp1;
+      }
     }
   }
-  return shrunk;
+  if (!ax.maskValid) return anyShrunk;
+  if (ax.maskAllZero) return false;
+  return restrictedShrunk;
 }
 
-void Database::propagateAxiomTrace(StmtId startStmt) {
+void Database::propagateAxiomTrace(StmtId startStmt,
+                                   std::vector<uint8_t>* outRestrictedShrunk,
+                                   uint64_t* outShrunkP0,
+                                   uint64_t* outShrunkP1) {
   auto& ax = axiomTrace_;
   if (!ax.ready || !ax.needsPropagate) return;
   if (startStmt < 1) startStmt = 1;
   const std::size_t aw = ax.axWords;
+  std::vector<uint64_t> tmpBits;
+  const bool trackShrunk = outRestrictedShrunk != nullptr && ax.maskValid && !ax.maskAllZero;
+  if (trackShrunk) {
+    if (outRestrictedShrunk->size() <= static_cast<std::size_t>(numStatements)) {
+      outRestrictedShrunk->resize(static_cast<std::size_t>(numStatements) + 1, 0);
+    }
+    tmpBits.resize(aw);
+  }
   for (StmtId s = startStmt; s <= numStatements; ++s) {
     if (statements[static_cast<std::size_t>(s)].type != kStmtP) continue;
     const int32_t ai = ax.stmtToAssertIdx[static_cast<std::size_t>(s)];
     if (ai < 0) continue;
     uint64_t* dst = ax.essAxBits.data() + static_cast<std::size_t>(ai) * aw;
-    std::fill(dst, dst + aw, 0ULL);
-    for (StmtId u : ax.essRefs[static_cast<std::size_t>(ai)]) {
-      const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
-      if (uai < 0) continue;
-      const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * aw;
-      for (std::size_t w = 0; w < aw; ++w) dst[w] |= src[w];
-    }
-    if (ax.maskValid && ax.useProj2) {
-      uint64_t p0 = 0, p1 = 0;
-      for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
-        const uint16_t b = ax.projBits[pi];
-        if ((dst[b >> 6] >> (b & 63)) & 1ULL) {
-          if (pi < 64) p0 |= (uint64_t{1} << pi);
-          else p1 |= (uint64_t{1} << (pi - 64));
+    if (trackShrunk) {
+      std::fill(tmpBits.begin(), tmpBits.end(), 0ULL);
+      for (StmtId u : ax.essRefs[static_cast<std::size_t>(ai)]) {
+        const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
+        if (uai < 0) continue;
+        const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * aw;
+        for (std::size_t w = 0; w < aw; ++w) tmpBits[w] |= src[w];
+      }
+      bool stmtShrunk = false;
+      for (std::size_t w = 0; w < aw; ++w) {
+        if (!ax.useProj2 && ((dst[w] & ~tmpBits[w]) & ax.restrictedMask[w]) != 0) {
+          stmtShrunk = true;
+        }
+        dst[w] = tmpBits[w];
+      }
+      if (ax.useProj2) {
+        const std::size_t base = static_cast<std::size_t>(ai) * 2;
+        const uint64_t oldP0 = ax.proj2[base];
+        const uint64_t oldP1 = ax.proj2[base + 1];
+        uint64_t p0 = 0, p1 = 0;
+        for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
+          const uint16_t b = ax.projBits[pi];
+          if ((dst[b >> 6] >> (b & 63)) & 1ULL) {
+            if (pi < 64) p0 |= (uint64_t{1} << pi);
+            else p1 |= (uint64_t{1} << (pi - 64));
+          }
+        }
+        ax.proj2[base] = p0;
+        ax.proj2[base + 1] = p1;
+        const uint64_t sp0 = oldP0 & ~p0;
+        const uint64_t sp1 = oldP1 & ~p1;
+        if ((sp0 | sp1) != 0) {
+          stmtShrunk = true;
+          if (outShrunkP0) *outShrunkP0 |= sp0;
+          if (outShrunkP1) *outShrunkP1 |= sp1;
         }
       }
-      ax.proj2[static_cast<std::size_t>(ai) * 2] = p0;
-      ax.proj2[static_cast<std::size_t>(ai) * 2 + 1] = p1;
+      if (stmtShrunk) {
+        (*outRestrictedShrunk)[static_cast<std::size_t>(s)] = 1;
+      }
+    } else {
+      std::fill(dst, dst + aw, 0ULL);
+      for (StmtId u : ax.essRefs[static_cast<std::size_t>(ai)]) {
+        const int32_t uai = ax.stmtToAssertIdx[static_cast<std::size_t>(u)];
+        if (uai < 0) continue;
+        const uint64_t* src = ax.essAxBits.data() + static_cast<std::size_t>(uai) * aw;
+        for (std::size_t w = 0; w < aw; ++w) dst[w] |= src[w];
+      }
+      if (ax.maskValid && ax.useProj2) {
+        uint64_t p0 = 0, p1 = 0;
+        for (std::size_t pi = 0; pi < ax.projBits.size(); ++pi) {
+          const uint16_t b = ax.projBits[pi];
+          if ((dst[b >> 6] >> (b & 63)) & 1ULL) {
+            if (pi < 64) p0 |= (uint64_t{1} << pi);
+            else p1 |= (uint64_t{1} << (pi - 64));
+          }
+        }
+        ax.proj2[static_cast<std::size_t>(ai) * 2] = p0;
+        ax.proj2[static_cast<std::size_t>(ai) * 2 + 1] = p1;
+      }
     }
   }
   ax.needsPropagate = false;

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -396,6 +397,11 @@ class Session {
 
       if (cli_.cmdMatches("PROVE")) {
         handleProve(proofSavedFlag);
+        continue;
+      }
+
+      if (cli_.cmdMatches("MINIMIZE_ALL")) {
+        handleMinimizeAll();
         continue;
       }
 
@@ -2262,40 +2268,134 @@ class Session {
     if (pa_.proofChangedFlag) showNewProofUnknown();
   }
 
-  void handleMinimizeWith() {
-    const bool printTime = cli_.switchPos("TIME") != 0;
-    double dt = 0.0;
-    if (printTime) io_.getRunTime(dt);
+  bool formatAndSaveCompressedProof(StmtId outStmt, const ProofString& pf,
+                                    const std::string& compProof, bool updateAxTrace,
+                                    uint64_t* outShrunkP0 = nullptr,
+                                    uint64_t* outShrunkP1 = nullptr) {
+    if (outShrunkP0) *outShrunkP0 = 0;
+    if (outShrunkP1) *outShrunkP1 = 0;
+    const long indent = 2 + db_.getSourceIndentation(outStmt);
+    if (!io_.printString.empty()) io_.bug(1114);
+    io_.printString.clear();
+    io_.outputToString = true;
+    const std::string pad(static_cast<std::size_t>(indent), ' ');
+    io_.printLongLine(pad + compProof + " $.", pad, "& ");
 
+    if (std::find(pf.begin(), pf.end(), kProofUnknown) == pf.end()) {
+      const std::string contrib = db_.getContrib(outStmt, kGcContributor, io_);
+      if (contrib.empty()) {
+        std::string d1, d2;
+        db_.getProofDate(outStmt, d1, d2);
+        std::string revDate;
+        if (!d2.empty()) {
+          revDate = d1;
+          d1 = d2;
+        }
+        if (d1.empty()) d1 = currentDate();
+        std::string tag = "\n" + std::string(static_cast<std::size_t>(indent + 1), ' ') +
+                          "(Contributed by " + db_.contributorName + ", " + d1 + ".) ";
+        if (!revDate.empty()) {
+          tag += "\n" + std::string(static_cast<std::size_t>(indent + 1), ' ') +
+                 "(Revised by " + std::string(kDefaultContributor) + ", " + revDate + ".) ";
+        }
+        StatementMeta& meta = db_.stmtMeta[static_cast<std::size_t>(outStmt)];
+        std::string labelSec(meta.labelSection.view(db_.sourceBuf));
+        const std::size_t endCmt = labelSec.rfind("$)");
+        if (endCmt != std::string::npos) {
+          labelSec.insert(endCmt, tag);
+          meta.labelSection.setOwned(std::move(labelSec));
+          (void)db_.getContrib(outStmt, kGcResetStmt, io_);
+        }
+      }
+    }
+
+    db_.sourceChanged = true;
+    std::string saved = "\n" + io_.printString;
+    io_.printString.clear();
+    io_.outputToString = false;
+    if (!endsWith(saved, " $.\n")) io_.bug(1128);
+    saved.resize(saved.size() - 3);
+    db_.stmtMeta[static_cast<std::size_t>(outStmt)].proofSection.setOwned(std::move(saved));
+    db_.invalidateUsageIndex();
+    if (updateAxTrace && db_.axiomTraceIndex().ready) {
+      return db_.updateAxiomTraceForStmt(outStmt, pf, io_, outShrunkP0, outShrunkP1);
+    }
+    return false;
+  }
+
+  struct MinimizeOptions {
+    std::string candPattern;
+    std::string exceptList;
+    std::string allowList;
+    std::string noNewList;
+    std::string forbidList;
+    bool verbose = false;
+    bool mayGrow = false;
+    bool mathboxFlag = false;
+    bool overrideFlag = false;
+    bool matchAll = false;
+    bool hasWild = false;
+    bool emitHeader = true;
+    bool allowInnerParallel = true;
+    std::size_t maxInnerWorkers = 0;  // 0 = hardware_concurrency
+    bool isOuterWorker = false;
+    bool useFastAxiomTrace = false;
+    bool useFastForbid = false;
+    const std::vector<uint8_t>* usesForbid = nullptr;
+  };
+
+  struct MinimizeResult {
+    bool changed = false;
+    bool origCompReady = false;
+    long origCompLen = 0;
+    long finalCompLen = 0;
+    long origSteps = 0;
+    long finalSteps = 0;
+    std::string finalComp;
     int prntStatus = 0;
-    const bool verbose = cli_.switchPos("VERBOSE") != 0;
-    const bool mayGrow = cli_.switchPos("MAY_GROW") != 0;
-    const long exceptPos = cli_.switchPos("EXCEPT");
-    const long allowPos = cli_.switchPos("ALLOW_NEW_AXIOMS");
-    const std::string allowList =
-        allowPos ? cli_.fullArg[static_cast<std::size_t>(allowPos + 1)] : std::string();
-    const long noNewPos = cli_.switchPos("NO_NEW_AXIOMS_FROM");
-    const std::string noNewList =
-        noNewPos ? cli_.fullArg[static_cast<std::size_t>(noNewPos + 1)] : std::string();
-    const long forbidPos = cli_.switchPos("FORBID");
-    const std::string forbidList =
-        forbidPos ? cli_.fullArg[static_cast<std::size_t>(forbidPos + 1)] : std::string();
-    const bool mathboxFlag = cli_.switchPos("INCLUDE_MATHBOXES") != 0;
-    const bool overrideFlag = (cli_.switchPos("OVERRIDE") != 0) || !db_.globalDiscouragement;
-    const bool hasWild = cli_.fullArg[1].find_first_of("*?~%,") != std::string::npos;
-    const bool matchAll = cli_.fullArg[1] == "*";
+    bool hadAxiomReject = false;
+    bool hadForbidReject = false;
+    bool needsSerialFallback = false;
+    uint64_t rejAxP0 = 0;
+    uint64_t rejAxP1 = 0;
+    std::vector<StmtId> rejAxCands;
+  };
 
-    pa_.proofChangedFlag = false;
-    tex_.assignMathboxInfo();
-    const StmtId proveStmt = db_.proveStatement;
+  void minimizeSingleTheorem(ProofAssistant& pa, Verifier& ver, Unifier& unif, ConsoleIO& io,
+                             StmtId proveStmt, const MinimizeOptions& opts, MinimizeResult& out) {
+    out = MinimizeResult{};
+    int prntStatus = 0;
+    const bool verbose = opts.verbose;
+    const bool mayGrow = opts.mayGrow;
+    const std::string& allowList = opts.allowList;
+    const std::string& noNewList = opts.noNewList;
+    const std::string& forbidList = opts.forbidList;
+    const std::string& exceptList = opts.exceptList;
+    const std::string& candPattern = opts.candPattern;
+    const bool mathboxFlag = opts.mathboxFlag;
+    const bool overrideFlag = opts.overrideFlag;
+    const bool hasWild = opts.hasWild;
+    const bool matchAll = opts.matchAll;
+
+    const StmtId prevOverride = pa.activeProveStmt();
+    pa.setProveStmtOverride(proveStmt);
+    struct OverrideGuard {
+      ProofAssistant& pa;
+      StmtId prev;
+      ~OverrideGuard() { pa.setProveStmtOverride(prev); }
+    } overrideGuard{pa, prevOverride};
+
+    pa.proofChangedFlag = false;
+    if (!opts.isOuterWorker) tex_.assignMathboxInfo();
     StmtId thisMathboxStart = tex_.mathboxStmt;
     if (proveStmt > tex_.mathboxStmt) {
       const long mbNum = tex_.getMathboxNum(proveStmt);
-      if (mbNum <= 0) io_.bug(1116);
+      if (mbNum <= 0) io.bug(1116);
       thisMathboxStart = tex_.mathboxStart[static_cast<std::size_t>(mbNum - 1)];
     }
 
-    const ProofInProgress saveOrig = pa_.pip;
+    const ProofInProgress saveOrig = pa.pip;
+    out.origSteps = static_cast<long>(saveOrig.proof.size());
     std::shared_ptr<const PipIndex> origPipIdx;
     ProofInProgress save1stPass;
     bool origCompReady = false;
@@ -2308,7 +2408,7 @@ class Session {
     long forwardLen = 0;
     auto ensureOrigComp = [&]() {
       if (origCompReady) return;
-      origComp = compressProof(db_, squishProof(db_, saveOrig.proof, io_), proveStmt, false, io_);
+      origComp = compressProof(db_, squishProof(db_, saveOrig.proof, io), proveStmt, false, io);
       origCompLen = static_cast<long>(origComp.size());
       oldCompLen = origCompLen;
       curComp = origComp;
@@ -2318,29 +2418,29 @@ class Session {
     std::vector<uint8_t> traceTrialFlags;
     std::vector<StmtId> dummyUnproved;
 
-    const bool saveOrigHasUnknown =
-        std::find(saveOrig.proof.begin(), saveOrig.proof.end(), kProofUnknown) !=
-        saveOrig.proof.end();
-    const bool useFastAxiomTrace =
-        !db_.hasDuplicateLabels && !saveOrigHasUnknown && cmds_.ensureAxiomTraceIndex();
+    const bool useFastAxiomTrace = opts.useFastAxiomTrace;
     std::vector<uint64_t> targetAxWords;
     uint64_t targetAxP0 = 0, targetAxP1 = 0;
     if (useFastAxiomTrace) {
-      db_.prepareAxiomMask(allowList, noNewList);
-      db_.computeProofAxiomBits(saveOrig.proof, targetAxWords, targetAxP0, targetAxP1, io_);
+      db_.computeProofAxiomBits(saveOrig.proof, targetAxWords, targetAxP0, targetAxP1, io);
     }
-    std::vector<uint8_t> usesForbid;
-    const bool useFastForbid =
-        !forbidList.empty() && !db_.hasDuplicateLabels &&
-        cmds_.buildForbidVector(forbidList, usesForbid);
+    const bool useFastForbid = opts.useFastForbid && opts.usesForbid != nullptr;
+    static const std::vector<uint8_t> kEmptyForbid;
+    const std::vector<uint8_t>& usesForbid = useFastForbid ? *opts.usesForbid : kEmptyForbid;
+    if (opts.isOuterWorker && (!useFastAxiomTrace || (!forbidList.empty() && !useFastForbid))) {
+      out.needsSerialFallback = true;
+      return;
+    }
 
-    pa_.setProveFloatMemo(true, proveStmt);
+    pa.setProveFloatMemo(true, proveStmt);
     struct MemoGuard {
       ProofAssistant& pa;
       ~MemoGuard() { pa.setProveFloatMemo(false, 0); }
-    } memoGuard{pa_};
+    } memoGuard{pa};
 
-    io_.print("Bytes refer to compressed proof size, steps to uncompressed length.\n");
+    if (opts.emitHeader) {
+      io.print("Bytes refer to compressed proof size, steps to uncompressed length.\n");
+    }
 
     auto verifyTrialDisjoint = [&](const std::string& compProof) -> bool {
       SectionSlice saved = db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection;
@@ -2363,50 +2463,68 @@ class Session {
     for (int pass = 1; pass <= 2; ++pass) {
       bool forwFlag = true;
       if (pass == 1) {
-        if (hasWild) io_.print("Scanning forward through statements...\n");
+        if (hasWild) io.print("Scanning forward through statements...\n");
         forwFlag = true;
       } else {
-        if (mayGrow || !pa_.proofChangedFlag || !hasWild) break;
-        io_.print("Scanning backward through statements...\n");
+        if (mayGrow || !pa.proofChangedFlag || !hasWild) break;
+        io.print("Scanning backward through statements...\n");
         forwFlag = false;
-        save1stPass = pa_.pip;
-        forwardLen = static_cast<long>(pa_.pip.proof.size());
+        save1stPass = pa.pip;
+        forwardLen = static_cast<long>(pa.pip.proof.size());
         forwardCompLen = oldCompLen;
         forwardComp = curComp;
         curComp = origComp;
-        pa_.pip = saveOrig;
+        pa.pip = saveOrig;
         if (origPipIdx) {
-          pa_.restorePipIndexSnapshot(origPipIdx);
+          pa.restorePipIndexSnapshot(origPipIdx);
         } else {
-          pa_.invalidatePipIndex();
+          pa.invalidatePipIndex();
         }
       }
 
-      ProofInProgress saveRevert = pa_.pip;
+      ProofInProgress saveRevert = pa.pip;
       std::shared_ptr<const PipIndex> saveRevertPipIdx;
       oldCompLen = origCompLen;
 
       const unsigned int hw = std::thread::hardware_concurrency();
-      const std::size_t numWorkers = hw > 0 ? static_cast<std::size_t>(hw) : 1;
+      const std::size_t defaultWorkers = hw > 0 ? static_cast<std::size_t>(hw) : 1;
+      const std::size_t numWorkers =
+          opts.maxInnerWorkers > 0 ? opts.maxInnerWorkers : defaultWorkers;
       const bool useParallel =
-          hasWild && !mayGrow && numWorkers > 1 && pa_.pip.proof.size() >= 64;
+          opts.allowInnerParallel && hasWild && !mayGrow &&
+          numWorkers > 1 && pa.pip.proof.size() >= 64;
 
-      auto isEligible = [&](StmtId k, char& outType) -> bool {
+      auto passesNonAxFilters = [&](StmtId k) -> bool {
         if (!mathboxFlag && k >= tex_.mathboxStmt && k < thisMathboxStart) return false;
         const char t = db_.statements[static_cast<std::size_t>(k)].type;
         if (t != kStmtP && t != kStmtA) return false;
         const std::string& kLbl = stmtLabel(k);
-        if (!matchAll && !db_.matchesLabelList(kLbl, cli_.fullArg[1])) return false;
-        if (exceptPos &&
-            db_.matchesLabelList(kLbl, cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)])) {
-          return false;
-        }
+        if (!matchAll && !db_.matchesLabelList(kLbl, candPattern)) return false;
+        if (!exceptList.empty() && db_.matchesLabelList(kLbl, exceptList)) return false;
         if (!forbidList.empty() && db_.matchesLabelList(kLbl, forbidList)) return false;
-        if (useFastForbid && t == kStmtP && usesForbid[static_cast<std::size_t>(k)]) return false;
-        if (useFastAxiomTrace && !db_.candidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1)) {
+        if (!overrideFlag && db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) return false;
+        return true;
+      };
+
+      auto isEligible = [&](StmtId k, char& outType) -> bool {
+        if (!passesNonAxFilters(k)) return false;
+        const char t = db_.statements[static_cast<std::size_t>(k)].type;
+        if (useFastForbid && t == kStmtP && usesForbid[static_cast<std::size_t>(k)]) {
+          out.hadForbidReject = true;
           return false;
         }
-        if (!overrideFlag && db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) return false;
+        if (useFastAxiomTrace && !db_.candidateAxiomsOk(k, targetAxWords, targetAxP0, targetAxP1)) {
+          out.hadAxiomReject = true;
+          if (opts.isOuterWorker) {
+            out.rejAxCands.push_back(k);
+            uint64_t m0 = 0, m1 = 0;
+            if (db_.candidateMissingAxiomProj2(k, targetAxP0, targetAxP1, m0, m1)) {
+              out.rejAxP0 |= m0;
+              out.rejAxP1 |= m1;
+            }
+          }
+          return false;
+        }
         outType = t;
         return true;
       };
@@ -2420,7 +2538,7 @@ class Session {
 
       const bool exactLabelList =
           !db_.hasDuplicateLabels &&
-          cli_.fullArg[1].find_first_of("*?~%") == std::string::npos;
+          candPattern.find_first_of("*?~%") == std::string::npos;
 
       // Pre-collect eligible candidates for the pass when running in parallel or exact-label mode.
       std::vector<StmtId> eligible;
@@ -2542,10 +2660,10 @@ class Session {
 
       std::unique_ptr<MinPool> pool;
       if (exactLabelList) {
-        const long nEntries = numEntries(cli_.fullArg[1]);
+        const long nEntries = numEntries(candPattern);
         eligible.reserve(static_cast<std::size_t>(nEntries));
         for (long ei = 1; ei <= nEntries; ++ei) {
-          const std::string_view name = entryView(ei, cli_.fullArg[1]);
+          const std::string_view name = entryView(ei, candPattern);
           const StmtId sk = db_.lookupLabel(name);
           if (sk < 1 || sk >= proveStmt) continue;
           char tmpT = 0;
@@ -2569,13 +2687,13 @@ class Session {
       std::vector<uint32_t> candActiveBuckets;
       std::vector<uint16_t> candDepthBuf;
       std::vector<int32_t> candUidMaxSl;
-      const auto& bcRef = unifier_.bracketClassRef();
+      const auto& bcRef = unif.bracketClassRef();
       bool bmOn = false;
 
       auto scanTargetKeys = [&](bool& outExpanded) {
         outExpanded = false;
         const auto& ci = db_.minimizeCandIndex();
-        const PipIndex& pidx = *pa_.pipIdxSnapshot();
+        const PipIndex& pidx = *pa.pipIdxSnapshot();
         const std::size_t nToks = static_cast<std::size_t>(db_.numMathTokens);
         const uint8_t* isVar = db_.tokenIsVar.data();
         const std::size_t isVarSz = db_.tokenIsVar.size();
@@ -2596,7 +2714,7 @@ class Session {
         }
         const std::size_t numU = pidx.uniqueRepStep.size();
         candUidMaxSl.assign(numU, 0);
-        for (std::size_t step = 0; step < pa_.pip.proof.size(); ++step) {
+        for (std::size_t step = 0; step < pa.pip.proof.size(); ++step) {
           if (pidx.stepHasDummy[step]) continue;
           const int32_t uid = pidx.stepUniqueId[step];
           if (uid < 0) continue;
@@ -2609,7 +2727,7 @@ class Session {
           const int32_t slen = candUidMaxSl[uid];
           if (slen == 0) continue;
           const std::span<const TokenId> tgt =
-              pa_.pip.target[static_cast<std::size_t>(pidx.uniqueRepStep[uid])];
+              pa.pip.target[static_cast<std::size_t>(pidx.uniqueRepStep[uid])];
           Database::computeBracketDepths(tgt, bcRef, bmOn, candDepthBuf);
           for (std::size_t i = 0; i < tgt.size(); ++i) {
             const TokenId tok = tgt[i];
@@ -2669,10 +2787,10 @@ class Session {
         }
       };
 
-      auto fillFromCandIndex = [&](StmtId afterStmt, bool useAfter, std::vector<StmtId>& out) {
+      auto fillFromCandIndex = [&](StmtId afterStmt, bool useAfter, std::vector<StmtId>& outCands) {
         const auto& ci = db_.minimizeCandIndex();
         const TokenId* consData = ci.consPool.data();
-        out.clear();
+        outCands.clear();
         auto checkEntry = [&](const Database::CandEntry& e, int32_t bMaxSl) {
           if (e.stmt >= proveStmt) return;
           if (useAfter) {
@@ -2684,19 +2802,30 @@ class Session {
           if ((e.conclMask & ~candConclMask) != 0) return;
           if (bmOn && (e.depthConclMask & ~candDepthMask) != 0) return;
           if ((e.eHypMask & ~candHypMask) != 0) return;
-          if (useFastAxiomTrace &&
-              !db_.candidateAxiomsOk(e.stmt, targetAxWords, targetAxP0, targetAxP1)) {
-            return;
-          }
           for (uint16_t i = 0; i < e.conclConsLen; ++i) {
             if (!candHasCon[static_cast<std::size_t>(consData[e.conclConsOff + i])]) return;
           }
           for (uint16_t i = 0; i < e.eHypConsLen; ++i) {
             if (!candHasHypCon[static_cast<std::size_t>(consData[e.eHypConsOff + i])]) return;
           }
+          if (useFastAxiomTrace &&
+              !db_.candidateAxiomsOk(e.stmt, targetAxWords, targetAxP0, targetAxP1)) {
+            if (passesNonAxFilters(e.stmt)) {
+              out.hadAxiomReject = true;
+              if (opts.isOuterWorker) {
+                out.rejAxCands.push_back(e.stmt);
+                uint64_t m0 = 0, m1 = 0;
+                if (db_.candidateMissingAxiomProj2(e.stmt, targetAxP0, targetAxP1, m0, m1)) {
+                  out.rejAxP0 |= m0;
+                  out.rejAxP1 |= m1;
+                }
+              }
+            }
+            return;
+          }
           char tmpT = 0;
           if (!isEligible(e.stmt, tmpT)) return;
-          out.push_back(e.stmt);
+          outCands.push_back(e.stmt);
         };
         for (uint32_t bid : candActiveBuckets) {
           const int32_t bMaxSl = candBucketMaxSl[bid];
@@ -2710,23 +2839,27 @@ class Session {
           checkEntry(e, INT32_MAX);
         }
         if (forwFlag) {
-          std::sort(out.begin(), out.end());
+          std::sort(outCands.begin(), outCands.end());
         } else {
-          std::sort(out.begin(), out.end(), std::greater<StmtId>());
+          std::sort(outCands.begin(), outCands.end(), std::greater<StmtId>());
         }
       };
 
       if (!exactLabelList && hasWild && !mayGrow && !db_.hasDuplicateLabels) {
-        db_.ensureAssertionIndex();
-        unifier_.ensureConstAndBracketCaches();
-        unifier_.ensureBracketClass();
-        bmOn = unifier_.bracketMatchOn();
-        db_.ensureMinimizeCandIndex(unifier_.bracketClassRef(), bmOn);
-        pa_.ensurePipIndex();
-        if (pass == 1 && !origPipIdx && !pa_.proofChangedFlag) {
-          origPipIdx = pa_.pipIdxSnapshot();
+        if (!opts.isOuterWorker) {
+          db_.ensureAssertionIndex();
+          unif.ensureConstAndBracketCaches();
+          unif.ensureBracketClass();
+          bmOn = unif.bracketMatchOn();
+          db_.ensureMinimizeCandIndex(unif.bracketClassRef(), bmOn);
+        } else {
+          bmOn = unif.bracketMatchOn();
         }
-        if (pa_.pipIdxSnapshot() && pa_.pipIdxSnapshot()->dummySteps.empty()) {
+        pa.ensurePipIndex();
+        if (pass == 1 && !origPipIdx && !pa.proofChangedFlag) {
+          origPipIdx = pa.pipIdxSnapshot();
+        }
+        if (pa.pipIdxSnapshot() && pa.pipIdxSnapshot()->dummySteps.empty()) {
           useCandIndex = true;
           bool dummyExp = false;
           scanTargetKeys(dummyExp);
@@ -2753,8 +2886,8 @@ class Session {
         workers.resize(numWorkers);
         workerHits.resize(numWorkers);
         db_.ensureAssertionIndex();
-        unifier_.ensureConstAndBracketCaches();
-        unifier_.ensureBracketClass();
+        unif.ensureConstAndBracketCaches();
+        unif.ensureBracketClass();
         pool = std::make_unique<MinPool>();
         pool->start(numWorkers);
       }
@@ -2767,26 +2900,26 @@ class Session {
         if (useEligibleList) {
           if (eligPos >= eligible.size()) break;
           if (prntStatus == 0) prntStatus = 1;
-          if (useParallel && pool && pa_.pip.proof.size() >= 64 &&
+          if (useParallel && pool && pa.pip.proof.size() >= 64 &&
               (eligible.size() - eligPos) >= 8) {
             db_.ensureAssertionIndex();
-            const long needDummies = db_.maxAssertionReqVars() + pa_.pipDummyVars;
+            const long needDummies = db_.maxAssertionReqVars() + pa.pipDummyVars;
             if (needDummies > db_.dummyVars) {
-              pa_.declareDummyVars(static_cast<TokenId>(needDummies - db_.dummyVars));
+              pa.declareDummyVars(static_cast<TokenId>(needDummies - db_.dummyVars));
               workersSynced = false;
             }
-            unifier_.ensureConstAndBracketCaches();
-            unifier_.ensureBracketClass();
-            pa_.ensurePipIndex();
-            if (pass == 1 && !origPipIdx && !pa_.proofChangedFlag) {
-              origPipIdx = pa_.pipIdxSnapshot();
+            unif.ensureConstAndBracketCaches();
+            unif.ensureBracketClass();
+            pa.ensurePipIndex();
+            if (pass == 1 && !origPipIdx && !pa.proofChangedFlag) {
+              origPipIdx = pa.pipIdxSnapshot();
             }
             if (!workersSynced) {
               for (std::size_t wi = 0; wi < numWorkers; ++wi) {
                 if (!workers[wi]) {
-                  workers[wi] = pa_.makeMinimizeWorker();
+                  workers[wi] = pa.makeMinimizeWorker();
                 } else {
-                  workers[wi]->syncFrom(pa_);
+                  workers[wi]->syncFrom(pa);
                 }
               }
               workersSynced = true;
@@ -2809,7 +2942,7 @@ class Session {
           }
           t = db_.statements[static_cast<std::size_t>(k)].type;
           if (tinyExactSkip &&
-              static_cast<long>(pa_.pip.proof.size()) <=
+              static_cast<long>(pa.pip.proof.size()) <=
                   1 + static_cast<long>(db_.reqHypSpan(k).size())) {
             continue;
           }
@@ -2823,29 +2956,33 @@ class Session {
         const std::string& kLbl = stmtLabel(k);
 
         if (useParallel) {
-          saveRevertPipIdx = pa_.pipIdxSnapshot();
+          saveRevertPipIdx = pa.pipIdxSnapshot();
         }
-        const long m = static_cast<long>(pa_.pip.proof.size());
+        const long m = static_cast<long>(pa.pip.proof.size());
         // MAY_GROW can replace a subproof with different steps of the same
         // length, so only that path needs the before-image. The default path
         // commits a replacement only when the subproof gets shorter.
         ProofString beforePf;
-        if (mayGrow) beforePf = pa_.pip.proof;
-        const bool changed = pa_.minimizeProof(k, proveStmt, mayGrow,
-                                               firstHit.valid ? &firstHit : nullptr);
-        const long n = static_cast<long>(pa_.pip.proof.size());
-        if (!changed || (mayGrow && pa_.pip.proof == beforePf)) {
+        if (mayGrow) beforePf = pa.pip.proof;
+        const bool changed = pa.minimizeProof(k, proveStmt, mayGrow,
+                                              firstHit.valid ? &firstHit : nullptr);
+        if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+          out.needsSerialFallback = true;
+          return;
+        }
+        const long n = static_cast<long>(pa.pip.proof.size());
+        if (!changed || (mayGrow && pa.pip.proof == beforePf)) {
           k += kStep;
           continue;
         }
 
         if (!useFastForbid && !forbidList.empty() && t == kStmtP) {
           if (cmds_.traceProof(k, false, false, forbidList, "", true, false) != 0) {
-            pa_.pip = saveRevert;
+            pa.pip = saveRevert;
             if (saveRevertPipIdx) {
-              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+              pa.restorePipIndexSnapshot(saveRevertPipIdx);
             } else {
-              pa_.invalidatePipIndex();
+              pa.invalidatePipIndex();
               workersSynced = false;
             }
             k += kStep;
@@ -2874,11 +3011,11 @@ class Session {
             }
           }
           if (!okAxioms) {
-            pa_.pip = saveRevert;
+            pa.pip = saveRevert;
             if (saveRevertPipIdx) {
-              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+              pa.restorePipIndexSnapshot(saveRevertPipIdx);
             } else {
-              pa_.invalidatePipIndex();
+              pa.invalidatePipIndex();
               workersSynced = false;
             }
             k += kStep;
@@ -2891,20 +3028,20 @@ class Session {
         const bool hasReqDv = !db_.reqDisjASpan(k).empty();
         if (!mayGrow) {
           ensureOrigComp();
-          newComp = compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
+          newComp = compressProof(db_, squishProof(db_, pa.pip.proof, io), proveStmt, false, io);
           newCompLen = static_cast<long>(newComp.size());
           if (newCompLen > oldCompLen) {
             if (verbose) {
-              io_.print("Reverting \"%s\": Uncompressed steps:  old = %ld, new = %ld\n",
+              io.print("Reverting \"%s\": Uncompressed steps:  old = %ld, new = %ld\n",
                         kLbl.c_str(), m, n);
-              io_.print("    but compressed size:  old = %ld bytes, new = %ld bytes\n",
+              io.print("    but compressed size:  old = %ld bytes, new = %ld bytes\n",
                         oldCompLen, newCompLen);
             }
-            pa_.pip = saveRevert;
+            pa.pip = saveRevert;
             if (saveRevertPipIdx) {
-              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+              pa.restorePipIndexSnapshot(saveRevertPipIdx);
             } else {
-              pa_.invalidatePipIndex();
+              pa.invalidatePipIndex();
               workersSynced = false;
             }
             k += kStep;
@@ -2913,20 +3050,24 @@ class Session {
         }
 
         if (hasReqDv) {
-          const auto dc = verifier_.checkDisjointVars(proveStmt, pa_.pip.proof);
+          const auto dc = ver.checkDisjointVars(proveStmt, pa.pip.proof);
           bool dvOk = (dc == Verifier::DisjointCheck::Ok);
           if (dc == Verifier::DisjointCheck::NeedsFallback) {
+            if (opts.isOuterWorker) {
+              out.needsSerialFallback = true;
+              return;
+            }
             if (newComp.empty()) {
-              newComp = compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
+              newComp = compressProof(db_, squishProof(db_, pa.pip.proof, io), proveStmt, false, io);
             }
             dvOk = verifyTrialDisjoint(newComp);
           }
           if (!dvOk) {
-            pa_.pip = saveRevert;
+            pa.pip = saveRevert;
             if (saveRevertPipIdx) {
-              pa_.restorePipIndexSnapshot(saveRevertPipIdx);
+              pa.restorePipIndexSnapshot(saveRevertPipIdx);
             } else {
-              pa_.invalidatePipIndex();
+              pa.invalidatePipIndex();
               workersSynced = false;
             }
             k += kStep;
@@ -2935,48 +3076,48 @@ class Session {
         }
 
         if (db_.getMarkupFlag(k, kMarkupUsageDiscouraged)) {
-          if (!overrideFlag) io_.bug(1126);
-          io_.print(">>> ?Warning: Overriding discouraged usage of \"%s\".\n", kLbl.c_str());
+          if (!overrideFlag) io.bug(1126);
+          io.print(">>> ?Warning: Overriding discouraged usage of \"%s\".\n", kLbl.c_str());
         }
 
         if (!mayGrow) {
           if (newCompLen < oldCompLen) {
-            io_.print("Proof of \"%s\" decreased from %ld to %ld bytes using \"%s\".\n",
+            io.print("Proof of \"%s\" decreased from %ld to %ld bytes using \"%s\".\n",
                       stmtLabel(proveStmt).c_str(), oldCompLen, newCompLen, kLbl.c_str());
           } else {
-            if (newCompLen > oldCompLen) io_.bug(1123);
-            io_.print("Proof of \"%s\" stayed at %ld bytes using \"%s\".\n",
+            if (newCompLen > oldCompLen) io.bug(1123);
+            io.print("Proof of \"%s\" stayed at %ld bytes using \"%s\".\n",
                       stmtLabel(proveStmt).c_str(), oldCompLen, kLbl.c_str());
-            io_.print("    (Uncompressed steps decreased from %ld to %ld).\n", m, n);
+            io.print("    (Uncompressed steps decreased from %ld to %ld).\n", m, n);
           }
           oldCompLen = newCompLen;
           curComp = std::move(newComp);
         }
         if (n < m && (mayGrow || verbose)) {
-          io_.print("%sProof of \"%s\" decreased from %ld to %ld steps using \"%s\".\n",
+          io.print("%sProof of \"%s\" decreased from %ld to %ld steps using \"%s\".\n",
                     mayGrow ? "" : "    ", stmtLabel(proveStmt).c_str(), m, n, kLbl.c_str());
         }
         if (m < n) {
-          io_.print("Proof of \"%s\" increased from %ld to %ld steps using \"%s\".\n",
+          io.print("Proof of \"%s\" increased from %ld to %ld steps using \"%s\".\n",
                     stmtLabel(proveStmt).c_str(), m, n, kLbl.c_str());
         }
         if (m == n) {
-          io_.print("Proof of \"%s\" remained at %ld steps using \"%s\".\n",
+          io.print("Proof of \"%s\" remained at %ld steps using \"%s\".\n",
                     stmtLabel(proveStmt).c_str(), m, kLbl.c_str());
         }
-        tex_.assignMathboxInfo();
+        if (!opts.isOuterWorker) tex_.assignMathboxInfo();
         if (tex_.inDiffMathboxes(k, proveStmt)) {
-          io_.printLongLine("\"" + kLbl + "\" is in the mathbox for " +
+          io.printLongLine("\"" + kLbl + "\" is in the mathbox for " +
                                 tex_.getMathboxUser(k) + ".",
                             "  ", " ");
         }
         prntStatus = 2;
-        pa_.proofChangedFlag = true;
-        saveRevert = pa_.pip;
+        pa.proofChangedFlag = true;
+        saveRevert = pa.pip;
         workersSynced = false;
         if (useCandIndex) {
-          pa_.ensurePipIndex();
-          if (pa_.pipIdxSnapshot()->dummySteps.empty()) {
+          pa.ensurePipIndex();
+          if (pa.pipIdxSnapshot()->dummySteps.empty()) {
             bool expanded = false;
             scanTargetKeys(expanded);
             if (expanded) {
@@ -2999,40 +3140,103 @@ class Session {
         k += kStep;
       }
 
-      if (pa_.proofChangedFlag && pass == 2) {
+      if (pa.proofChangedFlag && pass == 2) {
         if (verbose) {
-          io_.print("Forward vs. backward: %ld vs. %ld bytes; %ld vs. %ld steps\n",
+          io.print("Forward vs. backward: %ld vs. %ld bytes; %ld vs. %ld steps\n",
                     forwardCompLen, oldCompLen, forwardLen,
-                    static_cast<long>(pa_.pip.proof.size()));
+                    static_cast<long>(pa.pip.proof.size()));
         }
         if (oldCompLen < forwardCompLen ||
             (oldCompLen == forwardCompLen &&
-             static_cast<long>(pa_.pip.proof.size()) < forwardLen)) {
-          io_.print("The backward scan results were used.\n");
+             static_cast<long>(pa.pip.proof.size()) < forwardLen)) {
+          io.print("The backward scan results were used.\n");
         } else {
-          pa_.pip = save1stPass;
-          pa_.invalidatePipIndex();
+          pa.pip = save1stPass;
+          pa.invalidatePipIndex();
           curComp = std::move(forwardComp);
-          io_.print("The forward scan results were used.\n");
+          oldCompLen = forwardCompLen;
+          io.print("The forward scan results were used.\n");
         }
       }
     }
 
-    if (!mayGrow && origCompReady && !curComp.empty()) {
+    if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+      out.needsSerialFallback = true;
+      return;
+    }
+
+    out.changed = pa.proofChangedFlag;
+    out.origCompReady = origCompReady;
+    out.origCompLen = origCompLen;
+    out.finalCompLen = oldCompLen;
+    out.finalSteps = static_cast<long>(pa.pip.proof.size());
+    out.finalComp = std::move(curComp);
+    out.prntStatus = prntStatus;
+  }
+
+
+  void handleMinimizeWith() {
+    const bool printTime = cli_.switchPos("TIME") != 0;
+    double dt = 0.0;
+    if (printTime) io_.getRunTime(dt);
+
+    MinimizeOptions opts;
+    opts.candPattern = cli_.fullArg[1];
+    opts.verbose = cli_.switchPos("VERBOSE") != 0;
+    opts.mayGrow = cli_.switchPos("MAY_GROW") != 0;
+    if (const long exceptPos = cli_.switchPos("EXCEPT")) {
+      opts.exceptList = cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)];
+    }
+    if (const long allowPos = cli_.switchPos("ALLOW_NEW_AXIOMS")) {
+      opts.allowList = cli_.fullArg[static_cast<std::size_t>(allowPos + 1)];
+    }
+    if (const long noNewPos = cli_.switchPos("NO_NEW_AXIOMS_FROM")) {
+      opts.noNewList = cli_.fullArg[static_cast<std::size_t>(noNewPos + 1)];
+    }
+    if (const long forbidPos = cli_.switchPos("FORBID")) {
+      opts.forbidList = cli_.fullArg[static_cast<std::size_t>(forbidPos + 1)];
+    }
+    opts.mathboxFlag = cli_.switchPos("INCLUDE_MATHBOXES") != 0;
+    opts.overrideFlag = (cli_.switchPos("OVERRIDE") != 0) || !db_.globalDiscouragement;
+    opts.hasWild = opts.candPattern.find_first_of("*?~%,") != std::string::npos;
+    opts.matchAll = opts.candPattern == "*";
+    opts.emitHeader = true;
+    opts.allowInnerParallel = true;
+    opts.isOuterWorker = false;
+
+    const StmtId proveStmt = db_.proveStatement;
+    const bool hasUnknown =
+        std::find(pa_.pip.proof.begin(), pa_.pip.proof.end(), kProofUnknown) !=
+        pa_.pip.proof.end();
+    opts.useFastAxiomTrace =
+        !db_.hasDuplicateLabels && !hasUnknown && cmds_.ensureAxiomTraceIndex();
+    if (opts.useFastAxiomTrace) {
+      db_.prepareAxiomMask(opts.allowList, opts.noNewList);
+    }
+    std::vector<uint8_t> usesForbid;
+    opts.useFastForbid =
+        !opts.forbidList.empty() && !db_.hasDuplicateLabels &&
+        cmds_.buildForbidVector(opts.forbidList, usesForbid);
+    opts.usesForbid = &usesForbid;
+
+    MinimizeResult res;
+    minimizeSingleTheorem(pa_, verifier_, unifier_, io_, proveStmt, opts, res);
+
+    if (!opts.mayGrow && res.origCompReady && !res.finalComp.empty()) {
       cachedCompStmt_ = proveStmt;
       cachedCompSource_ = pa_.pip.proof;
-      cachedCompStr_ = std::move(curComp);
+      cachedCompStr_ = std::move(res.finalComp);
     } else {
       clearCachedComp();
     }
 
-    if (prntStatus == 1 && !mayGrow) io_.print("No shorter proof was found.\n");
-    if (prntStatus == 1 && mayGrow) io_.print("The proof was not changed.\n");
-    if (prntStatus == 0) {
+    if (res.prntStatus == 1 && !opts.mayGrow) io_.print("No shorter proof was found.\n");
+    if (res.prntStatus == 1 && opts.mayGrow) io_.print("The proof was not changed.\n");
+    if (res.prntStatus == 0) {
       io_.print("?No earlier %s$p or $a label matches \"%s\".\n",
-                overrideFlag ? "" : "(allowed) ", cli_.fullArg[1].c_str());
+                opts.overrideFlag ? "" : "(allowed) ", opts.candPattern.c_str());
     }
-    if (!mathboxFlag && proveStmt >= tex_.mathboxStmt) {
+    if (!opts.mathboxFlag && proveStmt >= tex_.mathboxStmt) {
       io_.print("(Other mathboxes were not checked.  Use / INCLUDE_MATHBOXES to include them.)\n");
     }
     if (printTime) {
@@ -3040,12 +3244,397 @@ class Session {
       io_.print("MINIMIZE_WITH run time = %7.2f sec for \"%s\"\n", dt,
                 stmtLabel(proveStmt).c_str());
     }
-    if (pa_.proofChangedFlag) {
+    if (res.changed) {
       cli_.proofChanged = true;
       pa_.processUndoStack(UndoAction::Push, cli_.fullArgString);
     }
   }
 
+  void handleMinimizeAll() {
+    const bool printTime = cli_.switchPos("TIME") != 0;
+    double cpuDt = 0.0;
+    const auto wallStart = std::chrono::steady_clock::now();
+    if (printTime) io_.getRunTime(cpuDt);
+
+    const std::string targetPattern =
+        (cli_.fullArg.size() > 1 && !cli_.fullArg[1].empty()) ? cli_.fullArg[1] : "*";
+    const long withPos = cli_.switchPos("WITH");
+    const std::string candPattern =
+        withPos ? cli_.fullArg[static_cast<std::size_t>(withPos + 1)] : "*";
+    const long startPos = cli_.switchPos("START");
+    const long endPos = cli_.switchPos("END");
+    const long exceptPos = cli_.switchPos("EXCEPT");
+    const long allowPos = cli_.switchPos("ALLOW_NEW_AXIOMS");
+    const long noNewPos = cli_.switchPos("NO_NEW_AXIOMS_FROM");
+    const long forbidPos = cli_.switchPos("FORBID");
+    const long jobsPos = cli_.switchPos("JOBS");
+
+    const bool mathboxFlag = cli_.switchPos("INCLUDE_MATHBOXES") != 0;
+    const bool overrideFlag = (cli_.switchPos("OVERRIDE") != 0) || !db_.globalDiscouragement;
+    const bool dryRun = cli_.switchPos("DRY_RUN") != 0;
+    const bool brief = cli_.switchPos("BRIEF") != 0;
+    const bool verbose = cli_.switchPos("VERBOSE") != 0;
+
+    StmtId startStmt = 1;
+    StmtId endStmt = db_.numStatements;
+    if (startPos) {
+      const std::string& lbl = cli_.fullArg[static_cast<std::size_t>(startPos + 1)];
+      startStmt = db_.lookupLabel(lbl);
+      if (startStmt < 1) {
+        io_.print("?There is no statement with label \"%s\".\n", lbl.c_str());
+        return;
+      }
+    }
+    if (endPos) {
+      const std::string& lbl = cli_.fullArg[static_cast<std::size_t>(endPos + 1)];
+      endStmt = db_.lookupLabel(lbl);
+      if (endStmt < 1) {
+        io_.print("?There is no statement with label \"%s\".\n", lbl.c_str());
+        return;
+      }
+    }
+    if (startStmt > endStmt) {
+      io_.print("?The /START statement must not come after /END.\n");
+      return;
+    }
+
+    const unsigned int hw = std::thread::hardware_concurrency();
+    std::size_t numJobs = hw > 0 ? static_cast<std::size_t>(hw) : 1;
+    if (jobsPos) {
+      const std::string& jStr = cli_.fullArg[static_cast<std::size_t>(jobsPos + 1)];
+      char* endPtr = nullptr;
+      const long parsed = std::strtol(jStr.c_str(), &endPtr, 10);
+      if (jStr.empty() || endPtr == jStr.c_str() || *endPtr != '\0' || parsed < 1) {
+        io_.print("?The /JOBS value must be a positive integer.\n");
+        return;
+      }
+      numJobs = static_cast<std::size_t>(parsed);
+    }
+
+    const bool targetAll = targetPattern == "*";
+    db_.ensureMarkupCache();
+    std::vector<StmtId> targets;
+    for (StmtId s = startStmt; s <= endStmt; ++s) {
+      if (db_.statements[static_cast<std::size_t>(s)].type != kStmtP) continue;
+      if (!targetAll && !db_.matchesLabelList(stmtLabel(s), targetPattern)) continue;
+      if (!overrideFlag && db_.getMarkupFlag(s, kMarkupProofDiscouraged)) continue;
+      targets.push_back(s);
+    }
+
+    if (targets.empty()) {
+      io_.print("MINIMIZE_ALL: checked 0 theorem(s), shortened 0, saved 0 byte(s) (0 step(s)).\n");
+      if (printTime) {
+        io_.getRunTime(cpuDt);
+        const double wallSec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+        io_.print("MINIMIZE_ALL run time = %7.2f sec wall, %7.2f sec CPU (%zu job(s))\n",
+                  wallSec, cpuDt, numJobs);
+      }
+      return;
+    }
+
+    MinimizeOptions baseOpts;
+    baseOpts.candPattern = candPattern;
+    if (exceptPos) baseOpts.exceptList = cli_.fullArg[static_cast<std::size_t>(exceptPos + 1)];
+    if (allowPos) baseOpts.allowList = cli_.fullArg[static_cast<std::size_t>(allowPos + 1)];
+    if (noNewPos) baseOpts.noNewList = cli_.fullArg[static_cast<std::size_t>(noNewPos + 1)];
+    if (forbidPos) baseOpts.forbidList = cli_.fullArg[static_cast<std::size_t>(forbidPos + 1)];
+    baseOpts.verbose = verbose;
+    baseOpts.mayGrow = false;
+    baseOpts.mathboxFlag = mathboxFlag;
+    baseOpts.overrideFlag = overrideFlag;
+    baseOpts.matchAll = candPattern == "*";
+    baseOpts.hasWild = candPattern.find_first_of("*?~%,") != std::string::npos;
+    baseOpts.emitHeader = false;
+
+    // Exact upfront read-only preparation order on main thread.
+    tex_.assignMathboxInfo();
+    db_.ensureMarkupCache();
+    db_.ensureAssertionIndex();
+    const long needDummies = db_.maxAssertionReqVars() * 2 + 128;
+    if (needDummies > db_.dummyVars) {
+      pa_.declareDummyVars(static_cast<TokenId>(needDummies - db_.dummyVars));
+    }
+    unifier_.ensureConstAndBracketCaches();
+    unifier_.ensureBracketClass();
+    db_.ensureMinimizeCandIndex(unifier_.bracketClassRef(), unifier_.bracketMatchOn());
+
+    const bool useFastAxiomTrace = !db_.hasDuplicateLabels && cmds_.ensureAxiomTraceIndex();
+    if (useFastAxiomTrace) {
+      db_.prepareAxiomMask(baseOpts.allowList, baseOpts.noNewList);
+    }
+    std::vector<uint8_t> usesForbid;
+    const bool useFastForbid =
+        !baseOpts.forbidList.empty() && !db_.hasDuplicateLabels &&
+        cmds_.buildForbidVector(baseOpts.forbidList, usesForbid);
+
+    baseOpts.useFastAxiomTrace = useFastAxiomTrace;
+    baseOpts.useFastForbid = useFastForbid;
+    baseOpts.usesForbid = &usesForbid;
+
+    struct TargetResult {
+      MinimizeResult minRes;
+      ProofString newProof;
+      std::string log;
+    };
+    std::vector<TargetResult> results(targets.size());
+
+    const StmtId savedProveStmt = db_.proveStatement;
+    struct ProveStmtGuard {
+      Database& db;
+      StmtId saved;
+      ~ProveStmtGuard() { db.proveStatement = saved; }
+    } proveGuard{db_, savedProveStmt};
+
+    auto runSerialTarget = [&](StmtId stmt, TargetResult& outRes) {
+      outRes = TargetResult{};
+      db_.proveStatement = stmt;
+      ConsoleIO sIo;
+      sIo.outputToString = true;
+      sIo.screenWidth = io_.screenWidth;
+      Verifier sVer(db_, parser_, sIo);
+      Unifier sUnif(unifier_, sIo);
+      ProofAssistant sPa(db_, parser_, sVer, sUnif, sIo);
+      sPa.inDiffMathboxesFn = pa_.inDiffMathboxesFn;
+      sPa.getMathboxUserFn = pa_.getMathboxUserFn;
+      sPa.userMaxProveFloat = pa_.userMaxProveFloat;
+
+      parser_.parseProof(stmt);
+      sVer.verifyProof(stmt);
+      ProofString startPf;
+      if (db_.wrkProof.errorSeverity > 1) {
+        sVer.cleanWrkProof();
+        return;
+      } else if (db_.wrkProof.errorSeverity == 0) {
+        startPf = db_.wrkProof.proofString;
+        sVer.cleanWrkProof();
+        sPa.initProofStructFast(startPf, stmt);
+      } else {
+        startPf = db_.wrkProof.proofString;
+        sVer.cleanWrkProof();
+        sPa.initProofStruct(startPf, stmt);
+      }
+      const bool hasUnknown =
+          std::find(sPa.pip.proof.begin(), sPa.pip.proof.end(), kProofUnknown) !=
+          sPa.pip.proof.end();
+
+      MinimizeOptions sOpts = baseOpts;
+      sOpts.isOuterWorker = false;
+      sOpts.allowInnerParallel = (numJobs > 1);
+      sOpts.maxInnerWorkers = numJobs;
+      sOpts.useFastAxiomTrace = useFastAxiomTrace && !hasUnknown;
+
+      minimizeSingleTheorem(sPa, sVer, sUnif, sIo, stmt, sOpts, outRes.minRes);
+      if (outRes.minRes.changed) {
+        outRes.newProof = std::move(sPa.pip.proof);
+        if (verbose) outRes.log = std::move(sIo.printString);
+      }
+    };
+
+    const bool useOuterParallel = (numJobs > 1) && (targets.size() >= 2 * numJobs);
+    if (useOuterParallel) {
+      std::vector<std::size_t> order(targets.size());
+      for (std::size_t i = 0; i < targets.size(); ++i) order[i] = i;
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        const std::size_t la = db_.stmtMeta[static_cast<std::size_t>(targets[a])].proofSection.length;
+        const std::size_t lb = db_.stmtMeta[static_cast<std::size_t>(targets[b])].proofSection.length;
+        if (la != lb) return la > lb;
+        return a < b;
+      });
+
+      MinimizeOptions workerOpts = baseOpts;
+      workerOpts.isOuterWorker = true;
+      workerOpts.allowInnerParallel = false;
+      workerOpts.maxInnerWorkers = 1;
+
+      std::atomic<std::size_t> nextOrder{0};
+      std::vector<std::thread> threads;
+      threads.reserve(numJobs);
+      for (std::size_t wi = 0; wi < numJobs; ++wi) {
+        threads.emplace_back([&]() {
+          ConsoleIO wIo;
+          wIo.outputToString = true;
+          wIo.screenWidth = io_.screenWidth;
+          Verifier wVer(db_, parser_, wIo);
+          Unifier wUnif(unifier_, wIo);
+          ProofAssistant wPa(db_, parser_, wVer, wUnif, wIo);
+          wPa.setForbidDummyAlloc(true);
+          wPa.inDiffMathboxesFn = pa_.inDiffMathboxesFn;
+          wPa.getMathboxUserFn = pa_.getMathboxUserFn;
+          wPa.userMaxProveFloat = pa_.userMaxProveFloat;
+          WorkingProof wp;
+
+          for (;;) {
+            const std::size_t oi = nextOrder.fetch_add(1, std::memory_order_relaxed);
+            if (oi >= order.size()) break;
+            const std::size_t ti = order[oi];
+            const StmtId stmt = targets[ti];
+            TargetResult& res = results[ti];
+
+            if (!parser_.parseCompressedProofFast(stmt, wp)) {
+              res.minRes.needsSerialFallback = true;
+              continue;
+            }
+            ProofString rawPf = unsquishProof(db_, wp.proofString, wIo);
+            if (!wVer.verifyRawProofFast(stmt, rawPf, &wPa.pip)) {
+              wPa.pip.proof.clear();
+              res.minRes.needsSerialFallback = true;
+              continue;
+            }
+            wPa.pipDummyVars = 0;
+            wPa.invalidatePipIndex();
+            (void)wPa.takeWorkerNeedsFallback();
+            wIo.printString.clear();
+
+            minimizeSingleTheorem(wPa, wVer, wUnif, wIo, stmt, workerOpts, res.minRes);
+            if (wPa.takeWorkerNeedsFallback()) {
+              res.minRes.needsSerialFallback = true;
+            } else if (!res.minRes.needsSerialFallback && res.minRes.changed) {
+              res.newProof = wPa.pip.proof;
+              if (verbose) res.log = wIo.printString;
+            }
+            wPa.pip.proof.clear();
+          }
+        });
+      }
+      for (std::thread& th : threads) th.join();
+    }
+
+    // Ordered ascending-StmtId commit with exact sequential-parity re-run guard.
+    bool anyAxShrunk = false;
+    StmtId firstShrunkStmt = 0;
+    bool axPropagated = true;
+    std::vector<uint8_t> stmtAxShrunk;
+    uint64_t shrunkAxP0 = 0, shrunkAxP1 = 0;
+    bool anyForbidShrunk = false;
+    bool forbidRebuilt = true;
+    std::size_t shortenedCount = 0;
+    long totalSavedBytes = 0;
+    long totalSavedSteps = 0;
+
+    for (std::size_t ti = 0; ti < targets.size(); ++ti) {
+      const StmtId stmt = targets[ti];
+      TargetResult& res = results[ti];
+      bool needRerun = !useOuterParallel || res.minRes.needsSerialFallback;
+      if (!needRerun && anyAxShrunk) {
+        if (!axPropagated) {
+          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1);
+          axPropagated = true;
+          firstShrunkStmt = 0;
+        }
+        if (res.minRes.changed &&
+            static_cast<std::size_t>(stmt) < stmtAxShrunk.size() &&
+            stmtAxShrunk[static_cast<std::size_t>(stmt)] != 0) {
+          needRerun = true;
+        } else if (res.minRes.hadAxiomReject) {
+          const bool projOk =
+              !db_.axiomTraceIndex().useProj2 ||
+              ((res.minRes.rejAxP0 & shrunkAxP0) | (res.minRes.rejAxP1 & shrunkAxP1)) != 0;
+          if (projOk) {
+            for (StmtId c : res.minRes.rejAxCands) {
+              if (c >= 1 && static_cast<std::size_t>(c) < stmtAxShrunk.size() &&
+                  stmtAxShrunk[static_cast<std::size_t>(c)] != 0) {
+                needRerun = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!needRerun && anyForbidShrunk && res.minRes.hadForbidReject) {
+        needRerun = true;
+      }
+
+      if (needRerun) {
+        if (anyAxShrunk && !axPropagated) {
+          db_.propagateAxiomTrace(firstShrunkStmt, &stmtAxShrunk, &shrunkAxP0, &shrunkAxP1);
+          axPropagated = true;
+          firstShrunkStmt = 0;
+        }
+        if (anyForbidShrunk && !forbidRebuilt) {
+          cmds_.buildForbidVector(baseOpts.forbidList, usesForbid);
+          forbidRebuilt = true;
+        }
+        runSerialTarget(stmt, res);
+      }
+
+      if (res.minRes.changed) {
+        ++shortenedCount;
+        const long savedBytes =
+            res.minRes.origCompReady ? (res.minRes.origCompLen - res.minRes.finalCompLen) : 0;
+        const long savedSteps = res.minRes.origSteps - res.minRes.finalSteps;
+        totalSavedBytes += savedBytes;
+        totalSavedSteps += savedSteps;
+        if (verbose) {
+          if (!res.log.empty()) io_.printRaw(res.log);
+        } else if (!brief) {
+          if (res.minRes.finalCompLen < res.minRes.origCompLen) {
+            io_.print("Proof of \"%s\" decreased from %ld to %ld bytes (%ld to %ld steps).\n",
+                      stmtLabel(stmt).c_str(), res.minRes.origCompLen, res.minRes.finalCompLen,
+                      res.minRes.origSteps, res.minRes.finalSteps);
+          } else {
+            io_.print("Proof of \"%s\" stayed at %ld bytes (%ld to %ld steps).\n",
+                      stmtLabel(stmt).c_str(), res.minRes.origCompLen,
+                      res.minRes.origSteps, res.minRes.finalSteps);
+          }
+        }
+        if (!dryRun) {
+          uint64_t sp0 = 0, sp1 = 0;
+          const bool shrunk =
+              formatAndSaveCompressedProof(stmt, res.newProof, res.minRes.finalComp,
+                                           useFastAxiomTrace, &sp0, &sp1);
+          if (shrunk) {
+            anyAxShrunk = true;
+            axPropagated = false;
+            if (stmtAxShrunk.empty()) {
+              stmtAxShrunk.assign(static_cast<std::size_t>(db_.numStatements) + 1, 0);
+            }
+            stmtAxShrunk[static_cast<std::size_t>(stmt)] = 1;
+            shrunkAxP0 |= sp0;
+            shrunkAxP1 |= sp1;
+            if (firstShrunkStmt == 0 || stmt < firstShrunkStmt) firstShrunkStmt = stmt;
+          }
+          if (useFastForbid && usesForbid[static_cast<std::size_t>(stmt)] &&
+              !db_.matchesLabelList(stmtLabel(stmt), baseOpts.forbidList)) {
+            bool stillForbid = false;
+            for (StmtId u : res.newProof) {
+              if (u >= 1 && u <= db_.numStatements &&
+                  usesForbid[static_cast<std::size_t>(u)]) {
+                const char ut = db_.statements[static_cast<std::size_t>(u)].type;
+                if (ut == kStmtA || ut == kStmtP) {
+                  stillForbid = true;
+                  break;
+                }
+              }
+            }
+            if (!stillForbid) {
+              anyForbidShrunk = true;
+              forbidRebuilt = false;
+            }
+          }
+        }
+      }
+    }
+
+    if (anyAxShrunk && !axPropagated) {
+      db_.propagateAxiomTrace(firstShrunkStmt);
+    }
+
+    io_.print("MINIMIZE_ALL: checked %zu theorem(s), shortened %zu, saved %ld byte(s) (%ld step(s)).\n",
+              targets.size(), shortenedCount, totalSavedBytes, totalSavedSteps);
+    if (dryRun) {
+      io_.print("Dry run: no proofs were modified.\n");
+    } else if (shortenedCount > 0) {
+      io_.print("Use WRITE SOURCE ... / REWRAP to write the updated proofs to disk.\n");
+    }
+    if (printTime) {
+      io_.getRunTime(cpuDt);
+      const double wallSec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+      io_.print("MINIMIZE_ALL run time = %7.2f sec wall, %7.2f sec CPU (%zu job(s))\n",
+                wallSec, cpuDt, numJobs);
+    }
+  }
   void handleExpand() {
     pa_.proofChangedFlag = false;
     ProofString cur = pa_.pip.proof;

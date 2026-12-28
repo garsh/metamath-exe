@@ -2034,6 +2034,25 @@ func help3(ioCtx *ConsoleIO, helpCmd string) {
 		helpOut(ioCtx, "\n")
 		return
 	}
+	if helpCmd == "HELP MINIMIZE_ALL" {
+		helpOut(ioCtx, "Syntax:  MINIMIZE_ALL <target-label-match> [/ WITH <cand-label-match>]\n")
+		helpOut(ioCtx, "            [/ START <label>] [/ END <label>] [/ EXCEPT <label-match>]\n")
+		helpOut(ioCtx, "            [/ ALLOW_NEW_AXIOMS <label-match>]\n")
+		helpOut(ioCtx, "            [/ NO_NEW_AXIOMS_FROM <label-match>] [/ FORBID <label-match>]\n")
+		helpOut(ioCtx, "            [/ INCLUDE_MATHBOXES] [/ OVERRIDE] [/ DRY_RUN] [/ BRIEF]\n")
+		helpOut(ioCtx, "            [/ VERBOSE] [/ TIME] [/ JOBS <n>]\n")
+		helpOut(ioCtx, "\n")
+		helpOut(ioCtx, "Minimizes all matching $p statements in the database using earlier\n")
+		helpOut(ioCtx, "assertions matching / WITH (default \"*\").  By default, no new axioms\n")
+		helpOut(ioCtx, "are allowed (matching MINIMIZE_WITH).  For set.mm, the standard call is:\n")
+		helpOut(ioCtx, "    MINIMIZE_ALL * / ALLOW_NEW_AXIOMS * / NO_NEW_AXIOMS_FROM ax-*\n")
+		helpOut(ioCtx, "\n")
+		helpOut(ioCtx, "Proofs that become shorter are saved internally in compressed format\n")
+		helpOut(ioCtx, "unless / DRY_RUN is specified.  Use WRITE SOURCE ... / REWRAP to write\n")
+		helpOut(ioCtx, "changes to disk.  Runs in parallel across / JOBS <n> threads (default:\n")
+		helpOut(ioCtx, "hardware concurrency) with exact sequential-parity guarantees.\n")
+		return
+	}
 	if helpCmd == "HELP REPLACE" {
 		helpOut(ioCtx, "Syntax:  REPLACE <step> <label> [/ OVERRIDE]\n")
 		helpOut(ioCtx, "Syntax:  REPLACE FIRST <label> [/ OVERRIDE]\n")

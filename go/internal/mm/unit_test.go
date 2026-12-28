@@ -819,3 +819,92 @@ func TestDepthRunsAndSingleVarUnify(t *testing.T) {
 		t.Fatal("expected unbalanced bracket slice to fail")
 	}
 }
+
+func TestMinimizeAllCliAndWorkerGuards(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	verifier := NewVerifier(db, parser, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+	pa := NewProofAssistant(db, parser, verifier, unifier, ioCtx)
+	cli := NewCommandLine(db, ioCtx)
+
+	db.SourceBuf = "$c |- wff $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"ax_ok $a |- p $. " +
+		"ax_bad $a |- q $. " +
+		"t1 $p |- p $= wp ax_ok $. " +
+		"t2 $p |- q $= wq ax_bad $. " +
+		"t3 $p |- p $= wp t1 $.\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+	db.SourceHasBeenRead = true
+
+	cli.PfasMode = false
+	cli.ToolsMode = false
+	cli.ParseCommandLine("MINIMIZE_ALL * /WITH t* /START t1 /END t3 /ALLOW * /NO_NEW ax_* /FORBID t2 /INCLUDE_MATHBOXES /OVERRIDE /DRY_RUN /BRIEF /VERBOSE /TIME /JOBS 4")
+	if !cli.ProcessCommandLine() {
+		t.Fatal("ProcessCommandLine failed for MINIMIZE_ALL")
+	}
+	if !cli.CmdMatches("MINIMIZE_ALL") || cli.FullArg[1] != "*" {
+		t.Fatalf("unexpected command parse: %v", cli.FullArg)
+	}
+	if p := cli.SwitchPos("WITH"); p == 0 || cli.FullArg[p+1] != "t*" {
+		t.Fatalf("unexpected /WITH: %v", cli.FullArg)
+	}
+	if p := cli.SwitchPos("START"); p == 0 || cli.FullArg[p+1] != "t1" {
+		t.Fatalf("unexpected /START: %v", cli.FullArg)
+	}
+	if p := cli.SwitchPos("END"); p == 0 || cli.FullArg[p+1] != "t3" {
+		t.Fatalf("unexpected /END: %v", cli.FullArg)
+	}
+	if p := cli.SwitchPos("JOBS"); p == 0 || cli.FullArg[p+1] != "4" {
+		t.Fatalf("unexpected /JOBS: %v", cli.FullArg)
+	}
+	if cli.SwitchPos("DRY_RUN") == 0 || cli.SwitchPos("BRIEF") == 0 || cli.SwitchPos("OVERRIDE") == 0 || cli.SwitchPos("INCLUDE_MATHBOXES") == 0 {
+		t.Fatal("expected boolean switches to be present")
+	}
+
+	db.ProveStatement = db.LookupLabel("t1")
+	t2 := db.LookupLabel("t2")
+	if pa.ActiveProveStmt() != db.ProveStatement {
+		t.Fatal("expected ActiveProveStmt to match db.ProveStatement")
+	}
+	pa.SetProveStmtOverride(t2)
+	if pa.ActiveProveStmt() != t2 {
+		t.Fatal("expected ActiveProveStmt override")
+	}
+	pa.SetProveStmtOverride(0)
+	if pa.ActiveProveStmt() != db.ProveStatement {
+		t.Fatal("expected ActiveProveStmt reset")
+	}
+
+	savedDummyVars := db.DummyVars
+	pa.SetForbidDummyAlloc(true)
+	pa.PipDummyVars = db.DummyVars
+	pa.Pip.Proof = ProofString{t2}
+	pa.Pip.Source = []MathString{nil}
+	pa.Pip.Target = []MathString{nil}
+	pa.Pip.User = []MathString{nil}
+	if pa.TakeWorkerNeedsFallback() {
+		t.Fatal("unexpected fallback before initStep")
+	}
+	pa.InitStep(0)
+	if db.DummyVars != savedDummyVars {
+		t.Fatal("forbidDummyAlloc failed to prevent DeclareDummyVars")
+	}
+	if !pa.TakeWorkerNeedsFallback() {
+		t.Fatal("expected workerNeedsFallback to be set")
+	}
+	if pa.TakeWorkerNeedsFallback() {
+		t.Fatal("expected workerNeedsFallback to clear after take")
+	}
+	pa.SetForbidDummyAlloc(false)
+}

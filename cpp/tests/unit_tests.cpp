@@ -727,6 +727,74 @@ bool test_depth_runs_and_single_var_unify() {
   return true;
 }
 
+bool test_minimize_all_cli_and_worker_guards() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Verifier ver(db, parser, io);
+  Unifier unifier(db, io);
+  ProofAssistant pa(db, parser, ver, unifier, io);
+  CommandLine cli(db, io);
+
+  db.sourceBuf =
+      "$c |- wff $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "ax_ok $a |- p $. "
+      "ax_bad $a |- q $. "
+      "t1 $p |- p $= wp ax_ok $. "
+      "t2 $p |- q $= wq ax_bad $. "
+      "t3 $p |- p $= wp t1 $.\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+  db.sourceHasBeenRead = true;
+
+  // CLI parsing of MINIMIZE_ALL and its switches.
+  cli.pfasMode = false;
+  cli.toolsMode = false;
+  cli.parseCommandLine("MINIMIZE_ALL * /WITH t* /START t1 /END t3 /ALLOW * /NO_NEW ax_* /FORBID t2 /INCLUDE_MATHBOXES /OVERRIDE /DRY_RUN /BRIEF /VERBOSE /TIME /JOBS 4");
+  CHECK(cli.processCommandLine());
+  CHECK(cli.cmdMatches("MINIMIZE_ALL"));
+  CHECK(cli.fullArg[1] == "*");
+  CHECK(cli.switchPos("WITH") != 0 && cli.fullArg[static_cast<std::size_t>(cli.switchPos("WITH") + 1)] == "t*");
+  CHECK(cli.switchPos("START") != 0 && cli.fullArg[static_cast<std::size_t>(cli.switchPos("START") + 1)] == "t1");
+  CHECK(cli.switchPos("END") != 0 && cli.fullArg[static_cast<std::size_t>(cli.switchPos("END") + 1)] == "t3");
+  CHECK(cli.switchPos("JOBS") != 0 && cli.fullArg[static_cast<std::size_t>(cli.switchPos("JOBS") + 1)] == "4");
+  CHECK(cli.switchPos("DRY_RUN") != 0);
+  CHECK(cli.switchPos("BRIEF") != 0);
+  CHECK(cli.switchPos("OVERRIDE") != 0);
+  CHECK(cli.switchPos("INCLUDE_MATHBOXES") != 0);
+
+  // proveStmtOverride_ overrides db_.proveStatement cleanly.
+  db.proveStatement = db.lookupLabel("t1");
+  const StmtId t2 = db.lookupLabel("t2");
+  CHECK(pa.activeProveStmt() == db.proveStatement);
+  pa.setProveStmtOverride(t2);
+  CHECK(pa.activeProveStmt() == t2);
+  pa.setProveStmtOverride(0);
+  CHECK(pa.activeProveStmt() == db.proveStatement);
+
+  // forbidDummyAlloc_ prevents mutating db_.mathTokens / db_.dummyVars via initStep.
+  const TokenId savedDummyVars = db.dummyVars;
+  pa.setForbidDummyAlloc(true);
+  pa.pipDummyVars = db.dummyVars;
+  pa.pip.proof = {t2};
+  pa.pip.source.resize(1);
+  pa.pip.target.resize(1);
+  pa.pip.user.resize(1);
+  CHECK(!pa.takeWorkerNeedsFallback());
+  pa.initStep(0);
+  CHECK(db.dummyVars == savedDummyVars);
+  CHECK(pa.takeWorkerNeedsFallback());
+  CHECK(!pa.takeWorkerNeedsFallback());
+  pa.setForbidDummyAlloc(false);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -747,6 +815,7 @@ int main() {
   runTest(test_axiom_trace_and_disjoint_check, "pa::axiom_trace_and_disjoint_check");
   runTest(test_minimize_cand_index_depth_and_fallback, "pa::minimize_cand_index_depth_and_fallback");
   runTest(test_depth_runs_and_single_var_unify, "pa::depth_runs_and_single_var_unify");
+  runTest(test_minimize_all_cli_and_worker_guards, "pa::minimize_all_cli_and_worker_guards");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

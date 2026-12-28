@@ -520,7 +520,7 @@ bool ProofAssistant::lacksDummyVarMapping(StmtId stmtNum) const noexcept {
 
 void ProofAssistant::mapReqVarsToDummyVars(StmtId stmtNum, long numVars) {
   if (numVars + pipDummyVars > db_.dummyVars) {
-    if (isMinimizeWorker_) {
+    if (isMinimizeWorker_ || forbidDummyAlloc_) {
       workerNeedsFallback_ = true;
       return;
     }
@@ -543,10 +543,11 @@ void ProofAssistant::mapReqVarsToDummyVars(StmtId stmtNum, long numVars) {
 
 void ProofAssistant::applyDummyMap(MathString& tokens) const {
   const std::size_t nToks = db_.mathTokens.size();
+  const std::size_t mapSz = varDummyMap_.size();
   for (TokenId& sym : tokens) {
     if (sym >= 0 && static_cast<std::size_t>(sym) < nToks &&
         db_.mathTokens[static_cast<std::size_t>(sym)].tokenType == kTokVar) {
-      sym = varDummyMap_[static_cast<std::size_t>(sym)];
+      sym = static_cast<std::size_t>(sym) < mapSz ? varDummyMap_[static_cast<std::size_t>(sym)] : 0;
     }
   }
 }
@@ -568,7 +569,7 @@ void ProofAssistant::interactiveMatch(long step, long maxEssential) {
         "  ", " ");
   }
 
-  const StmtId proveStmt = db_.proveStatement;
+  const StmtId proveStmt = activeProveStmt();
   std::vector<StmtId> matchList;
   std::vector<StmtId> timeoutList;
 
@@ -784,6 +785,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
   rsScheme_.assign(replStmtScheme.begin(), replStmtScheme.end());
   MathString& scheme = rsScheme_;
   mapReqVarsToDummyVars(replStatemNum, reqVars);
+  if (workerNeedsFallback_) return {};
   applyDummyMap(scheme);
 
   if (rsHypList_.size() < uSchReqHyps) {
@@ -1572,9 +1574,10 @@ char ProofAssistant::checkStmtMatch(StmtId statemNum, long step) {
   char userFlag = 1;
 
   if (type == kStmtE || type == kStmtF) {
-    if (db_.proveStatement < 1 || db_.proveStatement > db_.numStatements) return 0;
-    bool isHyp = db_.isReqHyp(db_.proveStatement, statemNum) ||
-                 db_.isOptHyp(db_.proveStatement, statemNum);
+    const StmtId pStmt = activeProveStmt();
+    if (pStmt < 1 || pStmt > db_.numStatements) return 0;
+    bool isHyp = db_.isReqHyp(pStmt, statemNum) ||
+                 db_.isOptHyp(pStmt, statemNum);
     if (!isHyp) return 0;
 
     unifier_.unifTrialCount = 1;
@@ -1617,6 +1620,7 @@ char ProofAssistant::checkStmtMatch(StmtId statemNum, long step) {
 
     schemeBuf_.assign(mString.begin(), mString.end());
     mapReqVarsToDummyVars(statemNum, static_cast<long>(db_.reqVarSpan(statemNum).size()));
+    if (workerNeedsFallback_) return 0;
     applyDummyMap(schemeBuf_);
 
     unifier_.unifTrialCount = 1;
@@ -1905,6 +1909,7 @@ ProofString ProofAssistant::proveFloating(std::span<const TokenId> mString,
     MathString& scheme = frame.scheme;
     scheme.assign(stmtMath.begin(), stmtMath.end());
     mapReqVarsToDummyVars(stmt, static_cast<long>(stmtReqVars.size()));
+    if (workerNeedsFallback_) return {};
     applyDummyMap(scheme);
 
     auto& hypList = frame.hypList;
@@ -1995,7 +2000,7 @@ ProofString ProofAssistant::proveFloating(std::span<const TokenId> mString,
         }
       }
 
-      if (mathboxFlag && inDiffMathboxesFn && inDiffMathboxesFn(stmt, db_.proveStatement)) {
+      if (mathboxFlag && inDiffMathboxesFn && inDiffMathboxesFn(stmt, activeProveStmt())) {
         pfSawMathbox_ = true;
         const std::string mboxUser = getMathboxUserFn ? getMathboxUserFn(stmt) : std::string{};
         io_.printLongLine(
@@ -3232,6 +3237,7 @@ void ProofAssistant::initStep(long step) {
 
   const long reqVars = static_cast<long>(db_.reqVarSpan(stmt).size());
   mapReqVarsToDummyVars(stmt, reqVars);
+  if (workerNeedsFallback_) return;
   applyDummyMap(pip.source[uStep]);
   for (long hyp = 0; hyp < numHyps; ++hyp) {
     const long hPos = reqHypPos[static_cast<std::size_t>(hyp)];
@@ -3344,6 +3350,7 @@ void ProofAssistant::assignKnownSteps(long startStep, long sbProofLen) {
     }
 
     mapReqVarsToDummyVars(stmt, static_cast<long>(db_.reqVarSpan(stmt).size()));
+    if (workerNeedsFallback_) return;
     applyDummyMap(scheme);
 
     const auto stmtMath = db_.mathSpan(stmt);
