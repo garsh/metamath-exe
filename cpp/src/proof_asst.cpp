@@ -2758,9 +2758,12 @@ bool ProofAssistant::findMinimizeStepCore(StmtId repStatemNum, StmtId prvStatemN
   outSublen = 0;
   outNewSub.clear();
   if (outBatch) outBatch->clear();
+  if (repStatemNum < 1 || repStatemNum > db_.numStatements) return false;
+  if (!isMinimizeWorker_) db_.ensureAssertionIndex();
 
   const ProofInProgress& ap = activePip();
   const auto& repInfo = db_.stmtMatchInfo()[static_cast<std::size_t>(repStatemNum)];
+  if (repInfo.minLen == 0 || repInfo.lacksDummyMap) return false;
   const auto replReqHyps = db_.reqHypSpan(repStatemNum);
   const long schReqHyps = static_cast<long>(replReqHyps.size());
   const std::size_t uSchReqHyps = static_cast<std::size_t>(schReqHyps);

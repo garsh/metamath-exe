@@ -3026,7 +3026,16 @@ func (pa *ProofAssistant) findMinimizeStepCore(repStatemNum, prvStatemNum StmtId
 	if outBatch != nil {
 		*outBatch = (*outBatch)[:0]
 	}
+	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
+		return -1, 0, nil
+	}
+	if !pa.isMinimizeWorker {
+		pa.db.EnsureAssertionIndex()
+	}
 	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
+	if repInfo.MinLen == 0 || repInfo.LacksDummyMap {
+		return -1, 0, nil
+	}
 	replReqHyps := pa.db.ReqHypSpan(repStatemNum)
 	schReqHyps := len(replReqHyps)
 	minReplLen := 1 + schReqHyps
