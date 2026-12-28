@@ -908,3 +908,50 @@ func TestMinimizeAllCliAndWorkerGuards(t *testing.T) {
 	}
 	pa.SetForbidDummyAlloc(false)
 }
+
+func TestUnifyTimeoutClearsStackPos(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+
+	db.SourceBuf = "$c |- wff $. $v p q r s $. " +
+		"wp $f wff p $. wq $f wff q $. wr $f wff r $. ws $f wff s $. " +
+		"ax $a |- p q r s $.\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+	db.DeclareDummyVars(2)
+
+	ts := db.MathTokenFirst["|-"]
+	vp := db.MathTokenFirst["p"]
+	vq := db.MathTokenFirst["q"]
+	vr := db.MathTokenFirst["r"]
+	vs := db.MathTokenFirst["s"]
+	d1 := db.DummyVarBase + 1
+	d2 := db.DummyVarBase + 2
+
+	schA := MathString{ts, d1, d2}
+	schB := MathString{ts, vp, vq, vr, vs}
+	schBShort := MathString{ts, vp, vq}
+	var st UnifyState
+	unifier.UserMaxUnifTrials = 1
+	unifier.UnifTrialCount = 1
+	if r := unifier.Unify(schA, schB, &st, false); r != 2 {
+		t.Fatalf("expected timeout (2), got %d", r)
+	}
+	unifier.UserMaxUnifTrials = 100000
+	unifier.UnifTrialCount = 0
+	if r := unifier.Unify(schA, schBShort, &st, false); r != 1 {
+		t.Fatalf("expected match (1) after timeout, got %d", r)
+	}
+	if st.StackTop != 1 {
+		t.Fatalf("expected StackTop 1, got %d", st.StackTop)
+	}
+}

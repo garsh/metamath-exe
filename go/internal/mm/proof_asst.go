@@ -588,6 +588,20 @@ func (pa *ProofAssistant) InvalidatePipIndex() {
 	}
 }
 
+// ReleaseLargeScratch drops oversized worker buffers after processing very large proofs.
+func (pa *ProofAssistant) ReleaseLargeScratch() {
+	if cap(pa.Pip.Source) > 2048 || cap(pa.Pip.Proof) > 2048 {
+		pa.Pip = ProofInProgress{}
+	}
+	if cap(pa.sol0Pool) > 512 {
+		pa.sol0Pool = nil
+		pa.sol0PoolLen = 0
+	}
+	if pa.pipIdxPool != nil && cap(pa.pipIdxPool.uniqueTokDepthPool) > 1024*1024 {
+		pa.pipIdxPool = nil
+	}
+}
+
 // SetProveFloatMemo toggles syntax-only ProveFloating memoization for stmt.
 func (pa *ProofAssistant) SetProveFloatMemo(enabled bool, stmt StmtId) {
 	pa.pfMemoEnabled = enabled

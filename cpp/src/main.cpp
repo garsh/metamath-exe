@@ -3504,10 +3504,13 @@ class Session {
             }
             ProofString rawPf = unsquishProof(db_, wp.proofString, wIo);
             if (!wVer.verifyRawProofFast(stmt, rawPf, &wPa.pip)) {
+              wVer.releaseLargeScratch();
               wPa.pip.proof.clear();
+              wPa.releaseLargeScratch();
               res.minRes.needsSerialFallback = true;
               continue;
             }
+            wVer.releaseLargeScratch();
             wPa.pipDummyVars = 0;
             wPa.invalidatePipIndex();
             (void)wPa.takeWorkerNeedsFallback();
@@ -3521,6 +3524,7 @@ class Session {
               if (verbose) res.log = wIo.printString;
             }
             wPa.pip.proof.clear();
+            wPa.releaseLargeScratch();
           }
         });
       }

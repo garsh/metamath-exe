@@ -251,6 +251,19 @@ void ProofAssistant::invalidatePipIndex() {
   if (!pfMemo_.empty()) pfMemo_.clear();
 }
 
+void ProofAssistant::releaseLargeScratch() {
+  if (pip.source.capacity() > 2048U || pip.proof.capacity() > 2048U) {
+    pip = ProofInProgress{};
+  }
+  if (sol0Pool_.capacity() > 512U) {
+    std::vector<Sol0Entry>().swap(sol0Pool_);
+    sol0PoolLen_ = 0;
+  }
+  if (pipIdxPool_ && pipIdxPool_->uniqueTokDepthPool.capacity() > 1024U * 1024U) {
+    pipIdxPool_.reset();
+  }
+}
+
 void ProofAssistant::setProveFloatMemo(bool enabled, StmtId stmt) {
   pfMemoEnabled_ = enabled;
   pfMemoStmt_ = stmt;

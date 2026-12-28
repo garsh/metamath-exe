@@ -47,6 +47,12 @@ class PodBuffer {
   std::size_t size() const noexcept { return size_; }
   std::size_t capacity() const noexcept { return cap_; }
   void clear() noexcept { size_ = 0; }
+  void release() noexcept {
+    std::free(data_);
+    data_ = nullptr;
+    size_ = 0;
+    cap_ = 0;
+  }
 
   void reserve(std::size_t need) {
     if (need <= cap_) return;
@@ -148,6 +154,17 @@ class Verifier {
 
   // Materializes step math strings into db_.wrkProof.stepMathStrings (used by SHOW PROOF).
   void cleanWrkProof();
+
+  // Releases oversized arena/stack buffers after processing very large proofs.
+  void releaseLargeScratch() {
+    if (tokenArena_.capacity() > 4U * 1024U * 1024U) {
+      tokenArena_.release();
+    }
+    if (stepSlices_.capacity() > 8192U) {
+      std::vector<SliceRef>().swap(stepSlices_);
+      std::vector<SliceRef>().swap(rpnSliceStack_);
+    }
+  }
 
   GetStepInfo getStep;
 

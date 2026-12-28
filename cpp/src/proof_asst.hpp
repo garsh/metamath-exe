@@ -190,6 +190,7 @@ class ProofAssistant {
   // Proof-in-progress index and syntax-only ProveFloating memoization controls.
   void invalidatePipIndex();
   void ensurePipIndex();
+  void releaseLargeScratch();
   std::shared_ptr<const PipIndex> pipIdxSnapshot() const noexcept {
     return pipIndexValid_ ? pipIdx_ : nullptr;
   }

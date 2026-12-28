@@ -85,6 +85,17 @@ func NewVerifier(db *Database, parser *Parser, ioCtx *ConsoleIO) *Verifier {
 	}
 }
 
+// ReleaseLargeScratch drops oversized arena/stack buffers after verifying very large proofs.
+func (v *Verifier) ReleaseLargeScratch() {
+	if cap(v.tokenArena) > 4*1024*1024 {
+		v.tokenArena = nil
+	}
+	if cap(v.stepSlices) > 8192 {
+		v.stepSlices = nil
+		v.rpnSliceStack = nil
+	}
+}
+
 func (v *Verifier) sliceData(ref sliceRef) []TokenId {
 	if !ref.valid || ref.length == 0 {
 		return nil

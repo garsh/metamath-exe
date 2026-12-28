@@ -651,6 +651,9 @@ switchVarToB:
   goto scan;
 
 abort:
+  for (long i = 0; i <= state.stackTop; ++i) {
+    stackPos[static_cast<std::size_t>(state.stackUnkVar[static_cast<std::size_t>(i)])] = -1;
+  }
   state.clear();
   return timeoutAbort ? 2 : 0;
 }

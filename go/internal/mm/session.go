@@ -3830,10 +3830,13 @@ func (s *session) handleMinimizeAll() {
 					}
 					rawPf := UnsquishProof(s.db, wp.ProofString, wIo)
 					if !wVer.VerifyRawProofFast(stmt, rawPf, &wPa.Pip) {
+						wVer.ReleaseLargeScratch()
 						wPa.Pip.Proof = wPa.Pip.Proof[:0]
+						wPa.ReleaseLargeScratch()
 						res.minRes.needsSerialFallback = true
 						continue
 					}
+					wVer.ReleaseLargeScratch()
 					wPa.PipDummyVars = 0
 					wPa.InvalidatePipIndex()
 					_ = wPa.TakeWorkerNeedsFallback()
@@ -3849,6 +3852,7 @@ func (s *session) handleMinimizeAll() {
 						}
 					}
 					wPa.Pip.Proof = wPa.Pip.Proof[:0]
+					wPa.ReleaseLargeScratch()
 				}
 			}()
 		}

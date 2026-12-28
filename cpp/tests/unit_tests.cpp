@@ -795,6 +795,49 @@ bool test_minimize_all_cli_and_worker_guards() {
   return true;
 }
 
+bool test_unify_timeout_clears_stackpos() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Unifier unifier(db, io);
+
+  db.sourceBuf =
+      "$c |- wff $. $v p q r s $. "
+      "wp $f wff p $. wq $f wff q $. wr $f wff r $. ws $f wff s $. "
+      "ax $a |- p q r s $.\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+  db.declareDummyVars(2);
+
+  const TokenId ts = db.mathTokenFirst["|-"];
+  const TokenId vp = db.mathTokenFirst["p"];
+  const TokenId vq = db.mathTokenFirst["q"];
+  const TokenId vr = db.mathTokenFirst["r"];
+  const TokenId vs = db.mathTokenFirst["s"];
+  const TokenId d1 = db.dummyVarBase + 1;
+  const TokenId d2 = db.dummyVarBase + 2;
+
+  MathString schA = {ts, d1, d2};
+  MathString schB = {ts, vp, vq, vr, vs};
+  MathString schBShort = {ts, vp, vq};
+  UnifyState st;
+  // Force timeout mid-search while d1/d2 are on the unification stack.
+  unifier.userMaxUnifTrials = 1;
+  unifier.unifTrialCount = 1;
+  CHECK(unifier.unify(schA, schB, st, false) == 2);
+  // Subsequent unify reusing d1/d2 must succeed cleanly (no stale stackPos_ / BUG 1904).
+  unifier.userMaxUnifTrials = 100000;
+  unifier.unifTrialCount = 0;
+  CHECK(unifier.unify(schA, schBShort, st, false) == 1);
+  CHECK(st.stackTop == 1);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -816,6 +859,7 @@ int main() {
   runTest(test_minimize_cand_index_depth_and_fallback, "pa::minimize_cand_index_depth_and_fallback");
   runTest(test_depth_runs_and_single_var_unify, "pa::depth_runs_and_single_var_unify");
   runTest(test_minimize_all_cli_and_worker_guards, "pa::minimize_all_cli_and_worker_guards");
+  runTest(test_unify_timeout_clears_stackpos, "unifier::timeout_clears_stackpos");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);
