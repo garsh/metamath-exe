@@ -2042,12 +2042,17 @@ func (s *session) handleProve(proofSavedFlag *bool) {
 	if s.db.WrkProof.ErrorSeverity > 1 {
 		s.io.Print("The starting proof has a severe error.  It will not be used.\n")
 		startPf = ProofString{ProofUnknown}
+		s.verifier.CleanWrkProof()
+		s.pa.InitProofStruct(startPf, stmt)
+	} else if s.db.WrkProof.ErrorSeverity == 0 {
+		startPf = slices.Clone(s.db.WrkProof.ProofString)
+		s.verifier.CleanWrkProof()
+		s.pa.InitProofStructFast(startPf, stmt)
 	} else {
 		startPf = slices.Clone(s.db.WrkProof.ProofString)
+		s.verifier.CleanWrkProof()
+		s.pa.InitProofStruct(startPf, stmt)
 	}
-	s.verifier.CleanWrkProof()
-
-	s.pa.InitProofStruct(startPf, stmt)
 	s.io.Print("You will be working on statement (from \"SHOW STATEMENT %s\"):\n",
 		s.stmtLabel(stmt))
 	s.cmds.TypeStatement(stmt, true, false, false, false)
@@ -2595,13 +2600,24 @@ func (s *session) handleMinimizeWith() {
 	saveOrig := s.pa.Pip.Clone()
 	var origPipIdx *pipIndex
 	var save1stPass ProofInProgress
-	origComp := CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
-	curComp := origComp
+	origCompReady := false
+	origComp := ""
+	curComp := ""
 	forwardComp := ""
-	origCompLen := len(origComp)
-	oldCompLen := origCompLen
+	origCompLen := 0
+	oldCompLen := 0
 	forwardCompLen := 0
 	forwardLen := 0
+	ensureOrigComp := func() {
+		if origCompReady {
+			return
+		}
+		origComp = CompressProof(s.db, SquishProof(s.db, saveOrig.Proof, s.io), proveStmt, false, s.io)
+		origCompLen = len(origComp)
+		oldCompLen = origCompLen
+		curComp = origComp
+		origCompReady = true
+	}
 	var traceProofFlags []byte
 	traceTrialFlags := make([]byte, s.db.NumStatements+1)
 	var dummyUnproved []StmtId
@@ -2704,9 +2720,36 @@ func (s *session) handleMinimizeWith() {
 			return (forwFlag && k < kEnd) || (!forwFlag && k > kEnd)
 		}
 
+		exactLabelList := !s.db.HasDuplicateLabels && !strings.ContainsAny(s.cli.FullArg[1], "*?~%")
 		var eligible []StmtId
 		eligPos := 0
-		if useParallel {
+		if exactLabelList {
+			nEntries := NumEntries(s.cli.FullArg[1])
+			eligible = make([]StmtId, 0, nEntries)
+			for ei := 1; ei <= nEntries; ei++ {
+				sk := s.db.LookupLabel(Entry(ei, s.cli.FullArg[1]))
+				if sk < 1 || sk >= proveStmt {
+					continue
+				}
+				if _, _, _, ok := isEligible(sk); ok {
+					eligible = append(eligible, sk)
+				}
+			}
+			if forwFlag {
+				slices.Sort(eligible)
+			} else {
+				slices.SortFunc(eligible, func(a, b StmtId) int {
+					if a > b {
+						return -1
+					}
+					if a < b {
+						return 1
+					}
+					return 0
+				})
+			}
+			eligible = slices.Compact(eligible)
+		} else if useParallel {
 			eligible = make([]StmtId, 0, int(proveStmt)/3)
 			for sk := kStart; inRange(sk); sk += kStep {
 				if _, _, _, ok := isEligible(sk); ok {
@@ -2714,12 +2757,14 @@ func (s *session) handleMinimizeWith() {
 				}
 			}
 		}
+		useEligibleList := exactLabelList || useParallel
+		tinyExactSkip := exactLabelList && !mayGrow && len(eligible) <= 4
 
 		for k := kStart; inRange(k); {
 			var t byte
 			var kLbl string
 			var firstHit MinimizeHit
-			if useParallel && len(s.pa.Pip.Proof) >= 64 {
+			if useEligibleList {
 				if eligPos >= len(eligible) {
 					break
 				}
@@ -2727,7 +2772,7 @@ func (s *session) handleMinimizeWith() {
 					prntStatus = 1
 				}
 				rem := len(eligible) - eligPos
-				if rem >= 8 {
+				if useParallel && len(s.pa.Pip.Proof) >= 64 && rem >= 8 {
 					s.db.EnsureAssertionIndex()
 					if TokenId(s.db.maxAssertionReqVars)+s.pa.PipDummyVars > s.db.DummyVars {
 						s.pa.DeclareDummyVars(TokenId(s.db.maxAssertionReqVars) + s.pa.PipDummyVars - s.db.DummyVars)
@@ -2809,6 +2854,9 @@ func (s *session) handleMinimizeWith() {
 				}
 				t = s.db.Statements[k].Type
 				kLbl = s.stmtLabel(k)
+				if tinyExactSkip && len(s.pa.Pip.Proof) <= 1+len(s.db.ReqHypSpan(k)) {
+					continue
+				}
 			} else {
 				var ok bool
 				_, t, kLbl, ok = isEligible(k)
@@ -2896,6 +2944,7 @@ func (s *session) handleMinimizeWith() {
 			newCompLen := 0
 			hasReqDv := len(s.db.ReqDisjASpan(k)) > 0
 			if hasReqDv || !mayGrow {
+				ensureOrigComp()
 				newComp = CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
 				newCompLen = len(newComp)
 				if !mayGrow && newCompLen > oldCompLen {
@@ -2986,7 +3035,7 @@ func (s *session) handleMinimizeWith() {
 		}
 	}
 
-	if !mayGrow && curComp != "" {
+	if !mayGrow && origCompReady && curComp != "" {
 		s.cachedCompStmt = proveStmt
 		s.cachedCompSource = slices.Clone(s.pa.Pip.Proof)
 		s.cachedCompStr = curComp

@@ -504,3 +504,78 @@ func TestParallelVerifyProofsParity(t *testing.T) {
 		t.Fatalf("expected mismatch error for bad50, got: %s", out)
 	}
 }
+
+func TestFastInitProofStructParity(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	ver := NewVerifier(db, parser, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+	paSlow := NewProofAssistant(db, parser, ver, unifier, ioCtx)
+	paFast := NewProofAssistant(db, parser, ver, unifier, ioCtx)
+
+	db.SourceBuf = "$c |- ( ) -> wff $. $v p q r $. " +
+		"wp $f wff p $. wq $f wff q $. wr $f wff r $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"ax1 $a |- ( p -> ( q -> p ) ) $. " +
+		"ax2 $a |- ( ( p -> ( q -> r ) ) -> ( ( p -> q ) -> ( p -> r ) ) ) $. " +
+		"${ mp.1 $e |- p $. mp.2 $e |- ( p -> q ) $. mp $a |- q $. $} " +
+		"thm $p |- ( p -> p ) $= " +
+		"wp wp wp wi wi " +
+		"wp wp wi " +
+		"wp wp ax1 " +
+		"wp wp wp wi wp wi wi " +
+		"wp wp wp wi wi wp wp wi wi " +
+		"wp wp wp wi ax1 " +
+		"wp wp wp wi wp ax2 mp " +
+		"mp $.\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+
+	thm := db.LookupLabel("thm")
+	if thm <= 0 {
+		t.Fatal("thm not found")
+	}
+	if pr := parser.ParseProof(thm); pr != 0 {
+		t.Fatalf("ParseProof failed (%d): %s", pr, ioCtx.PrintString.String())
+	}
+	pf := slices.Clone(db.WrkProof.ProofString)
+
+	paSlow.InitProofStruct(pf, thm)
+	if !paFast.InitProofStructFast(pf, thm) {
+		t.Fatal("expected InitProofStructFast to take fast path")
+	}
+	if !slices.Equal(paSlow.Pip.Proof, paFast.Pip.Proof) {
+		t.Fatal("proof mismatch")
+	}
+	if len(paSlow.Pip.Source) != len(paFast.Pip.Source) {
+		t.Fatal("source len mismatch")
+	}
+	for i := range paSlow.Pip.Source {
+		if !slices.Equal(paSlow.Pip.Source[i], paFast.Pip.Source[i]) {
+			t.Fatalf("source[%d] mismatch", i)
+		}
+		if !slices.Equal(paSlow.Pip.Target[i], paFast.Pip.Target[i]) {
+			t.Fatalf("target[%d] mismatch", i)
+		}
+	}
+	if paFast.PipDummyVars != 0 {
+		t.Fatalf("expected 0 dummy vars, got %d", paFast.PipDummyVars)
+	}
+
+	// Incomplete proof must fall back cleanly.
+	paFast.Pip.Clear()
+	if paFast.InitProofStructFast(ProofString{ProofUnknown}, thm) {
+		t.Fatal("expected incomplete proof to fall back")
+	}
+	if len(paFast.Pip.Proof) != 1 || paFast.Pip.Proof[0] != ProofUnknown {
+		t.Fatal("unexpected fallback proof")
+	}
+}

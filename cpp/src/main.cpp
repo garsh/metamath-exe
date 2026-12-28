@@ -1785,12 +1785,17 @@ class Session {
     if (db_.wrkProof.errorSeverity > 1) {
       io_.print("The starting proof has a severe error.  It will not be used.\n");
       startPf.push_back(kProofUnknown);
+      verifier_.cleanWrkProof();
+      pa_.initProofStruct(startPf, s);
+    } else if (db_.wrkProof.errorSeverity == 0) {
+      startPf = db_.wrkProof.proofString;
+      verifier_.cleanWrkProof();
+      pa_.initProofStructFast(startPf, s);
     } else {
       startPf = db_.wrkProof.proofString;
+      verifier_.cleanWrkProof();
+      pa_.initProofStruct(startPf, s);
     }
-    verifier_.cleanWrkProof();
-
-    pa_.initProofStruct(startPf, s);
     io_.print("You will be working on statement (from \"SHOW STATEMENT %s\"):\n",
               stmtLabel(s).c_str());
     cmds_.typeStatement(s, true, false, false, false);
@@ -2283,14 +2288,22 @@ class Session {
     const ProofInProgress saveOrig = pa_.pip;
     std::shared_ptr<const PipIndex> origPipIdx;
     ProofInProgress save1stPass;
-    std::string origComp =
-        compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
-    std::string curComp = origComp;
+    bool origCompReady = false;
+    std::string origComp;
+    std::string curComp;
     std::string forwardComp;
-    long origCompLen = static_cast<long>(origComp.size());
-    long oldCompLen = origCompLen;
+    long origCompLen = 0;
+    long oldCompLen = 0;
     long forwardCompLen = 0;
     long forwardLen = 0;
+    auto ensureOrigComp = [&]() {
+      if (origCompReady) return;
+      origComp = compressProof(db_, squishProof(db_, saveOrig.proof, io_), proveStmt, false, io_);
+      origCompLen = static_cast<long>(origComp.size());
+      oldCompLen = origCompLen;
+      curComp = origComp;
+      origCompReady = true;
+    };
     std::vector<uint8_t> traceProofFlags;
     std::vector<uint8_t> traceTrialFlags;
     std::vector<StmtId> dummyUnproved;
@@ -2375,7 +2388,11 @@ class Session {
         return forwFlag ? (k < kEnd) : (k > kEnd);
       };
 
-      // Pre-collect eligible candidates for the pass when running in parallel.
+      const bool exactLabelList =
+          !db_.hasDuplicateLabels &&
+          cli_.fullArg[1].find_first_of("*?~%") == std::string::npos;
+
+      // Pre-collect eligible candidates for the pass when running in parallel or exact-label mode.
       std::vector<StmtId> eligible;
       std::size_t eligPos = 0;
       std::vector<std::unique_ptr<MinimizeWorker>> workers;
@@ -2494,12 +2511,32 @@ class Session {
       };
 
       std::unique_ptr<MinPool> pool;
-      if (useParallel) {
+      if (exactLabelList) {
+        const long nEntries = numEntries(cli_.fullArg[1]);
+        eligible.reserve(static_cast<std::size_t>(nEntries));
+        for (long ei = 1; ei <= nEntries; ++ei) {
+          const std::string_view name = entryView(ei, cli_.fullArg[1]);
+          const StmtId sk = db_.lookupLabel(name);
+          if (sk < 1 || sk >= proveStmt) continue;
+          char tmpT = 0;
+          if (isEligible(sk, tmpT)) eligible.push_back(sk);
+        }
+        if (forwFlag) {
+          std::sort(eligible.begin(), eligible.end());
+        } else {
+          std::sort(eligible.begin(), eligible.end(), std::greater<StmtId>());
+        }
+        eligible.erase(std::unique(eligible.begin(), eligible.end()), eligible.end());
+      }
+      const bool useEligibleList = exactLabelList || useParallel;
+      if (useParallel && !exactLabelList) {
         eligible.reserve(static_cast<std::size_t>(proveStmt) / 3);
         for (StmtId sk = kStart; inRange(sk); sk += kStep) {
           char tmpT = 0;
           if (isEligible(sk, tmpT)) eligible.push_back(sk);
         }
+      }
+      if (useParallel && eligible.size() >= 8) {
         workers.resize(numWorkers);
         workerHits.resize(numWorkers);
         db_.ensureAssertionIndex();
@@ -2509,14 +2546,16 @@ class Session {
         pool->start(numWorkers);
       }
 
+      const bool tinyExactSkip = exactLabelList && !mayGrow && eligible.size() <= 4;
+
       for (StmtId k = kStart; inRange(k);) {
         char t = 0;
         ProofAssistant::MinimizeHit firstHit;
-        if (useParallel && pa_.pip.proof.size() >= 64) {
+        if (useEligibleList) {
           if (eligPos >= eligible.size()) break;
           if (prntStatus == 0) prntStatus = 1;
-          const std::size_t rem = eligible.size() - eligPos;
-          if (rem >= 8) {
+          if (useParallel && pool && pa_.pip.proof.size() >= 64 &&
+              (eligible.size() - eligPos) >= 8) {
             db_.ensureAssertionIndex();
             const long needDummies = db_.maxAssertionReqVars() + pa_.pipDummyVars;
             if (needDummies > db_.dummyVars) {
@@ -2540,6 +2579,7 @@ class Session {
               workersSynced = true;
             }
 
+            const std::size_t rem = eligible.size() - eligPos;
             const std::size_t nW = std::min(numWorkers, rem);
             const std::size_t hit = pool->run(eligible, eligPos, proveStmt, nW, workers, workerHits);
             if (hit >= eligible.size()) {
@@ -2555,6 +2595,11 @@ class Session {
             k = eligible[eligPos++];
           }
           t = db_.statements[static_cast<std::size_t>(k)].type;
+          if (tinyExactSkip &&
+              static_cast<long>(pa_.pip.proof.size()) <=
+                  1 + static_cast<long>(db_.reqHypSpan(k).size())) {
+            continue;
+          }
         } else {
           if (!isEligible(k, t)) {
             k += kStep;
@@ -2630,6 +2675,7 @@ class Session {
         long newCompLen = 0;
         const bool hasReqDv = !db_.reqDisjASpan(k).empty();
         if (hasReqDv || !mayGrow) {
+          ensureOrigComp();
           newComp = compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
           newCompLen = static_cast<long>(newComp.size());
           if (!mayGrow && newCompLen > oldCompLen) {
@@ -2725,7 +2771,7 @@ class Session {
       }
     }
 
-    if (!mayGrow && !curComp.empty()) {
+    if (!mayGrow && origCompReady && !curComp.empty()) {
       cachedCompStmt_ = proveStmt;
       cachedCompSource_ = pa_.pip.proof;
       cachedCompStr_ = std::move(curComp);

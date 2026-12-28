@@ -228,6 +228,7 @@ void ProofAssistant::resetAll() {
   pfMemoEnabled_ = false;
   pfMemoStmt_ = 0;
   invalidatePipIndex();
+  pipIdxPool_.reset();
 }
 
 void ProofAssistant::invalidatePipIndex() {
@@ -254,19 +255,58 @@ void ProofAssistant::ensurePipIndex() {
            mathToks[static_cast<std::size_t>(tok)].tokenType == kTokCon;
   };
 
-  auto idx = std::make_shared<PipIndex>();
-  idx->targetSteps.reserve(std::min<std::size_t>(plen, 4096));
-  idx->stepHasDummy.assign(plen, 0);
-  idx->stepSublen.assign(plen, 1);
-  idx->stepUniqueId.assign(plen, -1);
-  idx->stepsByFirstCon.assign(nToks, {});
-  idx->stepsByCon.assign(nToks, {});
-  idx->maxSublenByCon.assign(nToks, 0);
-  idx->prevSameTarget.assign(plen, -1);
+  std::shared_ptr<PipIndex> idx;
+  if (pipIdxPool_ && pipIdxPool_.use_count() == 1) {
+    idx = pipIdxPool_;
+    idx->targetSteps.clear();
+    idx->stepHasDummy.assign(plen, 0);
+    idx->stepSublen.assign(plen, 1);
+    idx->stepUniqueId.assign(plen, -1);
+    idx->uniqueRepStep.clear();
+    idx->uniqueFirstCon.clear();
+    idx->uniqueSecondCon.clear();
+    idx->uniqueLastCon.clear();
+    idx->uniqueConstMask.clear();
+    if (idx->stepsByFirstCon.size() != nToks) {
+      idx->stepsByFirstCon.assign(nToks, {});
+    } else {
+      for (TokenId tok : idx->usedFirstCons) {
+        idx->stepsByFirstCon[static_cast<std::size_t>(tok)].clear();
+      }
+    }
+    idx->usedFirstCons.clear();
+    idx->stepsByVarFirst.clear();
+    if (idx->stepsByCon.size() != nToks) {
+      idx->stepsByCon.assign(nToks, {});
+      idx->maxSublenByCon.assign(nToks, 0);
+    } else {
+      for (TokenId tok : idx->usedCons) {
+        idx->stepsByCon[static_cast<std::size_t>(tok)].clear();
+        idx->maxSublenByCon[static_cast<std::size_t>(tok)] = 0;
+      }
+    }
+    idx->usedCons.clear();
+    idx->dummySteps.clear();
+    idx->prevSameTarget.assign(plen, -1);
+  } else {
+    idx = std::make_shared<PipIndex>();
+    idx->targetSteps.reserve(std::min<std::size_t>(plen, 4096));
+    idx->stepHasDummy.assign(plen, 0);
+    idx->stepSublen.assign(plen, 1);
+    idx->stepUniqueId.assign(plen, -1);
+    idx->stepsByFirstCon.assign(nToks, {});
+    idx->stepsByCon.assign(nToks, {});
+    idx->maxSublenByCon.assign(nToks, 0);
+    idx->prevSameTarget.assign(plen, -1);
+    pipIdxPool_ = idx;
+  }
 
   // Single O(N) forward stack pass for stepSublen.
-  std::vector<long> stack;
-  stack.reserve(std::min<std::size_t>(plen, 64));
+  auto& stack = pipStack_;
+  stack.clear();
+  if (stack.capacity() < std::min<std::size_t>(plen, 64)) {
+    stack.reserve(std::min<std::size_t>(plen, 64));
+  }
   for (std::size_t step = 0; step < plen; ++step) {
     const StmtId stmt = ap.proof[step];
     long sz = 1;
@@ -286,9 +326,10 @@ void ProofAssistant::ensurePipIndex() {
   }
 
   // Forward pass: targetSteps, unique target IDs, prevSameTarget, dummy flags.
-  std::unordered_map<uint64_t, std::vector<int32_t>> uniqueMap;
-  uniqueMap.reserve(std::min<std::size_t>(plen, 1024));
-  std::vector<long> lastStepForUid;
+  auto& uniqueMap = pipUniqueMap_;
+  uniqueMap.clear();
+  auto& lastStepForUid = pipLastStepForUid_;
+  lastStepForUid.clear();
   for (std::size_t step = 0; step < plen; ++step) {
     const std::span<const TokenId> tgt = ap.target[step];
     if (tgt.empty()) continue;
@@ -338,7 +379,9 @@ void ProofAssistant::ensurePipIndex() {
     if (uid < 0) continue;
     const TokenId f = idx->uniqueFirstCon[static_cast<std::size_t>(uid)];
     if (f >= 0) {
-      idx->stepsByFirstCon[static_cast<std::size_t>(f)].push_back(step);
+      auto& bucket = idx->stepsByFirstCon[static_cast<std::size_t>(f)];
+      if (bucket.empty()) idx->usedFirstCons.push_back(f);
+      bucket.push_back(step);
     } else {
       idx->stepsByVarFirst.push_back(step);
     }
@@ -347,8 +390,11 @@ void ProofAssistant::ensurePipIndex() {
   // Inverted constant index (ascending step indices) over non-dummy steps.
   const uint8_t* isVar = db_.tokenIsVar.data();
   const std::size_t isVarSz = db_.tokenIsVar.size();
-  std::vector<uint32_t> conSeen(nToks, 0);
-  uint32_t conGen = 0;
+  if (pipConSeen_.size() < nToks) {
+    pipConSeen_.assign(nToks, 0);
+    pipConGen_ = 0;
+  }
+  auto& conSeen = pipConSeen_;
   for (std::size_t step = 0; step < plen; ++step) {
     if (idx->stepHasDummy[step]) {
       idx->dummySteps.push_back(static_cast<int32_t>(step));
@@ -357,10 +403,11 @@ void ProofAssistant::ensurePipIndex() {
     const std::span<const TokenId> tgt = ap.target[step];
     if (tgt.empty()) continue;
     const int32_t slen = static_cast<int32_t>(idx->stepSublen[step]);
-    if (++conGen == 0) {
+    if (++pipConGen_ == 0) {
       std::fill(conSeen.begin(), conSeen.end(), 0);
-      conGen = 1;
+      pipConGen_ = 1;
     }
+    const uint32_t conGen = pipConGen_;
     for (TokenId tok : tgt) {
       if (tok < 0 || static_cast<std::size_t>(tok) >= nToks) continue;
       if (static_cast<std::size_t>(tok) < isVarSz ? (isVar[static_cast<std::size_t>(tok)] != 0)
@@ -370,12 +417,14 @@ void ProofAssistant::ensurePipIndex() {
       const std::size_t ut = static_cast<std::size_t>(tok);
       if (conSeen[ut] == conGen) continue;
       conSeen[ut] = conGen;
-      idx->stepsByCon[ut].push_back(static_cast<int32_t>(step));
+      auto& bucket = idx->stepsByCon[ut];
+      if (bucket.empty()) idx->usedCons.push_back(tok);
+      bucket.push_back(static_cast<int32_t>(step));
       if (slen > idx->maxSublenByCon[ut]) idx->maxSublenByCon[ut] = slen;
     }
   }
 
-  pipIdx_ = std::move(idx);
+  pipIdx_ = idx;
   pipIndexValid_ = true;
 }
 
@@ -3619,6 +3668,19 @@ void ProofAssistant::initProofStruct(ProofInProgress& proofStruct,
 
 void ProofAssistant::initProofStruct(std::span<const StmtId> proof, StmtId proveStmt) {
   initProofStruct(pip, proof, proveStmt);
+}
+
+bool ProofAssistant::initProofStructFast(std::span<const StmtId> proof, StmtId proveStmt) {
+  if (!pip.proof.empty()) io_.bug(1876);
+  ProofString tmpProof = unsquishProof(db_, proof, io_);
+  if (!tmpProof.empty() && proveStmt >= 1 && proveStmt <= db_.numStatements &&
+      verifier_.verifyRawProofFast(proveStmt, tmpProof, &pip)) {
+    pipDummyVars = 0;
+    invalidatePipIndex();
+    return true;
+  }
+  initProofStruct(pip, proof, proveStmt);
+  return false;
 }
 
 long ProofAssistant::processUndoStack(ProofInProgress& proofStruct,

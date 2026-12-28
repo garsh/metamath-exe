@@ -13,6 +13,8 @@
 
 namespace mm {
 
+struct ProofInProgress;
+
 // Uninitialized contiguous POD buffer to avoid std::vector::resize zero-fill
 // immediately before memcpy in Verifier::tryFastAssignVar.
 template <typename T>
@@ -133,6 +135,12 @@ class Verifier {
   // Thread-safe fast-path verifier for clean proofs loaded into caller-owned wp.
   // Returns true iff verified cleanly without needing assignVar fallback or diagnostics.
   bool verifyProofFast(StmtId statemNum, const WorkingProof& wp);
+
+  // Thread-safe fast-path verifier over an unsquished raw proof (all StmtId >= 1).
+  // If outPip != nullptr and verification succeeds, populates outPip's proof, source,
+  // target, and empty user arrays directly without re-unifying in ProofAssistant.
+  bool verifyRawProofFast(StmtId statemNum, std::span<const StmtId> rawProof,
+                          ProofInProgress* outPip = nullptr);
 
   // Materializes step math strings into db_.wrkProof.stepMathStrings (used by SHOW PROOF).
   void cleanWrkProof();

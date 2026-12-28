@@ -455,6 +455,62 @@ bool test_const_run_subsequence_filter() {
   return true;
 }
 
+bool test_fast_init_proof_struct_parity() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Verifier ver(db, parser, io);
+  Unifier unifier(db, io);
+  ProofAssistant paSlow(db, parser, ver, unifier, io);
+  ProofAssistant paFast(db, parser, ver, unifier, io);
+
+  db.sourceBuf =
+      "$c |- ( ) -> wff $. $v p q r $. "
+      "wp $f wff p $. wq $f wff q $. wr $f wff r $. "
+      "wi $a wff ( p -> q ) $. "
+      "ax1 $a |- ( p -> ( q -> p ) ) $. "
+      "ax2 $a |- ( ( p -> ( q -> r ) ) -> ( ( p -> q ) -> ( p -> r ) ) ) $. "
+      "${ mp.1 $e |- p $. mp.2 $e |- ( p -> q ) $. mp $a |- q $. $} "
+      "thm $p |- ( p -> p ) $= "
+      "wp wp wp wi wi "
+      "wp wp wi "
+      "wp wp ax1 "
+      "wp wp wp wi wp wi wi "
+      "wp wp wp wi wi wp wp wi wi "
+      "wp wp wp wi ax1 "
+      "wp wp wp wi wp ax2 mp "
+      "mp $.\n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+
+  const StmtId thm = db.lookupLabel("thm");
+  CHECK(thm > 0);
+  const char pr = parser.parseProof(thm);
+  if (pr != 0) std::printf("  parseProof=%d io=%s\n", static_cast<int>(pr), io.printString.c_str());
+  CHECK(pr == 0);
+  ProofString pf = db.wrkProof.proofString;
+
+  paSlow.initProofStruct(pf, thm);
+  CHECK(paFast.initProofStructFast(pf, thm));
+  CHECK(paSlow.pip.proof == paFast.pip.proof);
+  CHECK(paSlow.pip.source == paFast.pip.source);
+  CHECK(paSlow.pip.target == paFast.pip.target);
+  CHECK(paSlow.pip.user == paFast.pip.user);
+  CHECK(paFast.pipDummyVars == 0);
+
+  // Incomplete proof must fall back cleanly and return false.
+  paFast.pip.clear();
+  ProofString incPf = {kProofUnknown};
+  CHECK(!paFast.initProofStructFast(incPf, thm));
+  CHECK(paFast.pip.proof.size() == 1 && paFast.pip.proof[0] == kProofUnknown);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +527,7 @@ int main() {
   runTest(test_parallel_minimize_worker_parity, "pa::parallel_minimize_worker_parity");
   runTest(test_parallel_verify_proofs_parity, "verify::parallel_verify_proofs_parity");
   runTest(test_const_run_subsequence_filter, "pa::const_run_subsequence_filter");
+  runTest(test_fast_init_proof_struct_parity, "pa::fast_init_proof_struct_parity");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

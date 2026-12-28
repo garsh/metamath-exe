@@ -70,6 +70,9 @@ struct PipIndex {
   std::vector<int32_t> maxSublenByCon;
   std::vector<int32_t> dummySteps;
   std::vector<long> prevSameTarget;
+  // Touched bucket tracking for O(touched) reuse across rebuilds.
+  std::vector<TokenId> usedFirstCons;
+  std::vector<TokenId> usedCons;
 };
 
 struct MinimizeWorker;
@@ -242,6 +245,8 @@ class ProofAssistant {
                        std::span<const StmtId> proof,
                        StmtId proveStmt);
   void initProofStruct(std::span<const StmtId> proof, StmtId proveStmt);
+  // Fast path: uses Verifier::verifyRawProofFast when complete & clean, else falls back.
+  bool initProofStructFast(std::span<const StmtId> proof, StmtId proveStmt);
 
   // Handle PUSH/UNDO/REDO/NEW_SIZE/GET_SIZE/GET_STATUS commands.
   long processUndoStack(ProofInProgress& proofStruct,
@@ -350,7 +355,13 @@ class ProofAssistant {
 
   // Cached proof-in-progress lookup index and syntax-only ProveFloating memo.
   std::shared_ptr<const PipIndex> pipIdx_;
+  std::shared_ptr<PipIndex> pipIdxPool_;
   bool pipIndexValid_ = false;
+  std::vector<long> pipStack_;
+  std::unordered_map<uint64_t, std::vector<int32_t>> pipUniqueMap_;
+  std::vector<long> pipLastStepForUid_;
+  std::vector<uint32_t> pipConSeen_;
+  uint32_t pipConGen_ = 0;
   std::vector<uint32_t> stmtMatchStamp_;
   std::vector<uint8_t> stmtMatchVal_;
   std::vector<int32_t> stmtMatchSolIdx_;

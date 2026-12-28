@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "proof_asst.hpp"
+
 namespace mm {
 namespace {
 
@@ -352,6 +354,88 @@ bool Verifier::verifyProofFast(StmtId statemNum, const WorkingProof& wp) {
     const TokenId* fp = slicePtr(finalSlice);
     if (std::memcmp(fp, expected.data(), expected.size() * sizeof(TokenId)) != 0) {
       return false;
+    }
+  }
+  return true;
+}
+
+bool Verifier::verifyRawProofFast(StmtId statemNum, std::span<const StmtId> rawProof,
+                                  ProofInProgress* outPip) {
+  if (statemNum < 1 || statemNum > db_.numStatements) return false;
+  if (db_.statements[static_cast<std::size_t>(statemNum)].type != kStmtP) return false;
+  const std::size_t plen = rawProof.size();
+  if (plen == 0) return false;
+
+  ensureScratchSize();
+  tokenArena_.clear();
+  if (stepSlices_.size() < plen) {
+    stepSlices_.resize(plen);
+  }
+  if (rpnSliceStack_.size() < plen + 4) {
+    rpnSliceStack_.resize(plen + 4);
+  }
+  cachedDisjStmt_ = -1;
+  buildTheoremDisjCache(statemNum);
+
+  const Statement* stmts = db_.statements.data();
+  const StmtId numStmts = db_.numStatements;
+  SliceRef* slices = stepSlices_.data();
+  SliceRef* rpn = rpnSliceStack_.data();
+  std::size_t sp = 0;
+
+  for (std::size_t step = 0; step < plen; ++step) {
+    const StmtId stmt = rawProof[step];
+    if (stmt < 1 || stmt > numStmts) return false;
+    const Statement& st = stmts[static_cast<std::size_t>(stmt)];
+    if (st.type == kStmtE || st.type == kStmtF) {
+      const SliceRef sl{st.mathOffset, st.mathLen, true, true};
+      slices[step] = sl;
+      rpn[sp++] = sl;
+      continue;
+    }
+    if (st.type != kStmtA && st.type != kStmtP) return false;
+    if (!st.canFastVerify) return false;
+    const std::size_t numReqHyp = st.reqHypLen;
+    if (sp < numReqHyp) return false;
+    const std::size_t base = sp - numReqHyp;
+    SliceRef outSlice{};
+    if (!tryFastAssignVar(stmt, std::span<const SliceRef>(rpn + base, numReqHyp), outSlice)) {
+      return false;
+    }
+    slices[step] = outSlice;
+    rpn[base] = outSlice;
+    sp = base + 1;
+  }
+
+  if (sp != 1) return false;
+  const SliceRef finalSlice = rpn[0];
+  const auto expected = db_.mathSpan(statemNum);
+  if (!finalSlice.valid || finalSlice.length != expected.size()) return false;
+  if (!expected.empty()) {
+    const TokenId* fp = slicePtr(finalSlice);
+    if (std::memcmp(fp, expected.data(), expected.size() * sizeof(TokenId)) != 0) {
+      return false;
+    }
+  }
+
+  if (outPip) {
+    outPip->proof.assign(rawProof.begin(), rawProof.end());
+    outPip->source.resize(plen);
+    outPip->target.resize(plen);
+    outPip->user.resize(plen);
+    for (std::size_t step = 0; step < plen; ++step) {
+      const SliceRef sl = slices[step];
+      const TokenId* ptr = slicePtr(sl);
+      auto& src = outPip->source[step];
+      auto& tgt = outPip->target[step];
+      if (ptr && sl.length > 0) {
+        src.assign(ptr, ptr + sl.length);
+        tgt.assign(ptr, ptr + sl.length);
+      } else {
+        src.clear();
+        tgt.clear();
+      }
+      outPip->user[step].clear();
     }
   }
   return true;

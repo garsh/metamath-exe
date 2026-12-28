@@ -37,6 +37,9 @@ type pipIndex struct {
 	maxSublenByCon []int32
 	dummySteps     []int32
 	prevSameTarget []int
+	// Touched bucket tracking for O(touched) reuse across rebuilds.
+	usedFirstCons []TokenId
+	usedCons      []TokenId
 }
 
 const (
@@ -382,7 +385,14 @@ type ProofAssistant struct {
 
 	// Pip.Target lookup index and syntax-only ProveFloating memoization.
 	pipIdx         *pipIndex
+	pipIdxPool     *pipIndex
+	pipIdxShared   bool
 	pipIndexValid  bool
+	pipStack       []int
+	pipUniqueMap   map[uint64][]int32
+	pipLastUidStep []int
+	pipConSeen     []uint32
+	pipConGen      uint32
 	stmtMatchStamp  []uint32
 	stmtMatchVal    []uidState
 	stmtMatchSolIdx []int32
@@ -432,6 +442,7 @@ type pfFrame struct {
 // NewMinimizeWorker builds a worker ProofAssistant sharing read-only Database, Pip, and pipIdx
 // with parent, using isolated scratch buffers and quiet ConsoleIO for race-free speculative screening.
 func NewMinimizeWorker(parent *ProofAssistant) *ProofAssistant {
+	parent.pipIdxShared = true
 	wio := NewConsoleIO()
 	wio.OutputToString = true
 	w := &ProofAssistant{
@@ -456,6 +467,7 @@ func NewMinimizeWorker(parent *ProofAssistant) *ProofAssistant {
 
 // SyncMinimizeWorker refreshes the worker's read-only view of parent's proof snapshot and caches.
 func (w *ProofAssistant) SyncMinimizeWorker(parent *ProofAssistant) {
+	parent.pipIdxShared = true
 	w.Pip = parent.Pip
 	w.pipIdx = parent.pipIdx
 	w.pipIndexValid = parent.pipIndexValid
@@ -515,6 +527,8 @@ func (pa *ProofAssistant) ResetAll() {
 	pa.pfMemoStmt = 0
 	pa.varDummyMap = nil
 	pa.InvalidatePipIndex()
+	pa.pipIdxPool = nil
+	pa.pipIdxShared = false
 }
 
 func (pa *ProofAssistant) clearSol0PoolRefs() {
@@ -559,19 +573,73 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		return tok >= 0 && int(tok) < nToks && mathToks[tok].TokenType == TokCon
 	}
 
-	idx := &pipIndex{
-		targetSteps:     make(map[uint64][]int, min(plen, 4096)),
-		stepHasDummy:    make([]bool, plen),
-		stepSublen:      make([]int, plen),
-		stepUniqueId:    make([]int32, plen),
-		stepsByFirstCon: make([][]int, nToks),
-		stepsByCon:      make([][]int32, nToks),
-		maxSublenByCon:  make([]int32, nToks),
-		prevSameTarget:  make([]int, plen),
+	var idx *pipIndex
+	if pa.pipIdxPool != nil && !pa.pipIdxShared {
+		idx = pa.pipIdxPool
+		clear(idx.targetSteps)
+		if cap(idx.stepHasDummy) < plen {
+			idx.stepHasDummy = make([]bool, plen)
+		} else {
+			idx.stepHasDummy = idx.stepHasDummy[:plen]
+			clear(idx.stepHasDummy)
+		}
+		if cap(idx.stepSublen) < plen {
+			idx.stepSublen = make([]int, plen)
+		} else {
+			idx.stepSublen = idx.stepSublen[:plen]
+		}
+		if cap(idx.stepUniqueId) < plen {
+			idx.stepUniqueId = make([]int32, plen)
+		} else {
+			idx.stepUniqueId = idx.stepUniqueId[:plen]
+		}
+		idx.uniqueTarget = idx.uniqueTarget[:0]
+		idx.uniqueFirstCon = idx.uniqueFirstCon[:0]
+		idx.uniqueSecondCon = idx.uniqueSecondCon[:0]
+		idx.uniqueLastCon = idx.uniqueLastCon[:0]
+		idx.uniqueConstMask = idx.uniqueConstMask[:0]
+		if len(idx.stepsByFirstCon) != nToks {
+			idx.stepsByFirstCon = make([][]int, nToks)
+		} else {
+			for _, tok := range idx.usedFirstCons {
+				idx.stepsByFirstCon[tok] = idx.stepsByFirstCon[tok][:0]
+			}
+		}
+		idx.usedFirstCons = idx.usedFirstCons[:0]
+		idx.stepsByVarFirst = idx.stepsByVarFirst[:0]
+		if len(idx.stepsByCon) != nToks {
+			idx.stepsByCon = make([][]int32, nToks)
+			idx.maxSublenByCon = make([]int32, nToks)
+		} else {
+			for _, tok := range idx.usedCons {
+				idx.stepsByCon[tok] = idx.stepsByCon[tok][:0]
+				idx.maxSublenByCon[tok] = 0
+			}
+		}
+		idx.usedCons = idx.usedCons[:0]
+		idx.dummySteps = idx.dummySteps[:0]
+		if cap(idx.prevSameTarget) < plen {
+			idx.prevSameTarget = make([]int, plen)
+		} else {
+			idx.prevSameTarget = idx.prevSameTarget[:plen]
+		}
+	} else {
+		idx = &pipIndex{
+			targetSteps:     make(map[uint64][]int, min(plen, 4096)),
+			stepHasDummy:    make([]bool, plen),
+			stepSublen:      make([]int, plen),
+			stepUniqueId:    make([]int32, plen),
+			stepsByFirstCon: make([][]int, nToks),
+			stepsByCon:      make([][]int32, nToks),
+			maxSublenByCon:  make([]int32, nToks),
+			prevSameTarget:  make([]int, plen),
+		}
+		pa.pipIdxPool = idx
+		pa.pipIdxShared = false
 	}
 
 	// Single O(N) forward stack pass for stepSublen.
-	stack := make([]int, 0, min(plen, 64))
+	stack := pa.pipStack[:0]
 	for step := 0; step < plen; step++ {
 		stmt := pa.Pip.Proof[step]
 		sz := 1
@@ -591,10 +659,16 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		stack = append(stack, sz)
 		idx.stepSublen[step] = sz
 	}
+	pa.pipStack = stack
 
 	// Forward pass: targetSteps, unique target IDs, prevSameTarget, dummy flags.
-	uniqueMap := make(map[uint64][]int32, min(plen, 1024))
-	var lastStepForUid []int
+	if pa.pipUniqueMap == nil {
+		pa.pipUniqueMap = make(map[uint64][]int32, min(plen, 1024))
+	} else {
+		clear(pa.pipUniqueMap)
+	}
+	uniqueMap := pa.pipUniqueMap
+	lastStepForUid := pa.pipLastUidStep[:0]
 	for step := 0; step < plen; step++ {
 		tgt := pa.Pip.Target[step]
 		idx.prevSameTarget[step] = -1
@@ -640,6 +714,7 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		idx.prevSameTarget[step] = lastStepForUid[uid]
 		lastStepForUid[uid] = step
 	}
+	pa.pipLastUidStep = lastStepForUid
 
 	// Descending step buckets by leading constant token (excluding dummy-containing steps).
 	for step := plen - 1; step >= 0; step-- {
@@ -652,6 +727,9 @@ func (pa *ProofAssistant) ensurePipIndex() {
 		}
 		f := idx.uniqueFirstCon[uid]
 		if f >= 0 {
+			if len(idx.stepsByFirstCon[f]) == 0 {
+				idx.usedFirstCons = append(idx.usedFirstCons, f)
+			}
 			idx.stepsByFirstCon[f] = append(idx.stepsByFirstCon[f], step)
 		} else {
 			idx.stepsByVarFirst = append(idx.stepsByVarFirst, step)
@@ -661,8 +739,11 @@ func (pa *ProofAssistant) ensurePipIndex() {
 	// Inverted constant index (ascending step indices) over non-dummy steps.
 	isVar := pa.db.TokenIsVar
 	isVarLen := len(isVar)
-	conSeen := make([]uint32, nToks)
-	conGen := uint32(0)
+	if len(pa.pipConSeen) < nToks {
+		pa.pipConSeen = make([]uint32, nToks)
+		pa.pipConGen = 0
+	}
+	conSeen := pa.pipConSeen
 	for step := 0; step < plen; step++ {
 		if idx.stepHasDummy[step] {
 			idx.dummySteps = append(idx.dummySteps, int32(step))
@@ -673,11 +754,12 @@ func (pa *ProofAssistant) ensurePipIndex() {
 			continue
 		}
 		slen := int32(idx.stepSublen[step])
-		conGen++
-		if conGen == 0 {
+		pa.pipConGen++
+		if pa.pipConGen == 0 {
 			clear(conSeen)
-			conGen = 1
+			pa.pipConGen = 1
 		}
+		conGen := pa.pipConGen
 		for _, tok := range tgt {
 			if tok < 0 || int(tok) >= nToks {
 				continue
@@ -693,6 +775,9 @@ func (pa *ProofAssistant) ensurePipIndex() {
 				continue
 			}
 			conSeen[tok] = conGen
+			if len(idx.stepsByCon[tok]) == 0 {
+				idx.usedCons = append(idx.usedCons, tok)
+			}
 			idx.stepsByCon[tok] = append(idx.stepsByCon[tok], int32(step))
 			if slen > idx.maxSublenByCon[tok] {
 				idx.maxSublenByCon[tok] = slen
@@ -3167,6 +3252,7 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 // PipIdxSnapshot returns the current valid immutable pipIndex pointer (or nil).
 func (pa *ProofAssistant) PipIdxSnapshot() *pipIndex {
 	if pa.pipIndexValid {
+		pa.pipIdxShared = true
 		return pa.pipIdx
 	}
 	return nil
@@ -3812,6 +3898,23 @@ func (pa *ProofAssistant) GetParentStep(startStep int) int {
 		pa.io.Bug(1844)
 	}
 	return startStep
+}
+
+// InitProofStructFast uses Verifier.VerifyRawProofFast when the proof is complete
+// and clean, falling back to InitProofStruct otherwise. Returns true if fast path ran.
+func (pa *ProofAssistant) InitProofStructFast(proof []StmtId, proveStmt StmtId) bool {
+	if len(pa.Pip.Proof) > 0 {
+		pa.io.Bug(1876)
+	}
+	tmpProof := UnsquishProof(pa.db, proof, pa.io)
+	if len(tmpProof) > 0 && proveStmt >= 1 && proveStmt <= pa.db.NumStatements &&
+		pa.verifier.VerifyRawProofFast(proveStmt, tmpProof, &pa.Pip) {
+		pa.PipDummyVars = 0
+		pa.InvalidatePipIndex()
+		return true
+	}
+	pa.InitProofStruct(proof, proveStmt)
+	return false
 }
 
 func (pa *ProofAssistant) InitProofStruct(proof []StmtId, proveStmt StmtId) {

@@ -533,6 +533,97 @@ func (v *Verifier) VerifyProofFast(statemNum StmtId, wp *WorkingProof) bool {
 	return true
 }
 
+// VerifyRawProofFast verifies an unsquished raw proof (all StmtId >= 1) using the
+// zero-allocation fast path. When outPip != nil and verification succeeds, outPip is
+// populated with proof, source, target, and empty user slices directly.
+func (v *Verifier) VerifyRawProofFast(statemNum StmtId, rawProof []StmtId, outPip *ProofInProgress) bool {
+	db := v.db
+	if statemNum < 1 || statemNum > db.NumStatements {
+		return false
+	}
+	if db.Statements[statemNum].Type != StmtP || len(rawProof) == 0 {
+		return false
+	}
+	plen := len(rawProof)
+	v.ensureScratchSize()
+	v.tokenArena = v.tokenArena[:0]
+	if cap(v.stepSlices) < plen {
+		v.stepSlices = make([]sliceRef, plen)
+	} else {
+		v.stepSlices = v.stepSlices[:plen]
+	}
+	if cap(v.rpnSliceStack) < plen+4 {
+		v.rpnSliceStack = make([]sliceRef, plen+4)
+	} else {
+		v.rpnSliceStack = v.rpnSliceStack[:plen+4]
+	}
+	v.cachedDisjStmt = -1
+	v.buildTheoremDisjCache(statemNum)
+
+	statements := db.Statements
+	numStmts := db.NumStatements
+	stepSlices := v.stepSlices
+	rpn := v.rpnSliceStack
+	sp := 0
+
+	for step := 0; step < plen; step++ {
+		stmt := rawProof[step]
+		if stmt < 1 || stmt > numStmts {
+			return false
+		}
+		st := &statements[stmt]
+		if st.Type == StmtE || st.Type == StmtF {
+			sl := sliceRef{offset: st.MathOffset, length: st.MathLen, inMathPool: true, valid: true}
+			stepSlices[step] = sl
+			rpn[sp] = sl
+			sp++
+			continue
+		}
+		if st.Type != StmtA && st.Type != StmtP {
+			return false
+		}
+		if !st.CanFastVerify {
+			return false
+		}
+		numReqHyp := int(st.ReqHypLen)
+		if sp < numReqHyp {
+			return false
+		}
+		base := sp - numReqHyp
+		outSlice, ok := v.tryFastAssignVar(stmt, rpn[base:sp])
+		if !ok {
+			return false
+		}
+		stepSlices[step] = outSlice
+		rpn[base] = outSlice
+		sp = base + 1
+	}
+
+	if sp != 1 {
+		return false
+	}
+	finalSlice := rpn[0]
+	expected := db.MathSpan(statemNum)
+	if !finalSlice.valid || int(finalSlice.length) != len(expected) {
+		return false
+	}
+	if len(expected) > 0 && !slices.Equal(v.sliceData(finalSlice), expected) {
+		return false
+	}
+	if outPip != nil {
+		outPip.Proof = slices.Clone(rawProof)
+		outPip.Source = make([]MathString, plen)
+		outPip.Target = make([]MathString, plen)
+		outPip.User = make([]MathString, plen)
+		for step := 0; step < plen; step++ {
+			ms := slices.Clone(v.sliceData(stepSlices[step]))
+			outPip.Source[step] = ms
+			outPip.Target[step] = ms
+		}
+	}
+	return true
+}
+
 func (v *Verifier) VerifyProof(statemNum StmtId, populateStepMathStrings bool) byte {
 	db := v.db
 	if db.Statements[statemNum].Type != StmtP {
