@@ -136,6 +136,190 @@ const (
 	UndoGetStatus
 )
 
+// constRun records a maximal contiguous constant run in a pattern math string.
+type constRun struct {
+	offset     uint32
+	length     uint32
+	varsBefore uint32
+}
+
+type constRunSkeleton struct {
+	runs         []constRun
+	trailingVars uint32
+	totalVars    uint32
+	totalConsts  uint32
+}
+
+func buildConstRuns(db *Database, pat []TokenId, out *constRunSkeleton) {
+	out.runs = out.runs[:0]
+	out.trailingVars = 0
+	out.totalVars = 0
+	out.totalConsts = 0
+
+	numDecl := int(db.NumMathTokens)
+	useIsVar := len(db.TokenIsVar) >= numDecl
+	isVar := db.TokenIsVar
+	mathToks := db.MathTokens
+	isCon := func(tok TokenId) bool {
+		if tok < 0 || int(tok) >= numDecl {
+			return false
+		}
+		if useIsVar {
+			return isVar[tok] == 0
+		}
+		return mathToks[tok].TokenType == TokCon
+	}
+
+	var varRun uint32
+	n := len(pat)
+	for i := 0; i < n; {
+		if !isCon(pat[i]) {
+			varRun++
+			out.totalVars++
+			i++
+		} else {
+			start := i
+			for i < n && isCon(pat[i]) {
+				i++
+			}
+			l := uint32(i - start)
+			out.runs = append(out.runs, constRun{offset: uint32(start), length: l, varsBefore: varRun})
+			out.totalConsts += l
+			varRun = 0
+		}
+	}
+	out.trailingVars = varRun
+}
+
+func matchConstRuns(pat []TokenId, skel *constRunSkeleton, target []TokenId, minSubstLen int) bool {
+	n := len(target)
+	tc := int(skel.totalConsts)
+	if tc > n {
+		return false
+	}
+	minGap := 0
+	if minSubstLen > 0 {
+		minGap = minSubstLen
+	}
+	if minGap > 0 && skel.totalVars > 0 {
+		if int(skel.totalVars) > (n-tc)/minGap {
+			return false
+		}
+	}
+	numRuns := len(skel.runs)
+	if numRuns == 0 {
+		return true
+	}
+
+	eqRun := func(tPos int, r constRun) bool {
+		off := int(r.offset)
+		l := int(r.length)
+		for k := 0; k < l; k++ {
+			if target[tPos+k] != pat[off+k] {
+				return false
+			}
+		}
+		return true
+	}
+	findRun := func(pos, limit int, r constRun) int {
+		rLen := int(r.length)
+		if pos+rLen > limit {
+			return -1
+		}
+		maxStart := limit - rLen
+		off := int(r.offset)
+		b0 := pat[off]
+		if rLen == 1 {
+			for p := pos; p <= maxStart; p++ {
+				if target[p] == b0 {
+					return p
+				}
+			}
+			return -1
+		}
+		if rLen == 2 {
+			b1 := pat[off+1]
+			for p := pos; p <= maxStart; p++ {
+				if target[p] == b0 && target[p+1] == b1 {
+					return p
+				}
+			}
+			return -1
+		}
+		for p := pos; p <= maxStart; p++ {
+			if target[p] != b0 {
+				continue
+			}
+			ok := true
+			for k := 1; k < rLen; k++ {
+				if target[p+k] != pat[off+k] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return p
+			}
+		}
+		return -1
+	}
+
+	if numRuns == 1 {
+		r0 := skel.runs[0]
+		if r0.varsBefore == 0 && skel.trailingVars == 0 {
+			return n == int(r0.length) && eqRun(0, r0)
+		}
+		if r0.varsBefore == 0 {
+			return eqRun(0, r0)
+		}
+		if skel.trailingVars == 0 {
+			return eqRun(n-int(r0.length), r0)
+		}
+		pos := int(r0.varsBefore) * minGap
+		limit := n - int(skel.trailingVars)*minGap
+		return findRun(pos, limit, r0) >= 0
+	}
+
+	pos := 0
+	firstIdx := 0
+	first := skel.runs[0]
+	if first.varsBefore == 0 {
+		if !eqRun(0, first) {
+			return false
+		}
+		pos = int(first.length)
+		firstIdx = 1
+	} else {
+		pos = int(first.varsBefore) * minGap
+	}
+
+	limit := n
+	endIdx := numRuns
+	last := skel.runs[numRuns-1]
+	if skel.trailingVars == 0 {
+		if !eqRun(n-int(last.length), last) {
+			return false
+		}
+		limit = n - int(last.length) - int(last.varsBefore)*minGap
+		endIdx = numRuns - 1
+	} else {
+		limit = n - int(skel.trailingVars)*minGap
+	}
+
+	for ri := firstIdx; ri < endIdx; ri++ {
+		r := skel.runs[ri]
+		if ri > 0 {
+			pos += int(r.varsBefore) * minGap
+		}
+		hit := findRun(pos, limit, r)
+		if hit < 0 {
+			return false
+		}
+		pos = hit + int(r.length)
+	}
+	return true
+}
+
 // ProofAssistant implements the Metamath Proof Assistant (mirroring cpp/src/proof_asst.cpp).
 type uidState uint8
 
@@ -204,6 +388,7 @@ type ProofAssistant struct {
 	stmtMatchSolIdx []int32
 	sol0Pool        []sol0Entry
 	sol0PoolLen     int
+	minConstRuns    constRunSkeleton
 	stmtMatchGen    uint32
 	pfMemoEnabled  bool
 	pfMemoStmt     StmtId
@@ -2677,10 +2862,12 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 		return true
 	}
 
+	repSpan := pa.db.MathSpan(repStatemNum)
+	constRunsBuilt := false
+
 	var rareConSteps []int32
 	hasRareCon := false
 	if !repInfo.LacksDummyMap {
-		repSpan := pa.db.MathSpan(repStatemNum)
 		numDecl := int(pa.db.NumMathTokens)
 		isVar := pa.db.TokenIsVar
 		bestSz := int(^uint(0) >> 1)
@@ -2765,8 +2952,17 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 					(us >= 0 && repSecond >= 0 && us != repSecond) ||
 					(ul >= 0 && repLast >= 0 && ul != repLast) ||
 					(minSubstPositive && len(target) < repMinLen) ||
-					(repMask&^uMask) != 0 ||
-					pa.quickMatchWithMeta(repInfo, repStatemNum, target, uf, us, ul, uMask) == 0 {
+					(repMask&^uMask) != 0 {
+					stamp[uid] = gen
+					cachedVal[uid] = uidNoMatch
+					cachedSolIdx[uid] = -1
+					continue
+				}
+				if !constRunsBuilt {
+					buildConstRuns(pa.db, repSpan, &pa.minConstRuns)
+					constRunsBuilt = true
+				}
+				if !matchConstRuns(repSpan, &pa.minConstRuns, target, pa.unifier.MinSubstLen) {
 					stamp[uid] = gen
 					cachedVal[uid] = uidNoMatch
 					cachedSolIdx[uid] = -1

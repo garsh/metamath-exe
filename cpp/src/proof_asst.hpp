@@ -74,6 +74,24 @@ struct PipIndex {
 
 struct MinimizeWorker;
 
+// Precomputed contiguous constant-run skeleton of a pattern math string.
+struct ConstRun {
+  uint32_t offset = 0;
+  uint32_t len = 0;
+  uint32_t varsBefore = 0;
+};
+
+struct ConstRunSkeleton {
+  std::vector<ConstRun> runs;
+  uint32_t trailingVars = 0;
+  uint32_t totalVars = 0;
+  uint32_t totalConsts = 0;
+};
+
+void buildConstRuns(const Database& db, std::span<const TokenId> pat, ConstRunSkeleton& out);
+bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
+                    std::span<const TokenId> target, long minSubstLen) noexcept;
+
 // Metamath Proof Assistant (modernized from src/mmpfas.h and src/mmpfas.c).
 class ProofAssistant {
  public:
@@ -338,6 +356,7 @@ class ProofAssistant {
   std::vector<int32_t> stmtMatchSolIdx_;
   std::vector<Sol0Entry> sol0Pool_;
   std::size_t sol0PoolLen_ = 0;
+  ConstRunSkeleton minConstRuns_;
   uint32_t stmtMatchGen_ = 1;
   bool pfMemoEnabled_ = false;
   StmtId pfMemoStmt_ = 0;

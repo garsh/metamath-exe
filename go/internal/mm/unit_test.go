@@ -366,6 +366,104 @@ func TestParallelMinimizeWorkerParity(t *testing.T) {
 	}
 }
 
+func TestConstRunSubsequenceFilter(t *testing.T) {
+	db := NewDatabase()
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	parser := NewParser(db, ioCtx)
+	verifier := NewVerifier(db, parser, ioCtx)
+	unifier := NewUnifier(db, ioCtx)
+	pa := NewProofAssistant(db, parser, verifier, unifier, ioCtx)
+
+	db.SourceBuf = "$c |- ( -> <-> ) wff $. $v p q r $. " +
+		"wp $f wff p $. wq $f wff q $. wr $f wff r $. " +
+		"wi $a wff ( p -> q ) $. wb $a wff ( p <-> q ) $. " +
+		"pat1 $a |- ( p -> ( q <-> r ) ) $. " +
+		"tgt1 $a |- ( ( p <-> q ) -> r ) $. " +
+		"pat2 $a |- ( ( p -> q ) -> r ) $. " +
+		"tgt2 $a |- ( p -> ( q -> r ) ) $. " +
+		"pat3 $a |- p -> q $. " +
+		"tgt3 $a |- -> q $. " +
+		"dum1 $p |- ( p -> ( q <-> r ) ) $= ? $. \n"
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	minSubstZero := false
+	parser.ParseStatements(&minSubstZero)
+	db.EnsureAssertionIndex()
+
+	var skel constRunSkeleton
+	// 1. Constant-order mismatch with identical constant set & counts.
+	p1 := db.MathSpan(db.LookupLabel("pat1"))
+	t1 := db.MathSpan(db.LookupLabel("tgt1"))
+	buildConstRuns(db, p1, &skel)
+	if !matchConstRuns(p1, &skel, p1, 1) {
+		t.Fatal("expected pat1 to match itself")
+	}
+	if matchConstRuns(p1, &skel, t1, 1) {
+		t.Fatal("expected constant-order mismatch to be rejected")
+	}
+
+	// 2. Adjacent constant-run mismatch.
+	p2 := db.MathSpan(db.LookupLabel("pat2"))
+	t2 := db.MathSpan(db.LookupLabel("tgt2"))
+	buildConstRuns(db, p2, &skel)
+	if !matchConstRuns(p2, &skel, p2, 1) {
+		t.Fatal("expected pat2 to match itself")
+	}
+	if matchConstRuns(p2, &skel, t2, 1) {
+		t.Fatal("expected adjacent constant-run mismatch to be rejected")
+	}
+
+	// 3. minSubstLen == 0 vs minSubstLen == 1 gap behavior.
+	p3 := db.MathSpan(db.LookupLabel("pat3"))
+	t3 := db.MathSpan(db.LookupLabel("tgt3"))
+	buildConstRuns(db, p3, &skel)
+	if !matchConstRuns(p3, &skel, t3, 0) {
+		t.Fatal("expected gap=0 to allow empty variable substitution")
+	}
+	if matchConstRuns(p3, &skel, t3, 1) {
+		t.Fatal("expected gap=1 to reject empty variable substitution")
+	}
+
+	// 4. Dummy-variable target bypass.
+	pa.PipDummyVars = 3
+	pa.DeclareDummyVars(6)
+	unifier.ensureConstAndBracketCaches()
+	unifier.ensureBracketClass()
+	goal := db.LookupLabel("dum1")
+	db.ProveStatement = goal
+	pat1ID := db.LookupLabel("pat1")
+	wpID := db.AllLabelMap["wp"]
+	wqID := db.AllLabelMap["wq"]
+	wrID := db.AllLabelMap["wr"]
+	pf := ProofString{wpID, wqID, wrID, pat1ID}
+	pa.InitProofStruct(pf, goal)
+	d1 := db.DummyVarBase + 1
+	d2 := db.DummyVarBase + 2
+	d3 := db.DummyVarBase + 3
+	ts := db.MathTokenFirst["|-"]
+	lp := db.MathTokenFirst["("]
+	rp := db.MathTokenFirst[")"]
+	imp := db.MathTokenFirst["->"]
+	bic := db.MathTokenFirst["<->"]
+	pa.Pip.Target[3] = MathString{ts, lp, d1, imp, lp, d2, bic, d3, rp, rp}
+	pa.InvalidatePipIndex()
+	pa.ensurePipIndex()
+	if !pa.pipIdx.stepHasDummy[3] {
+		t.Fatal("expected stepHasDummy[3] to be true")
+	}
+	if pa.CheckStmtMatch(pat1ID, 3) == 0 {
+		t.Fatalf("expected CheckStmtMatch to match dummy target (io=%q)", ioCtx.PrintString.String())
+	}
+	if pa.MinimizeProof(pat1ID, goal, false) {
+		t.Fatal("expected no shorter replacement for same-length subproof")
+	}
+}
+
 func TestParallelVerifyProofsParity(t *testing.T) {
 	ioCtx := NewConsoleIO()
 	ioCtx.OutputToString = true

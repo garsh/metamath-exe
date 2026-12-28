@@ -64,6 +64,140 @@ inline void replaceAllToken(MathString& str, TokenId targetTok,
 
 }  // namespace
 
+void buildConstRuns(const Database& db, std::span<const TokenId> pat, ConstRunSkeleton& out) {
+  out.runs.clear();
+  out.trailingVars = 0;
+  out.totalVars = 0;
+  out.totalConsts = 0;
+
+  const std::size_t numDecl = static_cast<std::size_t>(db.numMathTokens);
+  const bool useIsVar = db.tokenIsVar.size() >= numDecl;
+  const uint8_t* isVar = useIsVar ? db.tokenIsVar.data() : nullptr;
+  const auto& mathToks = db.mathTokens;
+  auto isCon = [&](TokenId tok) noexcept {
+    if (tok < 0 || static_cast<std::size_t>(tok) >= numDecl) return false;
+    const std::size_t ut = static_cast<std::size_t>(tok);
+    return useIsVar ? (isVar[ut] == 0) : (mathToks[ut].tokenType == kTokCon);
+  };
+
+  uint32_t varRun = 0;
+  const std::size_t n = pat.size();
+  std::size_t i = 0;
+  while (i < n) {
+    if (!isCon(pat[i])) {
+      ++varRun;
+      ++out.totalVars;
+      ++i;
+    } else {
+      const std::size_t start = i;
+      while (i < n && isCon(pat[i])) ++i;
+      const uint32_t len = static_cast<uint32_t>(i - start);
+      out.runs.push_back(ConstRun{static_cast<uint32_t>(start), len, varRun});
+      out.totalConsts += len;
+      varRun = 0;
+    }
+  }
+  out.trailingVars = varRun;
+}
+
+bool matchConstRuns(std::span<const TokenId> pat, const ConstRunSkeleton& skel,
+                    std::span<const TokenId> target, long minSubstLen) noexcept {
+  const std::size_t n = target.size();
+  if (skel.totalConsts > n) return false;
+  const std::size_t minGap = (minSubstLen > 0) ? static_cast<std::size_t>(minSubstLen) : 0;
+  if (minGap > 0 && skel.totalVars > 0) {
+    if (skel.totalVars > (n - skel.totalConsts) / minGap) return false;
+  }
+  const std::size_t numRuns = skel.runs.size();
+  if (numRuns == 0) return true;
+
+  const TokenId* tData = target.data();
+  const TokenId* pData = pat.data();
+  auto eqRun = [&](std::size_t tPos, const ConstRun& r) noexcept {
+    const TokenId* a = tData + tPos;
+    const TokenId* b = pData + r.offset;
+    for (uint32_t k = 0; k < r.len; ++k) {
+      if (a[k] != b[k]) return false;
+    }
+    return true;
+  };
+  auto findRun = [&](std::size_t pos, std::size_t limit, const ConstRun& r) noexcept -> std::size_t {
+    const std::size_t rLen = r.len;
+    if (pos + rLen > limit) return n + 1;
+    const std::size_t maxStart = limit - rLen;
+    const TokenId* b = pData + r.offset;
+    const TokenId b0 = b[0];
+    if (rLen == 1) {
+      for (std::size_t p = pos; p <= maxStart; ++p) {
+        if (tData[p] == b0) return p;
+      }
+      return n + 1;
+    }
+    if (rLen == 2) {
+      const TokenId b1 = b[1];
+      for (std::size_t p = pos; p <= maxStart; ++p) {
+        if (tData[p] == b0 && tData[p + 1] == b1) return p;
+      }
+      return n + 1;
+    }
+    for (std::size_t p = pos; p <= maxStart; ++p) {
+      if (tData[p] != b0) continue;
+      bool ok = true;
+      for (std::size_t k = 1; k < rLen; ++k) {
+        if (tData[p + k] != b[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return p;
+    }
+    return n + 1;
+  };
+
+  if (numRuns == 1) {
+    const ConstRun& r0 = skel.runs[0];
+    if (r0.varsBefore == 0 && skel.trailingVars == 0) {
+      return n == r0.len && eqRun(0, r0);
+    }
+    if (r0.varsBefore == 0) return eqRun(0, r0);
+    if (skel.trailingVars == 0) return eqRun(n - r0.len, r0);
+    const std::size_t pos = r0.varsBefore * minGap;
+    const std::size_t limit = n - skel.trailingVars * minGap;
+    return findRun(pos, limit, r0) <= n;
+  }
+
+  std::size_t pos = 0;
+  std::size_t firstIdx = 0;
+  const ConstRun& first = skel.runs[0];
+  if (first.varsBefore == 0) {
+    if (!eqRun(0, first)) return false;
+    pos = first.len;
+    firstIdx = 1;
+  } else {
+    pos = first.varsBefore * minGap;
+  }
+
+  std::size_t limit = n;
+  std::size_t endIdx = numRuns;
+  const ConstRun& last = skel.runs[numRuns - 1];
+  if (skel.trailingVars == 0) {
+    if (!eqRun(n - last.len, last)) return false;
+    limit = n - last.len - last.varsBefore * minGap;
+    endIdx = numRuns - 1;
+  } else {
+    limit = n - skel.trailingVars * minGap;
+  }
+
+  for (std::size_t ri = firstIdx; ri < endIdx; ++ri) {
+    const ConstRun& r = skel.runs[ri];
+    if (ri > 0) pos += r.varsBefore * minGap;
+    const std::size_t hit = findRun(pos, limit, r);
+    if (hit > n) return false;
+    pos = hit + r.len;
+  }
+  return true;
+}
+
 ProofAssistant::ProofAssistant(Database& db, Parser& parser, Verifier& verifier,
                                Unifier& unifier, ConsoleIO& io)
     : inDiffMathboxesFn([](StmtId, StmtId) { return false; }),
@@ -2520,9 +2654,11 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
     return true;
   };
 
+  const auto repSpan = db_.mathSpan(repStatemNum);
+  bool constRunsBuilt = false;
+
   const std::vector<int32_t>* rareConSteps = nullptr;
   if (!repInfo.lacksDummyMap) {
-    const auto repSpan = db_.mathSpan(repStatemNum);
     const std::size_t numDecl = static_cast<std::size_t>(db_.numMathTokens);
     const uint8_t* isVar = db_.tokenIsVar.data();
     std::size_t bestSz = SIZE_MAX;
@@ -2613,8 +2749,17 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
             (us >= 0 && repSecond >= 0 && us != repSecond) ||
             (ul >= 0 && repLast >= 0 && ul != repLast) ||
             (minSubstPositive && target.size() < repMinLen) ||
-            (repMask & ~uMask) != 0 ||
-            quickMatchWithMeta(repInfo, repStatemNum, target, uf, us, ul, uMask) == 0) {
+            (repMask & ~uMask) != 0) {
+          stmtMatchStamp_[uUid] = gen;
+          stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::NoMatch);
+          stmtMatchSolIdx_[uUid] = -1;
+          continue;
+        }
+        if (!constRunsBuilt) {
+          buildConstRuns(db_, repSpan, minConstRuns_);
+          constRunsBuilt = true;
+        }
+        if (!matchConstRuns(repSpan, minConstRuns_, target, unifier_.minSubstLen)) {
           stmtMatchStamp_[uUid] = gen;
           stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::NoMatch);
           stmtMatchSolIdx_[uUid] = -1;

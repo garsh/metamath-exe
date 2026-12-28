@@ -373,6 +373,88 @@ bool test_parallel_verify_proofs_parity() {
   return true;
 }
 
+bool test_const_run_subsequence_filter() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  Verifier ver(db, parser, io);
+  Unifier unifier(db, io);
+  ProofAssistant pa(db, parser, ver, unifier, io);
+
+  db.sourceBuf =
+      "$c |- ( -> <-> ) wff $. $v p q r $. "
+      "wp $f wff p $. wq $f wff q $. wr $f wff r $. "
+      "wi $a wff ( p -> q ) $. wb $a wff ( p <-> q ) $. "
+      "pat1 $a |- ( p -> ( q <-> r ) ) $. "
+      "tgt1 $a |- ( ( p <-> q ) -> r ) $. "
+      "pat2 $a |- ( ( p -> q ) -> r ) $. "
+      "tgt2 $a |- ( p -> ( q -> r ) ) $. "
+      "pat3 $a |- p -> q $. "
+      "tgt3 $a |- -> q $. "
+      "dum1 $p |- ( p -> ( q <-> r ) ) $= ? $. \n";
+  bool minSubstZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minSubstZero);
+  db.ensureAssertionIndex();
+
+  // 1. Constant-order mismatch with identical constant set & counts.
+  ConstRunSkeleton skel;
+  const auto p1 = db.mathSpan(db.lookupLabel("pat1"));
+  const auto t1 = db.mathSpan(db.lookupLabel("tgt1"));
+  buildConstRuns(db, p1, skel);
+  CHECK(matchConstRuns(p1, skel, p1, 1));
+  CHECK(!matchConstRuns(p1, skel, t1, 1));
+
+  // 2. Adjacent constant-run mismatch.
+  const auto p2 = db.mathSpan(db.lookupLabel("pat2"));
+  const auto t2 = db.mathSpan(db.lookupLabel("tgt2"));
+  buildConstRuns(db, p2, skel);
+  CHECK(matchConstRuns(p2, skel, p2, 1));
+  CHECK(!matchConstRuns(p2, skel, t2, 1));
+
+  // 3. minSubstLen == 0 vs minSubstLen == 1 gap behavior.
+  const auto p3 = db.mathSpan(db.lookupLabel("pat3"));
+  const auto t3 = db.mathSpan(db.lookupLabel("tgt3"));
+  buildConstRuns(db, p3, skel);
+  CHECK(matchConstRuns(p3, skel, t3, 0));
+  CHECK(!matchConstRuns(p3, skel, t3, 1));
+
+  // 4. Dummy-variable target bypass via checkStmtMatch / minimizeProof.
+  pa.pipDummyVars = 3;
+  pa.declareDummyVars(6);
+  unifier.ensureConstAndBracketCaches();
+  unifier.ensureBracketClass();
+  const StmtId goal = db.lookupLabel("dum1");
+  db.proveStatement = goal;
+  const StmtId pat1Id = db.lookupLabel("pat1");
+  const StmtId wpId = db.allLabelMap.find("wp")->second;
+  const StmtId wqId = db.allLabelMap.find("wq")->second;
+  const StmtId wrId = db.allLabelMap.find("wr")->second;
+  ProofString pf = {wpId, wqId, wrId, pat1Id};
+  pa.initProofStruct(pf, goal);
+  const TokenId d1 = db.dummyVarBase + 1;
+  const TokenId d2 = db.dummyVarBase + 2;
+  const TokenId d3 = db.dummyVarBase + 3;
+  const TokenId ts = db.mathTokenFirst.find("|-")->second;
+  const TokenId lp = db.mathTokenFirst.find("(")->second;
+  const TokenId rp = db.mathTokenFirst.find(")")->second;
+  const TokenId imp = db.mathTokenFirst.find("->")->second;
+  const TokenId bic = db.mathTokenFirst.find("<->")->second;
+  pa.pip.target[3] = {ts, lp, d1, imp, lp, d2, bic, d3, rp, rp};
+  pa.invalidatePipIndex();
+  pa.ensurePipIndex();
+  CHECK(pa.pipIdxSnapshot()->stepHasDummy[3] == 1);
+  CHECK(pa.checkStmtMatch(pat1Id, 3) != 0);
+  // Also confirm a non-dummy target of the wrong order is rejected by matchConstRuns
+  // while the dummy target bypasses the non-dummy filter path without error.
+  CHECK(!pa.minimizeProof(pat1Id, goal, false));
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -388,6 +470,7 @@ int main() {
   runTest(test_assert_index_and_memo, "pa::assert_index_and_memo");
   runTest(test_parallel_minimize_worker_parity, "pa::parallel_minimize_worker_parity");
   runTest(test_parallel_verify_proofs_parity, "verify::parallel_verify_proofs_parity");
+  runTest(test_const_run_subsequence_filter, "pa::const_run_subsequence_filter");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);
