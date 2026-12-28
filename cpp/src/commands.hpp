@@ -140,7 +140,8 @@ class Commands {
   void traceProofWork(StmtId statemNum, bool essentialFlag,
                       std::string_view traceToList,
                       std::vector<uint8_t>& statementUsedFlags,
-                      std::vector<StmtId>& unprovedList);
+                      std::vector<StmtId>& unprovedList,
+                      std::span<const StmtId> rootProofOverride = {});
   void traceProofTree(StmtId statemNum, bool essentialFlag, long endIndent);
   struct CountStepsCache {
     bool initialized = false;

@@ -1799,7 +1799,8 @@ char Commands::traceProof(StmtId statemNum, bool essentialFlag, bool axiomFlag,
 void Commands::traceProofWork(StmtId statemNum, bool essentialFlag,
                               std::string_view traceToList,
                               std::vector<uint8_t>& statementUsedFlags,
-                              std::vector<StmtId>& unprovedList) {
+                              std::vector<StmtId>& unprovedList,
+                              std::span<const StmtId> rootProofOverride) {
   std::vector<uint8_t> traceToFilter;
   if (!traceToList.empty()) {
     traceToFilter.assign(static_cast<std::size_t>(db_.numStatements) + 1, 0);
@@ -1835,16 +1836,22 @@ void Commands::traceProofWork(StmtId statemNum, bool essentialFlag,
     const StmtId cur = work[pos];
     if (db_.statements[static_cast<std::size_t>(cur)].type != kStmtP) continue;
     ProofString proof;
-    if (parser_.parseProof(cur) > 1) {
-      proof.push_back(kProofUnknown);
+    std::span<const StmtId> proofSpan;
+    if (cur == statemNum && !rootProofOverride.empty()) {
+      proofSpan = rootProofOverride;
     } else {
-      proof = db_.wrkProof.proofString;
+      if (parser_.parseProof(cur) > 1) {
+        proof.push_back(kProofUnknown);
+      } else {
+        proof = db_.wrkProof.proofString;
+      }
+      proofSpan = proof;
     }
     const std::vector<char> essentialFlags =
-        essentialFlag ? db_.getEssential(proof, io_) : std::vector<char>();
-    for (std::size_t step = 0; step < proof.size(); ++step) {
+        essentialFlag ? db_.getEssential(proofSpan, io_) : std::vector<char>();
+    for (std::size_t step = 0; step < proofSpan.size(); ++step) {
       if (essentialFlag && !essentialFlags[step]) continue;
-      const StmtId s = proof[step];
+      const StmtId s = proofSpan[step];
       if (s < 0) {
         if (s > -1000 && !unprovedSeen[static_cast<std::size_t>(cur)]) {
           unprovedSeen[static_cast<std::size_t>(cur)] = 1;

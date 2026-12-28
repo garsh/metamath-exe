@@ -61,16 +61,25 @@ func Run(args []string) int {
 }
 
 type session struct {
-	db       *Database
-	io       *ConsoleIO
-	cli      *CommandLine
-	parser   *Parser
-	verifier *Verifier
-	unifier  *Unifier
-	pa       *ProofAssistant
-	tex      *TexHtmlRenderer
-	cmds     *Commands
-	texFile  *os.File
+	db               *Database
+	io               *ConsoleIO
+	cli              *CommandLine
+	parser           *Parser
+	verifier         *Verifier
+	unifier          *Unifier
+	pa               *ProofAssistant
+	tex              *TexHtmlRenderer
+	cmds             *Commands
+	texFile          *os.File
+	cachedCompStmt   StmtId
+	cachedCompSource ProofString
+	cachedCompStr    string
+}
+
+func (s *session) clearCachedComp() {
+	s.cachedCompStmt = 0
+	s.cachedCompSource = nil
+	s.cachedCompStr = ""
 }
 
 func newSession() *session {
@@ -294,6 +303,7 @@ func (s *session) run(args []string) {
 				}
 				s.cli.ProofChanged = false
 				s.pa.ProcessUndoStack(UndoInit, "", 0)
+				s.clearCachedComp()
 				proofSavedFlag = false
 				s.pa.Pip.Clear()
 				s.cli.PfasMode = false
@@ -689,6 +699,7 @@ func (s *session) run(args []string) {
 				s.db.SourceChanged = false
 			}
 			s.cmds.EraseSource()
+			s.clearCachedComp()
 			s.db.SourceHasBeenRead = false
 			s.cli.ShowStatement = 0
 			s.db.ProveStatement = 0
@@ -1822,11 +1833,15 @@ func (s *session) handleShowOrSaveProof(proofSavedFlag *bool) {
 			} else {
 				pf = s.pa.Pip.Proof
 			}
-			if (s.cli.SwitchPos("PACKED") != 0 || s.cli.SwitchPos("COMPRESSED") != 0) && !fastFlag {
+			useCachedComp := pipFlag && s.cli.SwitchPos("COMPRESSED") != 0 && !fastFlag && !oldComp &&
+				outStmt == s.cachedCompStmt && slices.Equal(pf, s.cachedCompSource)
+			if !useCachedComp && (s.cli.SwitchPos("PACKED") != 0 || s.cli.SwitchPos("COMPRESSED") != 0) && !fastFlag {
 				pf = SquishProof(s.db, pf, s.io)
 			}
 			var formatted string
-			if s.cli.SwitchPos("COMPRESSED") != 0 {
+			if useCachedComp {
+				formatted = s.cachedCompStr
+			} else if s.cli.SwitchPos("COMPRESSED") != 0 {
 				formatted = CompressProof(s.db, pf, outStmt, oldComp, s.io)
 			} else {
 				formatted = s.db.CvtRToString(pf, explicitTargets, outStmt, s.io)
@@ -2046,6 +2061,7 @@ func (s *session) handleProve(proofSavedFlag *bool) {
 		s.io.Print(">>> ?Warning: Modification of this statement's proof is discouraged.\n")
 	}
 	s.pa.ProcessUndoStack(UndoInit, "", 0)
+	s.clearCachedComp()
 	s.pa.ProcessUndoStack(UndoPush, "", 0)
 }
 
@@ -2577,8 +2593,12 @@ func (s *session) handleMinimizeWith() {
 	}
 
 	saveOrig := s.pa.Pip.Clone()
+	var origPipIdx *pipIndex
 	var save1stPass ProofInProgress
-	origCompLen := len(CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io))
+	origComp := CompressProof(s.db, SquishProof(s.db, s.pa.Pip.Proof, s.io), proveStmt, false, s.io)
+	curComp := origComp
+	forwardComp := ""
+	origCompLen := len(origComp)
 	oldCompLen := origCompLen
 	forwardCompLen := 0
 	forwardLen := 0
@@ -2625,8 +2645,14 @@ func (s *session) handleMinimizeWith() {
 			save1stPass = s.pa.Pip.Clone()
 			forwardLen = len(s.pa.Pip.Proof)
 			forwardCompLen = oldCompLen
+			forwardComp = curComp
+			curComp = origComp
 			s.pa.Pip = saveOrig.Clone()
-			s.pa.InvalidatePipIndex()
+			if origPipIdx != nil {
+				s.pa.RestorePipIndexSnapshot(origPipIdx)
+			} else {
+				s.pa.InvalidatePipIndex()
+			}
 		}
 
 		saveRevert := s.pa.Pip.Clone()
@@ -2710,6 +2736,9 @@ func (s *session) handleMinimizeWith() {
 					s.unifier.ensureConstAndBracketCaches()
 					s.unifier.ensureBracketClass()
 					s.pa.ensurePipIndex()
+					if pass == 1 && origPipIdx == nil && !s.pa.ProofChangedFlag {
+						origPipIdx = s.pa.PipIdxSnapshot()
+					}
 					if !workersSynced {
 						for wi := 0; wi < numWorkers; wi++ {
 							if workers[wi] == nil {
@@ -2835,13 +2864,8 @@ func (s *session) handleMinimizeWith() {
 			}
 
 			if len(traceProofFlags) == 0 {
-				baseComp := CompressProof(s.db, SquishProof(s.db, saveRevert.Proof, s.io), proveStmt, false, s.io)
-				saved := s.db.StmtMeta[proveStmt].ProofSection
-				s.db.StmtMeta[proveStmt].ProofSection.SetOwned(" " + baseComp + " $.")
-				s.db.InvalidateUsageIndex()
 				traceProofFlags = make([]byte, s.db.NumStatements+1)
-				s.cmds.TraceProofWork(proveStmt, true, "", traceProofFlags, &dummyUnproved)
-				s.db.StmtMeta[proveStmt].ProofSection = saved
+				s.cmds.TraceProofWorkFromProof(proveStmt, saveRevert.Proof, true, "", traceProofFlags, &dummyUnproved)
 			}
 			s.cmds.TraceProofWork(k, true, "", traceTrialFlags, &dummyUnproved)
 			okAxioms := true
@@ -2914,6 +2938,7 @@ func (s *session) handleMinimizeWith() {
 					s.io.Print("    (Uncompressed steps decreased from %d to %d).\n", m, n)
 				}
 				oldCompLen = newCompLen
+				curComp = newComp
 			}
 			if n < m && (mayGrow || verbose) {
 				indentPrefix := "    "
@@ -2955,9 +2980,18 @@ func (s *session) handleMinimizeWith() {
 			} else {
 				s.pa.Pip = save1stPass.Clone()
 				s.pa.InvalidatePipIndex()
+				curComp = forwardComp
 				s.io.Print("The forward scan results were used.\n")
 			}
 		}
+	}
+
+	if !mayGrow && curComp != "" {
+		s.cachedCompStmt = proveStmt
+		s.cachedCompSource = slices.Clone(s.pa.Pip.Proof)
+		s.cachedCompStr = curComp
+	} else {
+		s.clearCachedComp()
 	}
 
 	if prntStatus == 1 && !mayGrow {

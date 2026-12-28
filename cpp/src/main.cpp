@@ -214,6 +214,7 @@ class Session {
           }
           cli_.proofChanged = false;
           pa_.processUndoStack(UndoAction::Init);
+          clearCachedComp();
           proofSavedFlag = false;
           pa_.pip.clear();
           cli_.pfasMode = false;
@@ -580,6 +581,7 @@ class Session {
           db_.sourceChanged = false;
         }
         cmds_.eraseSource();
+        clearCachedComp();
         db_.sourceHasBeenRead = false;
         cli_.showStatement = 0;
         db_.proveStatement = 0;
@@ -1610,13 +1612,19 @@ class Session {
         } else {
           pf = pa_.pip.proof;
         }
-        if ((cli_.switchPos("PACKED") || cli_.switchPos("COMPRESSED")) && !fastFlag) {
+        const bool useCachedComp =
+            pipFlag && cli_.switchPos("COMPRESSED") && !fastFlag && !oldComp &&
+            outStmt == cachedCompStmt_ && pf == cachedCompSource_;
+        if (!useCachedComp &&
+            (cli_.switchPos("PACKED") || cli_.switchPos("COMPRESSED")) && !fastFlag) {
           pf = squishProof(db_, pf, io_);
         }
         const std::string formatted =
-            cli_.switchPos("COMPRESSED")
-                ? compressProof(db_, pf, outStmt, oldComp, io_)
-                : db_.cvtRToString(pf, explicitTargets, outStmt, io_);
+            useCachedComp
+                ? cachedCompStr_
+                : (cli_.switchPos("COMPRESSED")
+                       ? compressProof(db_, pf, outStmt, oldComp, io_)
+                       : db_.cvtRToString(pf, explicitTargets, outStmt, io_));
 
         if (saveFlag) {
           if (!io_.printString.empty()) io_.bug(1114);
@@ -1797,6 +1805,7 @@ class Session {
       io_.print(">>> ?Warning: Modification of this statement's proof is discouraged.\n");
     }
     pa_.processUndoStack(UndoAction::Init);
+    clearCachedComp();
     pa_.processUndoStack(UndoAction::Push);
   }
 
@@ -2272,9 +2281,13 @@ class Session {
     }
 
     const ProofInProgress saveOrig = pa_.pip;
+    std::shared_ptr<const PipIndex> origPipIdx;
     ProofInProgress save1stPass;
-    long origCompLen = static_cast<long>(
-        compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_).size());
+    std::string origComp =
+        compressProof(db_, squishProof(db_, pa_.pip.proof, io_), proveStmt, false, io_);
+    std::string curComp = origComp;
+    std::string forwardComp;
+    long origCompLen = static_cast<long>(origComp.size());
     long oldCompLen = origCompLen;
     long forwardCompLen = 0;
     long forwardLen = 0;
@@ -2320,8 +2333,14 @@ class Session {
         save1stPass = pa_.pip;
         forwardLen = static_cast<long>(pa_.pip.proof.size());
         forwardCompLen = oldCompLen;
+        forwardComp = curComp;
+        curComp = origComp;
         pa_.pip = saveOrig;
-        pa_.invalidatePipIndex();
+        if (origPipIdx) {
+          pa_.restorePipIndexSnapshot(origPipIdx);
+        } else {
+          pa_.invalidatePipIndex();
+        }
       }
 
       ProofInProgress saveRevert = pa_.pip;
@@ -2507,6 +2526,9 @@ class Session {
             unifier_.ensureConstAndBracketCaches();
             unifier_.ensureBracketClass();
             pa_.ensurePipIndex();
+            if (pass == 1 && !origPipIdx && !pa_.proofChangedFlag) {
+              origPipIdx = pa_.pipIdxSnapshot();
+            }
             if (!workersSynced) {
               for (std::size_t wi = 0; wi < numWorkers; ++wi) {
                 if (!workers[wi]) {
@@ -2574,13 +2596,8 @@ class Session {
         }
 
         if (traceProofFlags.empty()) {
-          const std::string baseComp = compressProof(
-              db_, squishProof(db_, saveRevert.proof, io_), proveStmt, false, io_);
-          SectionSlice saved = db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection;
-          db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection.setOwned(" " + baseComp + " $.");
-          db_.invalidateUsageIndex();
-          cmds_.traceProofWork(proveStmt, true, "", traceProofFlags, dummyUnproved);
-          db_.stmtMeta[static_cast<std::size_t>(proveStmt)].proofSection = std::move(saved);
+          cmds_.traceProofWork(proveStmt, true, "", traceProofFlags, dummyUnproved,
+                               saveRevert.proof);
         }
         cmds_.traceProofWork(k, true, "", traceTrialFlags, dummyUnproved);
         bool okAxioms = true;
@@ -2662,6 +2679,7 @@ class Session {
             io_.print("    (Uncompressed steps decreased from %ld to %ld).\n", m, n);
           }
           oldCompLen = newCompLen;
+          curComp = std::move(newComp);
         }
         if (n < m && (mayGrow || verbose)) {
           io_.print("%sProof of \"%s\" decreased from %ld to %ld steps using \"%s\".\n",
@@ -2701,9 +2719,18 @@ class Session {
         } else {
           pa_.pip = save1stPass;
           pa_.invalidatePipIndex();
+          curComp = std::move(forwardComp);
           io_.print("The forward scan results were used.\n");
         }
       }
+    }
+
+    if (!mayGrow && !curComp.empty()) {
+      cachedCompStmt_ = proveStmt;
+      cachedCompSource_ = pa_.pip.proof;
+      cachedCompStr_ = std::move(curComp);
+    } else {
+      clearCachedComp();
     }
 
     if (prntStatus == 1 && !mayGrow) io_.print("No shorter proof was found.\n");
@@ -2985,6 +3012,12 @@ class Session {
     return false;
   }
 
+  void clearCachedComp() {
+    cachedCompStmt_ = 0;
+    cachedCompSource_.clear();
+    cachedCompStr_.clear();
+  }
+
   Database db_;
   ConsoleIO io_;
   CommandLine cli_;
@@ -2994,6 +3027,9 @@ class Session {
   ProofAssistant pa_;
   TexHtmlRenderer tex_;
   Commands cmds_;
+  StmtId cachedCompStmt_ = 0;
+  ProofString cachedCompSource_;
+  std::string cachedCompStr_;
 };
 
 }  // namespace

@@ -2148,6 +2148,14 @@ func (c *Commands) TraceProof(statemNum StmtId, essentialFlag, axiomFlag bool,
 // TraceProofWork computes the transitive closure of statements used by statemNum's proof.
 func (c *Commands) TraceProofWork(statemNum StmtId, essentialFlag bool, traceToList string,
 	statementUsedFlags []byte, unprovedList *[]StmtId) {
+	c.TraceProofWorkFromProof(statemNum, nil, essentialFlag, traceToList, statementUsedFlags, unprovedList)
+}
+
+// TraceProofWorkFromProof computes the transitive closure of statements used by statemNum's proof,
+// using rootProof directly when non-empty instead of parsing statemNum's stored proof section.
+func (c *Commands) TraceProofWorkFromProof(statemNum StmtId, rootProof ProofString,
+	essentialFlag bool, traceToList string,
+	statementUsedFlags []byte, unprovedList *[]StmtId) {
 	var traceToFilter []byte
 	if traceToList != "" {
 		traceToFilter = make([]byte, c.db.NumStatements+1)
@@ -2185,7 +2193,9 @@ func (c *Commands) TraceProofWork(statemNum StmtId, essentialFlag bool, traceToL
 			continue
 		}
 		var proof ProofString
-		if c.parser.ParseProof(cur) > 1 {
+		if cur == statemNum && len(rootProof) > 0 {
+			proof = rootProof
+		} else if c.parser.ParseProof(cur) > 1 {
 			proof = ProofString{ProofUnknown}
 		} else {
 			proof = c.db.WrkProof.ProofString
