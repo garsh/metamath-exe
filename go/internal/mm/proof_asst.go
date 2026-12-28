@@ -137,6 +137,34 @@ const (
 )
 
 // ProofAssistant implements the Metamath Proof Assistant (mirroring cpp/src/proof_asst.cpp).
+type uidState uint8
+
+const (
+	uidNoMatch uidState = iota
+	uidSol0Exhausted
+	uidSol0HasMore
+	uidSol0Timeout
+	uidSol0ImpExhausted
+	uidSol0ImpHasMore
+)
+
+type sol0Hyp struct {
+	subst           MathString
+	constMask       uint64
+	groundBucket    []int
+	minStep         int
+	maxStep         int
+	ngBucket        []int32
+	matchProvReqIdx int
+	dummyVarFlag    bool
+	hasNgBucket     bool
+}
+
+type sol0Entry struct {
+	hyps       []sol0Hyp
+	impossible bool
+}
+
 type ProofAssistant struct {
 	db       *Database
 	parser   *Parser
@@ -171,9 +199,12 @@ type ProofAssistant struct {
 	// Pip.Target lookup index and syntax-only ProveFloating memoization.
 	pipIdx         *pipIndex
 	pipIndexValid  bool
-	stmtMatchStamp []uint32
-	stmtMatchVal   []byte
-	stmtMatchGen   uint32
+	stmtMatchStamp  []uint32
+	stmtMatchVal    []uidState
+	stmtMatchSolIdx []int32
+	sol0Pool        []sol0Entry
+	sol0PoolLen     int
+	stmtMatchGen    uint32
 	pfMemoEnabled  bool
 	pfMemoStmt     StmtId
 	pfMemo         map[uint64][]pfMemoEntry
@@ -249,6 +280,7 @@ func (w *ProofAssistant) SyncMinimizeWorker(parent *ProofAssistant) {
 	if len(w.pfMemo) > 0 {
 		clear(w.pfMemo)
 	}
+	w.clearSol0PoolRefs()
 	w.unifier.MinSubstLen = parent.unifier.MinSubstLen
 	w.unifier.UserMaxUnifTrials = parent.unifier.UserMaxUnifTrials
 	w.unifier.HentyFilter = parent.unifier.HentyFilter
@@ -300,10 +332,22 @@ func (pa *ProofAssistant) ResetAll() {
 	pa.InvalidatePipIndex()
 }
 
+func (pa *ProofAssistant) clearSol0PoolRefs() {
+	for i := range pa.sol0Pool {
+		hyps := pa.sol0Pool[i].hyps
+		for j := range hyps {
+			hyps[j].groundBucket = nil
+			hyps[j].ngBucket = nil
+		}
+	}
+	pa.sol0PoolLen = 0
+}
+
 // InvalidatePipIndex drops cached proof-in-progress lookup tables and memoized floating proofs.
 func (pa *ProofAssistant) InvalidatePipIndex() {
 	pa.pipIndexValid = false
 	pa.pipIdx = nil
+	pa.clearSol0PoolRefs()
 	if len(pa.pfMemo) > 0 {
 		clear(pa.pfMemo)
 	}
@@ -2053,11 +2097,503 @@ func (pa *ProofAssistant) QuickMatchFilter(trialStmt StmtId, mString []TokenId, 
 	return 1
 }
 
+func (pa *ProofAssistant) populateSol0(prvStatemNum StmtId, schReqHyps, schEHyps int,
+	stateVector *UnifyState, entry *sol0Entry) {
+	if len(entry.hyps) < schReqHyps {
+		grown := make([]sol0Hyp, schReqHyps)
+		copy(grown, entry.hyps)
+		entry.hyps = grown
+	}
+	entry.impossible = false
+
+	provReqHyps := pa.db.ReqHypSpan(prvStatemNum)
+	reqHyps := len(provReqHyps)
+	numDecl := int(pa.db.NumMathTokens)
+	isVar := pa.db.TokenIsVar
+	noDummySteps := len(pa.pipIdx.dummySteps) == 0
+	minSubstPos := pa.unifier.MinSubstLen > 0
+	mathToks := pa.db.MathTokens
+	nToks := len(mathToks)
+	isCon := func(tok TokenId) bool {
+		return tok >= 0 && int(tok) < nToks && mathToks[tok].TokenType == TokCon
+	}
+
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		mapped := pa.rsHypSortMap[hyp]
+		s0 := &entry.hyps[hyp]
+		s0.constMask = 0
+		s0.groundBucket = nil
+		s0.minStep = 0
+		s0.maxStep = -1
+		s0.ngBucket = nil
+		s0.matchProvReqIdx = -1
+		s0.dummyVarFlag = false
+		s0.hasNgBucket = false
+
+		var dummyVarFlag bool
+		s0.subst, dummyVarFlag = pa.unifier.MakeSubstUnifInto(pa.rsHypList[mapped], stateVector, s0.subst)
+		s0.dummyVarFlag = dummyVarFlag
+
+		if !dummyVarFlag {
+			for rIdx := 0; rIdx < reqHyps; rIdx++ {
+				if slices.Equal(pa.db.MathSpan(provReqHyps[rIdx]), s0.subst) {
+					s0.matchProvReqIdx = rIdx
+					break
+				}
+			}
+			if b := pa.pipIdx.targetSteps[hashMath(s0.subst)]; len(b) > 0 {
+				s0.groundBucket = b
+				s0.minStep = b[0]
+				s0.maxStep = b[len(b)-1]
+			}
+			if hyp < schEHyps && s0.matchProvReqIdx < 0 && len(s0.groundBucket) == 0 {
+				entry.impossible = true
+				return
+			}
+		} else {
+			s0.constMask = pa.db.MathConstMask(s0.subst)
+			if noDummySteps {
+				bestSz := int(^uint(0) >> 1)
+				for _, tok := range s0.subst {
+					if tok < 0 || int(tok) >= numDecl || isVar[tok] != 0 {
+						continue
+					}
+					b := pa.pipIdx.stepsByCon[tok]
+					if len(b) < bestSz {
+						bestSz = len(b)
+						s0.ngBucket = b
+						s0.hasNgBucket = true
+						if bestSz == 0 {
+							break
+						}
+					}
+				}
+			}
+			if hyp == 0 && hyp < schEHyps && s0.hasNgBucket && len(s0.ngBucket) == 0 {
+				anyReqHyp := false
+				s0FirstCon := len(s0.subst) > 0 && isCon(s0.subst[0])
+				for rIdx := 0; rIdx < reqHyps; rIdx++ {
+					hSpan := pa.db.MathSpan(provReqHyps[rIdx])
+					if minSubstPos && len(hSpan) < len(s0.subst) {
+						continue
+					}
+					if s0FirstCon && len(hSpan) > 0 && isCon(hSpan[0]) && hSpan[0] != s0.subst[0] {
+						continue
+					}
+					if (s0.constMask &^ pa.db.MathConstMask(hSpan)) != 0 {
+						continue
+					}
+					anyReqHyp = true
+					break
+				}
+				if !anyReqHyp {
+					entry.impossible = true
+					return
+				}
+			}
+		}
+	}
+}
+
+func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sublen int,
+	provStmtNum StmtId, schReqHyps, schEHyps int,
+	stateVector *UnifyState, cachedSol0 *sol0Entry) ProofString {
+	scanUpperBound := prfStep
+	scanLowerBound := scanUpperBound - sublen + 1
+	replReqHyps := pa.db.ReqHypSpan(replStatemNum)
+	provReqHyps := pa.db.ReqHypSpan(provStmtNum)
+	reqHyps := len(provReqHyps)
+	nToks := len(pa.db.MathTokens)
+	numDecl := int(pa.db.NumMathTokens)
+	numMathToks := pa.db.NumMathTokens
+	isVar := pa.db.TokenIsVar
+	noDummySteps := len(pa.pipIdx.dummySteps) == 0
+
+	const (
+		hypFresh          byte = 1
+		hypReEntry        byte = 2
+		hypFromProveFloat byte = 3
+	)
+	hypList := pa.rsHypList[:schReqHyps]
+	hypSortMap := pa.rsHypSortMap[:schReqHyps]
+	hypProofList := pa.rsHypProofs[:schReqHyps]
+	hypStateVectorList := pa.rsHypState[:schReqHyps]
+	hypReEntryFlagList := pa.rsHypReEntry[:schReqHyps]
+	hypStepList := pa.rsHypStep[:schReqHyps]
+	hypMakeSubstList := pa.rsHypSubst[:schReqHyps]
+	hasFloatingProof := pa.rsHasFloat[:schReqHyps]
+	for i := 0; i < schReqHyps; i++ {
+		hypProofList[i] = nil
+		hypStateVectorList[i].Clear()
+		hypReEntryFlagList[i] = hypFresh
+		hypStepList[i] = 0
+		hypMakeSubstList[i] = hypMakeSubstList[i][:0]
+		hasFloatingProof[i] = false
+	}
+	clearProofRefs := func() {
+		for i := 0; i < schReqHyps; i++ {
+			hypProofList[i] = nil
+		}
+	}
+
+	noHypMatch := false
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		mapped := hypSortMap[hyp]
+		var dummyVarFlag bool
+		var hSubst MathString
+		var hSubstMask uint64
+		var groundBucket []int
+		gMinStep := 0
+		gMaxStep := -1
+		gProvReqIdx := -2 // -2 = unknown (non-cached)
+		var ngBucket []int32
+		hasPreNgBucket := false
+
+		if cachedSol0 != nil {
+			s0 := &cachedSol0.hyps[hyp]
+			dummyVarFlag = s0.dummyVarFlag
+			if !dummyVarFlag {
+				hSubst = s0.subst
+				groundBucket = s0.groundBucket
+				gMinStep = s0.minStep
+				gMaxStep = s0.maxStep
+				gProvReqIdx = s0.matchProvReqIdx
+			} else {
+				anyChain := false
+				if hyp > 0 {
+					for i := 0; i < hyp && i < schEHyps; i++ {
+						if hasFloatingProof[i] {
+							continue
+						}
+						mappedI := hypSortMap[i]
+						if hypStateVectorList[mappedI].StackTop >= 0 {
+							anyChain = true
+							break
+						}
+					}
+				}
+				if !anyChain {
+					hSubst = s0.subst
+					hSubstMask = s0.constMask
+					ngBucket = s0.ngBucket
+					hasPreNgBucket = s0.hasNgBucket
+				} else {
+					hypMakeSubstList[mapped] = append(hypMakeSubstList[mapped][:0], s0.subst...)
+					for i := 0; i < hyp && i < schEHyps; i++ {
+						if hasFloatingProof[i] {
+							continue
+						}
+						mappedI := hypSortMap[i]
+						if hypStateVectorList[mappedI].StackTop < 0 {
+							continue
+						}
+						var tmpD bool
+						pa.rsHypSubstTmp, tmpD = pa.unifier.MakeSubstUnifInto(hypMakeSubstList[mapped], &hypStateVectorList[mappedI], pa.rsHypSubstTmp)
+						hypMakeSubstList[mapped], pa.rsHypSubstTmp = pa.rsHypSubstTmp, hypMakeSubstList[mapped]
+						dummyVarFlag = tmpD
+					}
+					hSubst = hypMakeSubstList[mapped]
+				}
+			}
+		} else {
+			hypMakeSubstList[mapped], dummyVarFlag = pa.unifier.MakeSubstUnifInto(hypList[mapped], stateVector, hypMakeSubstList[mapped])
+			if dummyVarFlag {
+				for i := 0; i < hyp && i < schEHyps; i++ {
+					if hasFloatingProof[i] {
+						continue
+					}
+					mappedI := hypSortMap[i]
+					if hypStateVectorList[mappedI].StackTop < 0 {
+						continue
+					}
+					var tmpD bool
+					pa.rsHypSubstTmp, tmpD = pa.unifier.MakeSubstUnifInto(hypMakeSubstList[mapped], &hypStateVectorList[mappedI], pa.rsHypSubstTmp)
+					hypMakeSubstList[mapped], pa.rsHypSubstTmp = pa.rsHypSubstTmp, hypMakeSubstList[mapped]
+					dummyVarFlag = tmpD
+				}
+			}
+			hSubst = hypMakeSubstList[mapped]
+		}
+
+		hasFloatingProof[hyp] = false
+
+		hType := pa.db.Statements[replReqHyps[mapped]].Type
+		if hyp < schEHyps {
+			if hType != StmtE {
+				pa.io.Bug(1823)
+			}
+		} else if hType != StmtF {
+			pa.io.Bug(1824)
+		}
+
+		foundTrialStepMatch := false
+		reenterFFlag := false
+		trialStep := 0
+		switch hypReEntryFlagList[mapped] {
+		case hypReEntry:
+			trialStep = hypStepList[mapped]
+			if hyp >= schEHyps || hasFloatingProof[hyp] {
+				reenterFFlag = true
+			}
+		case hypFresh:
+			trialStep = scanLowerBound - reqHyps
+		case hypFromProveFloat:
+			hypReEntryFlagList[mapped] = hypFresh
+			reenterFFlag = true
+			trialStep = scanUpperBound
+		default:
+			pa.io.Bug(1826)
+		}
+
+		isFresh := hypReEntryFlagList[mapped] == hypFresh
+		useGroundBucket := !dummyVarFlag && isFresh
+		groundBucketPos := 0
+		groundSkipAll := false
+		if useGroundBucket {
+			if gProvReqIdx == -2 {
+				if b := pa.pipIdx.targetSteps[hashMath(hSubst)]; len(b) > 0 {
+					groundBucket = b
+					gMinStep = b[0]
+					gMaxStep = b[len(b)-1]
+				}
+			} else if gProvReqIdx >= 0 {
+				trialStep = scanLowerBound - reqHyps + gProvReqIdx
+			} else {
+				trialStep = scanLowerBound
+				if len(groundBucket) == 0 || gMaxStep < scanLowerBound || gMinStep >= scanUpperBound {
+					groundSkipAll = true
+				}
+			}
+			if !groundSkipAll && len(groundBucket) > 0 {
+				if gMaxStep < scanLowerBound || gMinStep >= scanUpperBound {
+					groundBucket = nil
+				} else {
+					groundBucketPos = sort.SearchInts(groundBucket, scanLowerBound)
+				}
+			}
+		}
+
+		useNgBucket := dummyVarFlag && noDummySteps && isFresh
+		ngBucketPos := 0
+		if useNgBucket {
+			if !hasPreNgBucket {
+				hSubstMask = pa.db.MathConstMask(hSubst)
+				bestSz := int(^uint(0) >> 1)
+				for _, tok := range hSubst {
+					if tok < 0 || int(tok) >= numDecl || isVar[tok] != 0 {
+						continue
+					}
+					b := pa.pipIdx.stepsByCon[tok]
+					if len(b) < bestSz {
+						bestSz = len(b)
+						ngBucket = b
+						if bestSz == 0 {
+							break
+						}
+					}
+				}
+			}
+			if len(ngBucket) > 0 {
+				ngBucketPos, _ = slices.BinarySearch(ngBucket, int32(scanLowerBound))
+			}
+		}
+
+		if !groundSkipAll {
+			for ; trialStep < scanUpperBound; trialStep++ {
+				if useGroundBucket && hypReEntryFlagList[mapped] == hypFresh && trialStep >= scanLowerBound {
+					for groundBucketPos < len(groundBucket) && groundBucket[groundBucketPos] < trialStep {
+						groundBucketPos++
+					}
+					if groundBucketPos >= len(groundBucket) || groundBucket[groundBucketPos] >= scanUpperBound {
+						break
+					}
+					trialStep = groundBucket[groundBucketPos]
+					groundBucketPos++
+				} else if useNgBucket && hypReEntryFlagList[mapped] == hypFresh && trialStep >= scanLowerBound && ngBucket != nil {
+					for ngBucketPos < len(ngBucket) && int(ngBucket[ngBucketPos]) < trialStep {
+						ngBucketPos++
+					}
+					if ngBucketPos >= len(ngBucket) || int(ngBucket[ngBucketPos]) >= scanUpperBound {
+						break
+					}
+					trialStep = int(ngBucket[ngBucketPos])
+					ngBucketPos++
+				}
+
+				var hypTestPtr []TokenId
+				hypOrSubproofFlag := false
+				if trialStep < scanLowerBound {
+					rIdx := trialStep - (scanLowerBound - reqHyps)
+					hypTestPtr = pa.db.MathSpan(provReqHyps[rIdx])
+				} else {
+					hypOrSubproofFlag = true
+					hypTestPtr = pa.Pip.Target[trialStep]
+				}
+
+				if !dummyVarFlag && !slices.Equal(hypTestPtr, hSubst) {
+					continue
+				}
+				if len(hypTestPtr) > 0 && len(hSubst) > 0 {
+					t0, s0 := hypTestPtr[0], hSubst[0]
+					if t0 >= 0 && int(t0) < nToks && s0 >= 0 && int(s0) < nToks &&
+						pa.db.MathTokens[t0].TokenType == TokCon && pa.db.MathTokens[s0].TokenType == TokCon &&
+						t0 != s0 {
+						continue
+					}
+				}
+
+				if trialStep >= scanLowerBound && hypReEntryFlagList[mapped] == hypFresh {
+					if pa.pipIdx.prevSameTarget[trialStep] >= scanLowerBound {
+						continue
+					}
+				}
+
+				if dummyVarFlag && useNgBucket && trialStep >= scanLowerBound && hypReEntryFlagList[mapped] == hypFresh {
+					if pa.unifier.MinSubstLen > 0 && len(hypTestPtr) < len(hSubst) {
+						continue
+					}
+					if uid := pa.pipIdx.stepUniqueId[trialStep]; uid >= 0 {
+						if (hSubstMask &^ pa.pipIdx.uniqueConstMask[uid]) != 0 {
+							continue
+						}
+					}
+				}
+
+				var uFlag byte
+				isGroundExact := !dummyVarFlag && hypReEntryFlagList[mapped] == hypFresh
+				if isGroundExact {
+					if trialStep < scanLowerBound {
+						isGroundExact = !hasDummyVarToken(hypTestPtr, numMathToks)
+					} else {
+						isGroundExact = !pa.pipIdx.stepHasDummy[trialStep]
+					}
+				}
+				hReEntry := hypReEntryFlagList[mapped] == hypReEntry
+				if isGroundExact {
+					hypStateVectorList[mapped].Clear()
+					hypStateVectorList[mapped].StackTop = -1
+					hypStateVectorList[mapped].Active = true
+					uFlag = 1
+				} else {
+					pa.unifier.UnifTrialCount = 1
+					if hypReEntryFlagList[mapped] != hypFresh && hypReEntryFlagList[mapped] != hypReEntry {
+						pa.io.Bug(1851)
+					}
+					uFlag = pa.unifier.UnifyH(hSubst, hypTestPtr, &hypStateVectorList[mapped], hReEntry)
+				}
+				if uFlag == 0 || uFlag == 2 {
+					if uFlag == 2 {
+						pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
+						pa.unifier.UnifTrialCount = 1
+						hypStateVectorList[mapped].Clear()
+					}
+					if !dummyVarFlag && hReEntry {
+						trialStep = scanUpperBound - 1
+					}
+					hypReEntryFlagList[mapped] = hypFresh
+					continue
+				}
+				if uFlag != 1 {
+					pa.io.Bug(1828)
+				}
+
+				if hypReEntryFlagList[mapped] == hypFresh {
+					dup := false
+					if trialStep >= scanLowerBound {
+						if pa.pipIdx.prevSameTarget[trialStep] >= scanLowerBound {
+							dup = true
+						} else if gProvReqIdx != -1 {
+							for rIdx := 0; rIdx < reqHyps; rIdx++ {
+								if slices.Equal(hypTestPtr, pa.db.MathSpan(provReqHyps[rIdx])) {
+									dup = true
+									break
+								}
+							}
+						}
+					} else {
+						for i := scanLowerBound - reqHyps; i < trialStep; i++ {
+							if slices.Equal(hypTestPtr, pa.db.MathSpan(provReqHyps[i-(scanLowerBound-reqHyps)])) {
+								dup = true
+								break
+							}
+						}
+					}
+					if dup {
+						hypStateVectorList[mapped].Clear()
+						continue
+					}
+				}
+
+				hypReEntryFlagList[mapped] = hypReEntry
+				hypStepList[mapped] = trialStep
+				if !hypOrSubproofFlag {
+					rIdx := trialStep - (scanLowerBound - reqHyps)
+					hypProofList[mapped] = provReqHyps[rIdx : rIdx+1]
+				} else {
+					var spLen int
+					if trialStep < len(pa.pipIdx.stepSublen) {
+						spLen = pa.pipIdx.stepSublen[trialStep]
+					} else {
+						spLen = pa.SubproofLen(pa.Pip.Proof, trialStep)
+					}
+					hypProofList[mapped] = pa.Pip.Proof[trialStep-spLen+1 : trialStep+1]
+				}
+				foundTrialStepMatch = true
+				break
+			}
+		}
+
+		if !foundTrialStepMatch {
+			if hyp >= schEHyps && !reenterFFlag && !hasDummyVarToken(hSubst, numMathToks) {
+				saveTrialCount := pa.unifier.UnifTrialCount
+				hypProof := pa.ProveFloating(hSubst, provStmtNum, 0, prfStep, false, 2, true)
+				pa.unifier.UnifTrialCount = saveTrialCount
+				if len(hypProof) > 0 {
+					hypProofList[mapped] = hypProof
+					foundTrialStepMatch = true
+					hypReEntryFlagList[mapped] = hypFromProveFloat
+					hasFloatingProof[hyp] = true
+				}
+			}
+		}
+
+		if !foundTrialStepMatch {
+			if hyp == 0 {
+				noHypMatch = true
+				break
+			}
+			hyp -= 2
+		}
+	}
+
+	if noHypMatch {
+		clearProofRefs()
+		return nil
+	}
+
+	totalLen := 1
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		if len(hypProofList[hyp]) == 0 {
+			pa.io.Bug(1852)
+		}
+		totalLen += len(hypProofList[hyp])
+	}
+	proof := make(ProofString, 0, totalLen)
+	for hyp := 0; hyp < schReqHyps; hyp++ {
+		proof = append(proof, hypProofList[hyp]...)
+		hypProofList[hyp] = nil
+	}
+	proof = append(proof, replStatemNum)
+	return proof
+}
+
 // findMinimizeStep scans candidate steps for repStatemNum and returns the first
 // valid replacement step (step >= 0) without mutating Pip.
 func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) (int, int, ProofString) {
 	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
-	minReplLen := 1 + len(pa.db.ReqHypSpan(repStatemNum))
+	replReqHyps := pa.db.ReqHypSpan(repStatemNum)
+	schReqHyps := len(replReqHyps)
+	minReplLen := 1 + schReqHyps
 	repFirst := repInfo.FirstCon
 	repSecond := repInfo.SecondCon
 	repLast := repInfo.LastCon
@@ -2067,12 +2603,15 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 	repFirstIsCon := repFirst >= 0
 
 	plen := len(pa.Pip.Proof)
-	pa.ensurePipIndex()
+	if !pa.isMinimizeWorker {
+		pa.ensurePipIndex()
+	}
 	idx := pa.pipIdx
 	numUnique := len(idx.uniqueTarget)
 	if len(pa.stmtMatchStamp) < numUnique {
 		pa.stmtMatchStamp = make([]uint32, numUnique)
-		pa.stmtMatchVal = make([]byte, numUnique)
+		pa.stmtMatchVal = make([]uidState, numUnique)
+		pa.stmtMatchSolIdx = make([]int32, numUnique)
 	}
 	pa.stmtMatchGen++
 	if pa.stmtMatchGen == 0 {
@@ -2082,6 +2621,61 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 	gen := pa.stmtMatchGen
 	stamp := pa.stmtMatchStamp
 	cachedVal := pa.stmtMatchVal
+	cachedSolIdx := pa.stmtMatchSolIdx
+	pa.sol0PoolLen = 0
+
+	theoremPrepared := false
+	schEHyps := 0
+	ensurePrepared := func() bool {
+		if theoremPrepared {
+			return true
+		}
+		reqVars := len(pa.db.ReqVarSpan(repStatemNum))
+		replMath := pa.db.MathSpan(repStatemNum)
+		pa.rsScheme = append(pa.rsScheme[:0], replMath...)
+		pa.mapReqVarsToDummyVars(repStatemNum, reqVars)
+		if pa.workerNeedsFallback {
+			return false
+		}
+		pa.applyDummyMap(pa.rsScheme)
+
+		if cap(pa.rsHypList) < schReqHyps {
+			pa.rsHypList = make([]MathString, schReqHyps)
+			pa.rsHypSortMap = make([]int, schReqHyps)
+			pa.rsHypProofs = make([]ProofString, schReqHyps)
+			pa.rsHypState = make([]UnifyState, schReqHyps)
+			pa.rsHypReEntry = make([]byte, schReqHyps)
+			pa.rsHypStep = make([]int, schReqHyps)
+			pa.rsHypSubst = make([]MathString, schReqHyps)
+			pa.rsHasFloat = make([]bool, schReqHyps)
+			pa.rsTryLater = make([]bool, schReqHyps)
+		}
+		hypList := pa.rsHypList[:schReqHyps]
+		hypSortMap := pa.rsHypSortMap[:schReqHyps]
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			hm := pa.db.MathSpan(replReqHyps[hyp])
+			hypList[hyp] = append(hypList[hyp][:0], hm...)
+			pa.applyDummyMap(hypList[hyp])
+			hypSortMap[hyp] = hyp
+		}
+		schEHyps = 0
+		for hyp := 0; hyp < schReqHyps; hyp++ {
+			hStmt := replReqHyps[hypSortMap[hyp]]
+			if pa.db.Statements[hStmt].Type == StmtE {
+				hypSortMap[hyp], hypSortMap[schEHyps] = hypSortMap[schEHyps], hypSortMap[hyp]
+				schEHyps++
+			}
+		}
+		for hyp := 0; hyp < schEHyps; hyp++ {
+			for i := hyp + 1; i < schEHyps; i++ {
+				if len(hypList[hypSortMap[i]]) > len(hypList[hypSortMap[hyp]]) {
+					hypSortMap[hyp], hypSortMap[i] = hypSortMap[i], hypSortMap[hyp]
+				}
+			}
+		}
+		theoremPrepared = true
+		return true
+	}
 
 	var rareConSteps []int32
 	hasRareCon := false
@@ -2155,38 +2749,210 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 		if !allowGrowthFlag && sublen <= minReplLen {
 			continue
 		}
+		if allowGrowthFlag && pa.Pip.Proof[step] == repStatemNum {
+			continue
+		}
 
 		uid := idx.stepUniqueId[step]
-		var match byte
-		if uid >= 0 && len(pa.Pip.User[step]) == 0 {
-			if stamp[uid] == gen {
-				match = cachedVal[uid]
-			} else {
+		if !idx.stepHasDummy[step] && uid >= 0 && len(pa.Pip.User[step]) == 0 {
+			target := idx.uniqueTarget[uid]
+			if stamp[uid] != gen {
 				uf := idx.uniqueFirstCon[uid]
 				us := idx.uniqueSecondCon[uid]
 				ul := idx.uniqueLastCon[uid]
+				uMask := idx.uniqueConstMask[uid]
 				if (uf >= 0 && repFirst >= 0 && uf != repFirst) ||
 					(us >= 0 && repSecond >= 0 && us != repSecond) ||
 					(ul >= 0 && repLast >= 0 && ul != repLast) ||
-					(minSubstPositive && len(idx.uniqueTarget[uid]) < repMinLen) ||
-					(repMask&^idx.uniqueConstMask[uid]) != 0 {
-					match = 0
-				} else {
-					match = pa.CheckStmtMatch(repStatemNum, step)
+					(minSubstPositive && len(target) < repMinLen) ||
+					(repMask&^uMask) != 0 ||
+					pa.quickMatchWithMeta(repInfo, repStatemNum, target, uf, us, ul, uMask) == 0 {
+					stamp[uid] = gen
+					cachedVal[uid] = uidNoMatch
+					cachedSolIdx[uid] = -1
+					continue
 				}
+				if !ensurePrepared() {
+					return step, sublen, nil
+				}
+				pa.unifier.UnifTrialCount = 1
+				r0 := pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, false)
+				if r0 == 0 {
+					stamp[uid] = gen
+					cachedVal[uid] = uidNoMatch
+					cachedSolIdx[uid] = -1
+					continue
+				}
+				if r0 == 2 {
+					pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+					pa.unifier.UnifTrialCount = 1
+					stamp[uid] = gen
+					cachedVal[uid] = uidSol0Timeout
+					cachedSolIdx[uid] = -1
+					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+						return step, sublen, nil
+					}
+					continue
+				}
+
+				willRevisit := idx.prevSameTarget[step] >= 0
+				if !willRevisit {
+					r := byte(1)
+					for r == 1 {
+						newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
+						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+							return step, sublen, nil
+						}
+						if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+							return step, sublen, newSub
+						}
+						r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+					}
+					if r == 2 {
+						pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+						pa.unifier.UnifTrialCount = 1
+						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+							return step, sublen, nil
+						}
+					}
+					continue
+				}
+
+				entryIdx := int32(pa.sol0PoolLen)
+				if pa.sol0PoolLen >= len(pa.sol0Pool) {
+					pa.sol0Pool = append(pa.sol0Pool, sol0Entry{})
+				}
+				entry := &pa.sol0Pool[entryIdx]
+				pa.populateSol0(prvStatemNum, schReqHyps, schEHyps, &pa.rsState, entry)
 				stamp[uid] = gen
-				cachedVal[uid] = match
+
+				if entry.impossible {
+					// Do not advance sol0PoolLen: recycle slot immediately.
+					for j := range entry.hyps {
+						entry.hyps[j].groundBucket = nil
+						entry.hyps[j].ngBucket = nil
+					}
+					cachedSolIdx[uid] = -1
+					r := pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+					if r == 0 {
+						cachedVal[uid] = uidSol0ImpExhausted
+						continue
+					}
+					cachedVal[uid] = uidSol0ImpHasMore
+					for r == 1 {
+						newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
+						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+							return step, sublen, nil
+						}
+						if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+							return step, sublen, newSub
+						}
+						r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+					}
+					if r == 2 {
+						pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+						pa.unifier.UnifTrialCount = 1
+						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+							return step, sublen, nil
+						}
+					}
+					continue
+				}
+
+				pa.sol0PoolLen++
+				cachedSolIdx[uid] = entryIdx
+				cachedVal[uid] = uidSol0HasMore
+
+				newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, entry)
+				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+					return step, sublen, nil
+				}
+				if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+					return step, sublen, newSub
+				}
+
+				r := pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+				if r == 0 {
+					cachedVal[uid] = uidSol0Exhausted
+					continue
+				}
+				cachedVal[uid] = uidSol0HasMore
+				for r == 1 {
+					newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
+					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+						return step, sublen, nil
+					}
+					if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+						return step, sublen, newSub
+					}
+					r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+				}
+				if r == 2 {
+					pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+					pa.unifier.UnifTrialCount = 1
+					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+						return step, sublen, nil
+					}
+				}
+				continue
 			}
-		} else {
-			match = pa.CheckStmtMatch(repStatemNum, step)
+
+			st := cachedVal[uid]
+			if st == uidNoMatch || st == uidSol0ImpExhausted {
+				continue
+			}
+			if st == uidSol0Timeout {
+				pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+				pa.unifier.UnifTrialCount = 1
+				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+					return step, sublen, nil
+				}
+				continue
+			}
+			if st != uidSol0ImpHasMore {
+				entry := &pa.sol0Pool[cachedSolIdx[uid]]
+				newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, entry)
+				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+					return step, sublen, nil
+				}
+				if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+					return step, sublen, newSub
+				}
+				if st == uidSol0Exhausted {
+					continue
+				}
+			}
+
+			pa.unifier.UnifTrialCount = 1
+			r := pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, false)
+			if r == 1 {
+				r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+				for r == 1 {
+					newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
+					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+						return step, sublen, nil
+					}
+					if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+						return step, sublen, newSub
+					}
+					r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
+				}
+			}
+			if r == 2 {
+				pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
+				pa.unifier.UnifTrialCount = 1
+				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+					return step, sublen, nil
+				}
+			}
+			continue
 		}
+
+		match := pa.CheckStmtMatch(repStatemNum, step)
 		if match == 0 {
 			continue
 		}
-		var newSub ProofString
-		if pa.Pip.Proof[step] != repStatemNum || !allowGrowthFlag {
-			newSub = pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
-		}
+		newSub := pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
 		if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
 			return step, sublen, nil
 		}

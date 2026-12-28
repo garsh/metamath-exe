@@ -58,7 +58,7 @@ struct PipIndex {
   std::vector<uint8_t> stepHasDummy;
   std::vector<long> stepSublen;
   std::vector<int32_t> stepUniqueId;
-  std::vector<std::span<const TokenId>> uniqueTarget;
+  std::vector<int32_t> uniqueRepStep;
   std::vector<TokenId> uniqueFirstCon;
   std::vector<TokenId> uniqueSecondCon;
   std::vector<TokenId> uniqueLastCon;
@@ -261,9 +261,40 @@ class ProofAssistant {
     bool found = false;
   };
 
+  enum class UidState : uint8_t {
+    NoMatch = 0,
+    Sol0Exhausted = 1,
+    Sol0HasMore = 2,
+    Sol0Timeout = 3,
+    Sol0ImpExhausted = 4,
+    Sol0ImpHasMore = 5,
+  };
+
+  struct Sol0Hyp {
+    MathString subst;
+    uint64_t constMask = 0;
+    const std::vector<long>* groundBucket = nullptr;
+    long minStep = 0;
+    long maxStep = -1;
+    const std::vector<int32_t>* ngBucket = nullptr;
+    int32_t matchProvReqIdx = -1;
+    bool dummyVarFlag = false;
+    bool hasNgBucket = false;
+  };
+
+  struct Sol0Entry {
+    std::vector<Sol0Hyp> hyps;
+    bool impossible = false;
+  };
+
   const ProofInProgress& activePip() const noexcept { return pipView_ ? *pipView_ : pip; }
   bool findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
                         long& outStep, long& outSublen, ProofString& outNewSub);
+  bool tryMinimizeSolution(StmtId repStatemNum, long prfStep, long sublen, StmtId prvStatemNum,
+                           long schReqHyps, long schEHyps, const UnifyState& stateVector,
+                           const Sol0Entry* cachedSol0, ProofString& outNewSub);
+  void populateSol0(StmtId repStatemNum, StmtId prvStatemNum, long schReqHyps, long schEHyps,
+                    const UnifyState& stateVector, Sol0Entry& entry);
   char quickMatchWithMeta(const Database::StmtMatchInfo& info, StmtId trialStmt,
                           std::span<const TokenId> mString,
                           TokenId mFirst, TokenId mSecond, TokenId mLast,
@@ -303,7 +334,10 @@ class ProofAssistant {
   std::shared_ptr<const PipIndex> pipIdx_;
   bool pipIndexValid_ = false;
   std::vector<uint32_t> stmtMatchStamp_;
-  std::vector<char> stmtMatchVal_;
+  std::vector<uint8_t> stmtMatchVal_;
+  std::vector<int32_t> stmtMatchSolIdx_;
+  std::vector<Sol0Entry> sol0Pool_;
+  std::size_t sol0PoolLen_ = 0;
   uint32_t stmtMatchGen_ = 1;
   bool pfMemoEnabled_ = false;
   StmtId pfMemoStmt_ = 0;
