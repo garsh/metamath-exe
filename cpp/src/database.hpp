@@ -353,6 +353,10 @@ struct StmtMatchInfo {
   const std::vector<StmtId>& syntaxByVarFirst() const noexcept { return syntaxByVarFirst_; }
   const std::vector<StmtMatchInfo>& stmtMatchInfo() const noexcept { return stmtMatchInfo_; }
   long maxAssertionReqVars() const noexcept { return maxAssertionReqVars_; }
+  bool isFloatTypecode(TokenId tok) const noexcept {
+    return tok >= 0 && static_cast<std::size_t>(tok) < tokenIsFloatTypecode.size() &&
+           tokenIsFloatTypecode[static_cast<std::size_t>(tok)] != 0;
+  }
   uint64_t mathConstMask(std::span<const TokenId> m) const noexcept;
 
   // show-usage reference cache. Drop it when a stored proof changes.
@@ -544,6 +548,7 @@ struct StmtMatchInfo {
   // Math tokens (0-indexed).
   std::vector<MathToken> mathTokens;
   std::vector<uint8_t> tokenIsVar;  // Dense 1-byte L1-resident cache (1 = kTokVar, 0 = kTokCon)
+  std::vector<uint8_t> tokenIsFloatTypecode;  // 1 if token appears as leading typecode of any $f
   TokenId numMathTokens = 0;   // Declared symbols ($c and $v); "$|$" boundary sits at [numMathTokens]
   TokenId dummyVarBase = 0;    // Index of "$|$" directly below PA dummy variables
   TokenId dummyVars = 0;       // Count of PA dummy variables declared

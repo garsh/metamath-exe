@@ -3264,17 +3264,44 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 				}
 			}
 
+			var firstBatch []MinimizeEdit
 			if !firstHit.Valid {
-				st, sl, ns := pa.FindMinimizeStep(k, proveStmt, mayGrow)
-				if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
-					out.needsSerialFallback = true
-					return out
+				if !mayGrow && !useParallel {
+					pa.ensurePipIndex()
+					if snap := pa.PipIdxSnapshot(); snap != nil && len(snap.dummySteps) == 0 {
+						firstBatch = pa.FindMinimizeBatch(k, proveStmt)
+						if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+							out.needsSerialFallback = true
+							return out
+						}
+						if len(firstBatch) == 0 {
+							k += kStep
+							continue
+						}
+					} else {
+						st, sl, ns := pa.FindMinimizeStep(k, proveStmt, false)
+						if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+							out.needsSerialFallback = true
+							return out
+						}
+						if st < 0 {
+							k += kStep
+							continue
+						}
+						firstHit = MinimizeHit{Valid: true, Step: st, Sublen: sl, NewSub: ns}
+					}
+				} else {
+					st, sl, ns := pa.FindMinimizeStep(k, proveStmt, mayGrow)
+					if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
+						out.needsSerialFallback = true
+						return out
+					}
+					if st < 0 {
+						k += kStep
+						continue
+					}
+					firstHit = MinimizeHit{Valid: true, Step: st, Sublen: sl, NewSub: ns}
 				}
-				if st < 0 {
-					k += kStep
-					continue
-				}
-				firstHit = MinimizeHit{Valid: true, Step: st, Sublen: sl, NewSub: ns}
 			}
 			if !saveOrigReady {
 				saveOrig = pa.Pip.Clone()
@@ -3283,8 +3310,6 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			if !saveRevertValid {
 				saveRevert = pa.Pip.Clone()
 				saveRevertValid = true
-			}
-			if useParallel {
 				saveRevertPipIdx = pa.PipIdxSnapshot()
 			}
 			m := len(pa.Pip.Proof)
@@ -3295,7 +3320,12 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			if mayGrow {
 				beforePf = slices.Clone(pa.Pip.Proof)
 			}
-			changed := pa.MinimizeProofWithFirstHit(k, proveStmt, mayGrow, firstHit)
+			var changed bool
+			if len(firstBatch) > 0 {
+				changed = pa.MinimizeProofWithBatch(k, proveStmt, firstBatch)
+			} else {
+				changed = pa.MinimizeProofWithFirstHit(k, proveStmt, mayGrow, firstHit)
+			}
 			if opts.isOuterWorker && pa.TakeWorkerNeedsFallback() {
 				out.needsSerialFallback = true
 				return out
@@ -3310,7 +3340,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 				pa.Pip = saveRevert.Clone()
 				if saveRevertPipIdx != nil {
 					pa.RestorePipIndexSnapshot(saveRevertPipIdx)
-					for wi := 0; wi < numWorkers; wi++ {
+					for wi := 0; wi < len(workers); wi++ {
 						if workers[wi] != nil {
 							workers[wi].Pip = pa.Pip
 							workers[wi].pipIdx = saveRevertPipIdx
@@ -3451,6 +3481,7 @@ func (s *session) minimizeSingleTheorem(pa *ProofAssistant, ver *Verifier, unif 
 			prntStatus = 2
 			pa.ProofChangedFlag = true
 			saveRevertValid = false
+			saveRevertPipIdx = nil
 			workersSynced = false
 			if useCandIndex {
 				pa.ensurePipIndex()
@@ -3872,9 +3903,14 @@ func (s *session) handleMinimizeAll() {
 						}
 					}
 					if progress {
-						durSec[ti] = time.Since(tStart).Seconds()
+						thmSec := time.Since(tStart).Seconds()
+						durSec[ti] = thmSec
+						if thmSec > 15.0 {
+							fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] slow theorem %s: %.2fs (orig %d steps)\n",
+								s.stmtLabel(stmt), thmSec, res.minRes.origSteps)
+						}
 						done := int(completed.Add(1))
-						if done%2000 == 0 || done == len(targets) {
+						if done == 100 || done == 500 || done == 1000 || done%2000 == 0 || done == len(targets) {
 							fmt.Fprintf(os.Stderr, "[MINIMIZE_ALL] parallel done %d/%d (%.1fs wall)\n",
 								done, len(targets), time.Since(wallStart).Seconds())
 						}

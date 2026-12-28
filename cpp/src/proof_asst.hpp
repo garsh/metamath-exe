@@ -180,12 +180,22 @@ class ProofAssistant {
     void clear() { valid = false; step = -1; sublen = 0; newSub.clear(); }
   };
 
+  struct MinimizeEdit {
+    long step = -1;
+    long lo = 0;
+    ProofString newSub;
+  };
+
   // Shorten proof by replacing subproofs using repStatemNum.
   // Returns true when the in-progress proof was modified.
   bool minimizeProof(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
                      MinimizeHit* firstHit = nullptr);
+  bool minimizeProofWithBatch(StmtId repStatemNum, StmtId prvStatemNum,
+                              std::vector<MinimizeEdit>& initialBatch);
   bool findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
                         long& outStep, long& outSublen, ProofString& outNewSub);
+  bool findMinimizeBatch(StmtId repStatemNum, StmtId prvStatemNum,
+                         std::vector<MinimizeEdit>& outEdits);
 
   // Proof-in-progress index and syntax-only ProveFloating memoization controls.
   void invalidatePipIndex();
@@ -327,6 +337,10 @@ class ProofAssistant {
   };
 
   const ProofInProgress& activePip() const noexcept { return pipView_ ? *pipView_ : pip; }
+  bool findMinimizeStepCore(StmtId repStatemNum, StmtId prvStatemNum, bool allowGrowthFlag,
+                            long& outStep, long& outSublen, ProofString& outNewSub,
+                            std::vector<MinimizeEdit>* outBatch);
+  void applyMinimizeBatch(std::vector<MinimizeEdit>& edits);
   bool tryMinimizeSolution(StmtId repStatemNum, long prfStep, long sublen, StmtId prvStatemNum,
                            long schReqHyps, long schEHyps, const UnifyState& stateVector,
                            const Sol0Entry* cachedSol0, ProofString& outNewSub);
@@ -439,6 +453,8 @@ class ProofAssistant {
   bool forbidDummyAlloc_ = false;
   bool workerNeedsFallback_ = false;
   StmtId proveStmtOverride_ = 0;
+  bool lastTryReachedF_ = false;
+  bool lastTryHitTimeout_ = false;
 };
 
 // Isolated worker owning quiet ConsoleIO, worker Unifier, and worker ProofAssistant.

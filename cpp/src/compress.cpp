@@ -8,7 +8,8 @@
 
 namespace mm {
 
-ProofString squishProof(const Database& db, std::span<const StmtId> proof, ConsoleIO& io) {
+static ProofString squishProofSlow(const Database& db, std::span<const StmtId> proof,
+                                   ConsoleIO& io) {
   ProofString newProof(proof.begin(), proof.end());
   ProofString dummyProof(proof.begin(), proof.end());
   std::size_t dummyStep = 0;
@@ -81,6 +82,163 @@ ProofString squishProof(const Database& db, std::span<const StmtId> proof, Conso
   }
 
   return newProof;
+}
+
+static inline uint64_t squishHashMix(uint64_t h, uint64_t v) noexcept {
+  h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  h ^= (h >> 30);
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= (h >> 27);
+  return h;
+}
+
+ProofString squishProof(const Database& db, std::span<const StmtId> proof, ConsoleIO& io) {
+  const std::size_t n = proof.size();
+  if (n <= 1) return ProofString(proof.begin(), proof.end());
+
+  // Pass 1: single O(N) bottom-up RPN tree + exact hash-consing.
+  std::vector<int32_t> stack;
+  stack.reserve(std::min<std::size_t>(n, 4096));
+  std::vector<int32_t> childOff(n, 0);
+  std::vector<int32_t> childCnt(n, 0);
+  std::vector<int32_t> childPool;
+  childPool.reserve(n);
+  std::vector<int32_t> canonId(n, -1);
+
+  std::size_t htCap = 64;
+  while (htCap < n * 2) htCap <<= 1;
+  std::vector<int32_t> ht(htCap, -1);
+  std::size_t htMask = htCap - 1;
+
+  std::vector<StmtId> canonTok;
+  std::vector<int32_t> canonKeyOff;
+  std::vector<int32_t> canonKeyLen;
+  std::vector<int32_t> canonKeyPool;
+  std::vector<uint64_t> canonHash;
+  canonTok.reserve(n);
+  canonKeyOff.reserve(n);
+  canonKeyLen.reserve(n);
+  canonKeyPool.reserve(n);
+  canonHash.reserve(n);
+  std::vector<int32_t> keyTmp;
+
+  for (std::size_t i = 0; i < n; ++i) {
+    const StmtId tok = proof[i];
+    if (tok <= -1000) return squishProofSlow(db, proof, io);
+    std::size_t nHyps = 0;
+    if (tok > 0) {
+      const char t = db.statements[static_cast<std::size_t>(tok)].type;
+      if (t == kStmtA || t == kStmtP) {
+        nHyps = db.reqHypSpan(tok).size();
+      }
+    }
+    if (nHyps > stack.size()) return squishProofSlow(db, proof, io);
+
+    childCnt[i] = static_cast<int32_t>(nHyps);
+    uint64_t h = squishHashMix(0x243f6a8885a308d3ULL, static_cast<uint64_t>(static_cast<int64_t>(tok)));
+    keyTmp.resize(nHyps);
+    if (nHyps > 0) {
+      const std::size_t off = childPool.size();
+      childOff[i] = static_cast<int32_t>(off);
+      const std::size_t base = stack.size() - nHyps;
+      for (std::size_t j = 0; j < nHyps; ++j) {
+        const int32_t ch = stack[base + j];
+        childPool.push_back(ch);
+        const int32_t cid = canonId[static_cast<std::size_t>(ch)];
+        keyTmp[j] = cid;
+        h = squishHashMix(h, static_cast<uint64_t>(static_cast<uint32_t>(cid)));
+      }
+      stack.resize(base);
+    }
+
+    int32_t found = -1;
+    std::size_t slot = static_cast<std::size_t>(h) & htMask;
+    while (ht[slot] >= 0) {
+      const int32_t id = ht[slot];
+      const std::size_t uid = static_cast<std::size_t>(id);
+      if (canonHash[uid] == h && canonTok[uid] == tok &&
+          static_cast<std::size_t>(canonKeyLen[uid]) == nHyps) {
+        bool eq = true;
+        const std::size_t koff = static_cast<std::size_t>(canonKeyOff[uid]);
+        for (std::size_t j = 0; j < nHyps; ++j) {
+          if (canonKeyPool[koff + j] != keyTmp[j]) {
+            eq = false;
+            break;
+          }
+        }
+        if (eq) {
+          found = id;
+          break;
+        }
+      }
+      slot = (slot + 1) & htMask;
+    }
+
+    if (found < 0) {
+      if ((canonTok.size() + 1) * 2 >= htCap) {
+        htCap <<= 1;
+        htMask = htCap - 1;
+        ht.assign(htCap, -1);
+        for (std::size_t id = 0; id < canonTok.size(); ++id) {
+          std::size_t ns = static_cast<std::size_t>(canonHash[id]) & htMask;
+          while (ht[ns] >= 0) ns = (ns + 1) & htMask;
+          ht[ns] = static_cast<int32_t>(id);
+        }
+        slot = static_cast<std::size_t>(h) & htMask;
+        while (ht[slot] >= 0) slot = (slot + 1) & htMask;
+      }
+      found = static_cast<int32_t>(canonTok.size());
+      canonTok.push_back(tok);
+      canonKeyOff.push_back(static_cast<int32_t>(canonKeyPool.size()));
+      canonKeyLen.push_back(static_cast<int32_t>(nHyps));
+      if (nHyps > 0) canonKeyPool.insert(canonKeyPool.end(), keyTmp.begin(), keyTmp.end());
+      canonHash.push_back(h);
+      ht[slot] = found;
+    }
+    canonId[i] = found;
+    stack.push_back(static_cast<int32_t>(i));
+  }
+
+  // Pass 2: iterative explicit-stack left-to-right DFS emission.
+  std::vector<int32_t> firstOutPos(canonTok.size(), -1);
+  ProofString out;
+  out.reserve(n);
+  struct DfsFrame {
+    int32_t node;
+    int32_t nextChild;
+  };
+  std::vector<DfsFrame> dfs;
+  dfs.reserve(std::min<std::size_t>(n, 4096));
+
+  for (int32_t root : stack) {
+    dfs.push_back({root, 0});
+    while (!dfs.empty()) {
+      DfsFrame& f = dfs.back();
+      const std::size_t u = static_cast<std::size_t>(f.node);
+      const int32_t nHyps = childCnt[u];
+      if (f.nextChild == 0 && nHyps > 0) {
+        const int32_t prev = firstOutPos[static_cast<std::size_t>(canonId[u])];
+        if (prev >= 0) {
+          out.push_back(-1000 - static_cast<StmtId>(prev));
+          dfs.pop_back();
+          continue;
+        }
+      }
+      if (f.nextChild < nHyps) {
+        const int32_t child = childPool[static_cast<std::size_t>(childOff[u] + f.nextChild)];
+        ++f.nextChild;
+        dfs.push_back({child, 0});
+        continue;
+      }
+      const int32_t outPos = static_cast<int32_t>(out.size());
+      out.push_back(proof[u]);
+      if (nHyps > 0) {
+        firstOutPos[static_cast<std::size_t>(canonId[u])] = outPos;
+      }
+      dfs.pop_back();
+    }
+  }
+  return out;
 }
 
 ProofString unsquishProof(const Database& db, std::span<const StmtId> proof, ConsoleIO& io) {

@@ -261,7 +261,8 @@ type Database struct {
 
 	// Math tokens (0-indexed).
 	MathTokens    []MathToken
-	TokenIsVar    []byte  // Dense 1-byte L1-resident cache (1 = TokVar, 0 = TokCon)
+	TokenIsVar           []byte  // Dense 1-byte L1-resident cache (1 = TokVar, 0 = TokCon)
+	TokenIsFloatTypecode []byte  // 1 if token appears as leading typecode of any $f
 	NumMathTokens TokenId // Declared symbols ($c and $v); "$|$" boundary sits at [NumMathTokens]
 	DummyVarBase  TokenId // Index of "$|$" directly below PA dummy variables
 	DummyVars     TokenId // Count of PA dummy variables declared
@@ -561,6 +562,7 @@ func (db *Database) Clear() {
 
 	db.MathTokens = nil
 	db.TokenIsVar = nil
+	db.TokenIsFloatTypecode = nil
 	db.NumMathTokens = 0
 	db.DummyVarBase = 0
 	db.DummyVars = 0
@@ -609,8 +611,14 @@ func (db *Database) InvalidateAssertionIndex() {
 	db.syntaxByFirstCon = nil
 	db.syntaxByVarFirst = nil
 	db.stmtMatchInfo = nil
+	db.TokenIsFloatTypecode = nil
 	db.maxAssertionReqVars = 0
 	db.minCandIdx.Clear()
+}
+
+// IsFloatTypecode reports whether tok appears as the leading typecode of any $f statement.
+func (db *Database) IsFloatTypecode(tok TokenId) bool {
+	return tok >= 0 && int(tok) < len(db.TokenIsFloatTypecode) && db.TokenIsFloatTypecode[tok] != 0
 }
 
 // EnsureAssertionIndex builds ascending assertion lists keyed by leading constant token
@@ -623,6 +631,7 @@ func (db *Database) EnsureAssertionIndex() {
 	assertByCon := make([][]StmtId, numToks)
 	syntaxByCon := make([][]StmtId, numToks)
 	matchInfo := make([]StmtMatchInfo, db.NumStatements+1)
+	floatTypecodes := make([]byte, numToks)
 	maxReqVars := 0
 	var assertByVar []StmtId
 	var syntaxByVar []StmtId
@@ -632,6 +641,12 @@ func (db *Database) EnsureAssertionIndex() {
 	}
 	for stmt := StmtId(1); stmt <= db.NumStatements; stmt++ {
 		t := db.Statements[stmt].Type
+		if t == StmtF {
+			if ms := db.MathSpan(stmt); len(ms) > 0 && ms[0] >= 0 && int(ms[0]) < numToks {
+				floatTypecodes[ms[0]] = 1
+			}
+			continue
+		}
 		if t != StmtA && t != StmtP {
 			continue
 		}
@@ -697,6 +712,7 @@ func (db *Database) EnsureAssertionIndex() {
 	db.syntaxByFirstCon = syntaxByCon
 	db.syntaxByVarFirst = syntaxByVar
 	db.stmtMatchInfo = matchInfo
+	db.TokenIsFloatTypecode = floatTypecodes
 	db.maxAssertionReqVars = maxReqVars
 	db.assertIndexReady = true
 }

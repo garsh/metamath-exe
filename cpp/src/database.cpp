@@ -27,6 +27,7 @@ void Database::clear() {
 
   mathTokens.clear();
   tokenIsVar.clear();
+  tokenIsFloatTypecode.clear();
   numMathTokens = 0;
   dummyVarBase = 0;
   dummyVars = 0;
@@ -74,6 +75,7 @@ void Database::invalidateAssertionIndex() {
   syntaxByFirstCon_.clear();
   syntaxByVarFirst_.clear();
   stmtMatchInfo_.clear();
+  tokenIsFloatTypecode.clear();
   maxAssertionReqVars_ = 0;
   minCandIdx_.clear();
 }
@@ -98,6 +100,7 @@ void Database::ensureAssertionIndex() {
   assertByVarFirst_.clear();
   syntaxByVarFirst_.clear();
   stmtMatchInfo_.assign(static_cast<std::size_t>(numStatements) + 1, StmtMatchInfo{});
+  tokenIsFloatTypecode.assign(numToks, 0);
   long maxReqVars = 0;
 
   auto isCon = [&](TokenId tok) noexcept {
@@ -108,6 +111,13 @@ void Database::ensureAssertionIndex() {
   for (StmtId stmt = 1; stmt <= numStatements; ++stmt) {
     const std::size_t uStmt = static_cast<std::size_t>(stmt);
     const char t = statements[uStmt].type;
+    if (t == kStmtF) {
+      const auto ms = mathSpan(stmt);
+      if (!ms.empty() && ms[0] >= 0 && static_cast<std::size_t>(ms[0]) < numToks) {
+        tokenIsFloatTypecode[static_cast<std::size_t>(ms[0])] = 1;
+      }
+      continue;
+    }
     if (t != kStmtA && t != kStmtP) continue;
     const auto ms = mathSpan(stmt);
     if (ms.empty()) continue;

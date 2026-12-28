@@ -955,3 +955,50 @@ func TestUnifyTimeoutClearsStackPos(t *testing.T) {
 		t.Fatalf("expected StackTop 1, got %d", st.StackTop)
 	}
 }
+
+func TestSquishProofHashCons(t *testing.T) {
+	ioCtx := NewConsoleIO()
+	ioCtx.OutputToString = true
+	db := NewDatabase()
+	parser := NewParser(db, ioCtx)
+	db.SourceBuf = "$c |- wff ( -> ) $. $v p q $. " +
+		"wp $f wff p $. wq $f wff q $. " +
+		"wi $a wff ( p -> q ) $. " +
+		"ax0 $a |- ( p -> p ) $. " +
+		"${ mk.1 $e wff p $. mk.2 $e wff q $. mk $a |- ( p -> q ) $. $}\n"
+	minZero := false
+	if !parser.ReadRawSource() {
+		t.Fatal("ReadRawSource failed")
+	}
+	parser.ParseKeywords()
+	parser.ParseLabels()
+	parser.ParseMathDecl()
+	parser.ParseStatements(&minZero)
+
+	wp := db.LookupLabel("wp")
+	wq := db.LookupLabel("wq")
+	wi := db.LookupLabel("wi")
+	ax0 := db.LookupLabel("ax0")
+	mk := db.LookupLabel("mk")
+
+	cases := []ProofString{
+		{wp, wq, wp, wq, wp, wq, wi, wp, wq, wi, mk, wp, wq, wp, wq, wi, wp, wq, wi, mk, mk},
+		{ax0, ax0, ProofUnknown, wp, wq, wi, wp, wq, wi},
+		{wp, wq, wp, wq, wi, wp, wq, wi, wp, wq, wi, mk, wp, wq, wp, wq, wi, wp, wq, wi, mk},
+	}
+	for ci, p := range cases {
+		fast := SquishProof(db, p, ioCtx)
+		slow := squishProofSlow(db, p, ioCtx)
+		if !slices.Equal(fast, slow) {
+			t.Fatalf("case %d mismatch: fast=%v slow=%v", ci, fast, slow)
+		}
+		rt := UnsquishProof(db, fast, ioCtx)
+		if !slices.Equal(rt, p) {
+			t.Fatalf("case %d round-trip mismatch: got=%v want=%v", ci, rt, p)
+		}
+	}
+	// Underflow malformed RPN falls back cleanly.
+	if got := SquishProof(db, ProofString{wi}, ioCtx); len(got) != 1 || got[0] != wi {
+		t.Fatalf("unexpected underflow result: %v", got)
+	}
+}

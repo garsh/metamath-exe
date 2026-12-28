@@ -2962,21 +2962,55 @@ class Session {
         }
         const std::string& kLbl = stmtLabel(k);
 
+        std::vector<ProofAssistant::MinimizeEdit> firstBatch;
         if (!firstHit.valid) {
-          if (!pa.findMinimizeStep(k, proveStmt, mayGrow,
-                                   firstHit.step, firstHit.sublen, firstHit.newSub)) {
+          if (!mayGrow && !useParallel) {
+            pa.ensurePipIndex();
+            if (pa.pipIdxSnapshot() && pa.pipIdxSnapshot()->dummySteps.empty()) {
+              if (!pa.findMinimizeBatch(k, proveStmt, firstBatch)) {
+                if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+                  out.needsSerialFallback = true;
+                  return;
+                }
+                k += kStep;
+                continue;
+              }
+              if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+                out.needsSerialFallback = true;
+                return;
+              }
+            } else {
+              if (!pa.findMinimizeStep(k, proveStmt, false,
+                                       firstHit.step, firstHit.sublen, firstHit.newSub)) {
+                if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+                  out.needsSerialFallback = true;
+                  return;
+                }
+                k += kStep;
+                continue;
+              }
+              if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+                out.needsSerialFallback = true;
+                return;
+              }
+              firstHit.valid = true;
+            }
+          } else {
+            if (!pa.findMinimizeStep(k, proveStmt, mayGrow,
+                                     firstHit.step, firstHit.sublen, firstHit.newSub)) {
+              if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
+                out.needsSerialFallback = true;
+                return;
+              }
+              k += kStep;
+              continue;
+            }
             if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
               out.needsSerialFallback = true;
               return;
             }
-            k += kStep;
-            continue;
+            firstHit.valid = true;
           }
-          if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
-            out.needsSerialFallback = true;
-            return;
-          }
-          firstHit.valid = true;
         }
         if (!saveOrigReady) {
           saveOrig = pa.pip;
@@ -2985,8 +3019,6 @@ class Session {
         if (!saveRevertValid) {
           saveRevert = pa.pip;
           saveRevertValid = true;
-        }
-        if (useParallel) {
           saveRevertPipIdx = pa.pipIdxSnapshot();
         }
         const long m = static_cast<long>(pa.pip.proof.size());
@@ -2995,8 +3027,10 @@ class Session {
         // commits a replacement only when the subproof gets shorter.
         ProofString beforePf;
         if (mayGrow) beforePf = pa.pip.proof;
-        const bool changed = pa.minimizeProof(k, proveStmt, mayGrow,
-                                              firstHit.valid ? &firstHit : nullptr);
+        const bool changed =
+            !firstBatch.empty()
+                ? pa.minimizeProofWithBatch(k, proveStmt, firstBatch)
+                : pa.minimizeProof(k, proveStmt, mayGrow, firstHit.valid ? &firstHit : nullptr);
         if (opts.isOuterWorker && pa.takeWorkerNeedsFallback()) {
           out.needsSerialFallback = true;
           return;
@@ -3145,6 +3179,7 @@ class Session {
         prntStatus = 2;
         pa.proofChangedFlag = true;
         saveRevertValid = false;
+        saveRevertPipIdx.reset();
         workersSynced = false;
         if (useCandIndex) {
           pa.ensurePipIndex();
@@ -3542,10 +3577,17 @@ class Session {
               }
             }
             if (progress) {
-              durSec[ti] =
+              const double thmSec =
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+              durSec[ti] = thmSec;
+              if (thmSec > 15.0) {
+                std::fprintf(stderr, "[MINIMIZE_ALL] slow theorem %s: %.2fs (orig %ld steps)\n",
+                             stmtLabel(stmt).c_str(), thmSec, res.minRes.origSteps);
+                std::fflush(stderr);
+              }
               const std::size_t done = completed.fetch_add(1, std::memory_order_relaxed) + 1;
-              if (done % 2000 == 0 || done == targets.size()) {
+              if (done == 100 || done == 500 || done == 1000 || done % 2000 == 0 ||
+                  done == targets.size()) {
                 const double wSec =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart)
                         .count();

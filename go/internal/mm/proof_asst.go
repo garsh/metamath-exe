@@ -444,6 +444,8 @@ type ProofAssistant struct {
 	forbidDummyAlloc    bool
 	workerNeedsFallback bool
 	proveStmtOverride   StmtId
+	lastTryReachedF     bool
+	lastTryHitTimeout   bool
 }
 
 func (pa *ProofAssistant) SetForbidDummyAlloc(v bool) {
@@ -1436,6 +1438,7 @@ func (pa *ProofAssistant) ReplaceStatement(replStatemNum StmtId, prfStep int, pr
 				}
 				if uFlag == 0 || uFlag == 2 {
 					if uFlag == 2 {
+						pa.lastTryHitTimeout = true
 						pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
 						pa.unifier.UnifTrialCount = 1
 						hypStateVectorList[mapped].Clear()
@@ -2622,7 +2625,12 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 	}
 
 	noHypMatch := false
+	pa.lastTryReachedF = schReqHyps == 0
+	pa.lastTryHitTimeout = false
 	for hyp := 0; hyp < schReqHyps; hyp++ {
+		if hyp >= schEHyps {
+			pa.lastTryReachedF = true
+		}
 		mapped := hypSortMap[hyp]
 		var dummyVarFlag bool
 		var hSubst MathString
@@ -2903,6 +2911,7 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 				}
 				if uFlag == 0 || uFlag == 2 {
 					if uFlag == 2 {
+						pa.lastTryHitTimeout = true
 						pa.io.Print("Unification timed out.  SET UNIFICATION_TIMEOUT larger for better results.\n")
 						pa.unifier.UnifTrialCount = 1
 						hypStateVectorList[mapped].Clear()
@@ -3010,6 +3019,13 @@ func (pa *ProofAssistant) tryMinimizeSolution(replStatemNum StmtId, prfStep, sub
 // findMinimizeStep scans candidate steps for repStatemNum and returns the first
 // valid replacement step (step >= 0) without mutating Pip.
 func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool) (int, int, ProofString) {
+	return pa.findMinimizeStepCore(repStatemNum, prvStatemNum, allowGrowthFlag, nil)
+}
+
+func (pa *ProofAssistant) findMinimizeStepCore(repStatemNum, prvStatemNum StmtId, allowGrowthFlag bool, outBatch *[]MinimizeEdit) (int, int, ProofString) {
+	if outBatch != nil {
+		*outBatch = (*outBatch)[:0]
+	}
 	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
 	replReqHyps := pa.db.ReqHypSpan(repStatemNum)
 	schReqHyps := len(replReqHyps)
@@ -3027,6 +3043,77 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 		pa.ensurePipIndex()
 	}
 	idx := pa.pipIdx
+	if outBatch != nil && (allowGrowthFlag || pa.isMinimizeWorker || len(idx.dummySteps) > 0) {
+		outBatch = nil
+	}
+	canBatch := false
+	type watchAncEntry struct {
+		step int
+		lo   int
+	}
+	var watchAnc []watchAncEntry
+	maxAllowedStep := plen - 1
+	if outBatch != nil {
+		canBatch = true
+		numDecl := len(pa.db.TokenIsVar)
+		isVar := pa.db.TokenIsVar
+		for _, hStmt := range replReqHyps {
+			if hStmt < 1 || hStmt > pa.db.NumStatements {
+				canBatch = false
+				break
+			}
+			if pa.db.Statements[hStmt].Type != StmtE {
+				continue
+			}
+			hMath := pa.db.MathSpan(hStmt)
+			if len(hMath) == 0 || hMath[0] < 0 || int(hMath[0]) >= numDecl ||
+				isVar[hMath[0]] != 0 || pa.db.IsFloatTypecode(hMath[0]) {
+				canBatch = false
+				break
+			}
+		}
+	}
+	popWatchAnc := func(curStep int) {
+		for len(watchAnc) > 0 && curStep < watchAnc[len(watchAnc)-1].lo {
+			watchAnc = watchAnc[:len(watchAnc)-1]
+		}
+	}
+	pushWatchAnc := func(curStep, curSublen int) {
+		popWatchAnc(curStep)
+		if len(watchAnc) == 0 || watchAnc[len(watchAnc)-1].step != curStep {
+			watchAnc = append(watchAnc, watchAncEntry{step: curStep, lo: curStep - curSublen + 1})
+		}
+	}
+	const (
+		acceptReject byte = iota
+		acceptStopNow
+		acceptContinueBatch
+	)
+	acceptProof := func(step, sublen int, cand ProofString, stepReachedF *bool) byte {
+		if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
+			if outBatch != nil {
+				*outBatch = (*outBatch)[:0]
+			}
+			return acceptStopNow
+		}
+		if len(cand) > 0 && !slices.Contains(cand, ProofUnknown) && (sublen > len(cand) || allowGrowthFlag) {
+			if outBatch != nil {
+				lo := step - sublen + 1
+				*outBatch = append(*outBatch, MinimizeEdit{Step: step, Lo: lo, NewSub: cand})
+				popWatchAnc(step)
+				if !canBatch || len(watchAnc) > 0 {
+					return acceptStopNow
+				}
+				maxAllowedStep = lo - 1
+				return acceptContinueBatch
+			}
+			return acceptStopNow
+		}
+		if outBatch != nil && (pa.lastTryReachedF || len(cand) > 0) {
+			*stepReachedF = true
+		}
+		return acceptReject
+	}
 	numUnique := len(idx.uniqueTarget)
 	if len(pa.stmtMatchStamp) < numUnique {
 		pa.stmtMatchStamp = make([]uint32, numUnique)
@@ -3178,6 +3265,13 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 			}
 		}
 
+		if outBatch != nil {
+			if step > maxAllowedStep {
+				continue
+			}
+			popWatchAnc(step)
+		}
+
 		sublen := idx.stepSublen[step]
 		if !allowGrowthFlag && sublen <= minReplLen {
 			continue
@@ -3231,6 +3325,10 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 					continue
 				}
 				if !ensurePrepared() {
+					if outBatch != nil {
+						*outBatch = (*outBatch)[:0]
+						return -1, 0, nil
+					}
 					return step, sublen, nil
 				}
 				pa.unifier.UnifTrialCount = 1
@@ -3242,6 +3340,12 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 					continue
 				}
 				if r0 == 2 {
+					if outBatch != nil {
+						canBatch = false
+						if len(*outBatch) > 0 {
+							return -1, 0, nil
+						}
+					}
 					pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 					pa.unifier.UnifTrialCount = 1
 					stamp[uid] = gen
@@ -3255,23 +3359,44 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 
 				willRevisit := idx.prevSameTarget[step] >= 0
 				if !willRevisit {
+					stepReachedF := false
 					r := byte(1)
 					for r == 1 {
 						newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
-						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-							return step, sublen, nil
+						if pa.lastTryHitTimeout {
+							canBatch = false
+							if outBatch != nil && len(*outBatch) > 0 {
+								return -1, 0, nil
+							}
 						}
-						if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+						ar := acceptProof(step, sublen, newSub, &stepReachedF)
+						if ar == acceptStopNow {
+							if outBatch != nil {
+								return -1, 0, nil
+							}
 							return step, sublen, newSub
+						}
+						if ar == acceptContinueBatch {
+							r = 0
+							break
 						}
 						r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 					}
 					if r == 2 {
+						if outBatch != nil {
+							canBatch = false
+							if len(*outBatch) > 0 {
+								return -1, 0, nil
+							}
+						}
 						pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 						pa.unifier.UnifTrialCount = 1
 						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
 							return step, sublen, nil
 						}
+					}
+					if outBatch != nil && stepReachedF && (len(*outBatch) == 0 || (*outBatch)[len(*outBatch)-1].Step != step) {
+						pushWatchAnc(step, sublen)
 					}
 					continue
 				}
@@ -3297,22 +3422,43 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 						continue
 					}
 					cachedVal[uid] = uidSol0ImpHasMore
+					stepReachedF := false
 					for r == 1 {
 						newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
-						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-							return step, sublen, nil
+						if pa.lastTryHitTimeout {
+							canBatch = false
+							if outBatch != nil && len(*outBatch) > 0 {
+								return -1, 0, nil
+							}
 						}
-						if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+						ar := acceptProof(step, sublen, newSub, &stepReachedF)
+						if ar == acceptStopNow {
+							if outBatch != nil {
+								return -1, 0, nil
+							}
 							return step, sublen, newSub
+						}
+						if ar == acceptContinueBatch {
+							r = 0
+							break
 						}
 						r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 					}
 					if r == 2 {
+						if outBatch != nil {
+							canBatch = false
+							if len(*outBatch) > 0 {
+								return -1, 0, nil
+							}
+						}
 						pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 						pa.unifier.UnifTrialCount = 1
 						if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
 							return step, sublen, nil
 						}
+					}
+					if outBatch != nil && stepReachedF && (len(*outBatch) == 0 || (*outBatch)[len(*outBatch)-1].Step != step) {
+						pushWatchAnc(step, sublen)
 					}
 					continue
 				}
@@ -3321,36 +3467,70 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 				cachedSolIdx[uid] = entryIdx
 				cachedVal[uid] = uidSol0HasMore
 
+				stepReachedF := false
 				newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, entry)
-				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-					return step, sublen, nil
+				if pa.lastTryHitTimeout {
+					canBatch = false
+					if outBatch != nil && len(*outBatch) > 0 {
+						return -1, 0, nil
+					}
 				}
-				if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+				ar := acceptProof(step, sublen, newSub, &stepReachedF)
+				if ar == acceptStopNow {
+					if outBatch != nil {
+						return -1, 0, nil
+					}
 					return step, sublen, newSub
+				}
+				if ar == acceptContinueBatch {
+					continue
 				}
 
 				r := pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 				if r == 0 {
 					cachedVal[uid] = uidSol0Exhausted
+					if outBatch != nil && stepReachedF {
+						pushWatchAnc(step, sublen)
+					}
 					continue
 				}
 				cachedVal[uid] = uidSol0HasMore
 				for r == 1 {
 					newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
-					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-						return step, sublen, nil
+					if pa.lastTryHitTimeout {
+						canBatch = false
+						if outBatch != nil && len(*outBatch) > 0 {
+							return -1, 0, nil
+						}
 					}
-					if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+					ar := acceptProof(step, sublen, newSub, &stepReachedF)
+					if ar == acceptStopNow {
+						if outBatch != nil {
+							return -1, 0, nil
+						}
 						return step, sublen, newSub
+					}
+					if ar == acceptContinueBatch {
+						r = 0
+						break
 					}
 					r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 				}
 				if r == 2 {
+					if outBatch != nil {
+						canBatch = false
+						if len(*outBatch) > 0 {
+							return -1, 0, nil
+						}
+					}
 					pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 					pa.unifier.UnifTrialCount = 1
 					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
 						return step, sublen, nil
 					}
+				}
+				if outBatch != nil && stepReachedF && (len(*outBatch) == 0 || (*outBatch)[len(*outBatch)-1].Step != step) {
+					pushWatchAnc(step, sublen)
 				}
 				continue
 			}
@@ -3360,6 +3540,12 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 				continue
 			}
 			if st == uidSol0Timeout {
+				if outBatch != nil {
+					canBatch = false
+					if len(*outBatch) > 0 {
+						return -1, 0, nil
+					}
+				}
 				pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 				pa.unifier.UnifTrialCount = 1
 				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
@@ -3367,16 +3553,30 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 				}
 				continue
 			}
+			stepReachedF := false
 			if st != uidSol0ImpHasMore {
 				entry := &pa.sol0Pool[cachedSolIdx[uid]]
 				newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, entry)
-				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-					return step, sublen, nil
+				if pa.lastTryHitTimeout {
+					canBatch = false
+					if outBatch != nil && len(*outBatch) > 0 {
+						return -1, 0, nil
+					}
 				}
-				if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+				ar := acceptProof(step, sublen, newSub, &stepReachedF)
+				if ar == acceptStopNow {
+					if outBatch != nil {
+						return -1, 0, nil
+					}
 					return step, sublen, newSub
 				}
+				if ar == acceptContinueBatch {
+					continue
+				}
 				if st == uidSol0Exhausted {
+					if outBatch != nil && stepReachedF {
+						pushWatchAnc(step, sublen)
+					}
 					continue
 				}
 			}
@@ -3387,38 +3587,66 @@ func (pa *ProofAssistant) findMinimizeStep(repStatemNum, prvStatemNum StmtId, al
 				r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 				for r == 1 {
 					newSub := pa.tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum, schReqHyps, schEHyps, &pa.rsState, nil)
-					if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-						return step, sublen, nil
+					if pa.lastTryHitTimeout {
+						canBatch = false
+						if outBatch != nil && len(*outBatch) > 0 {
+							return -1, 0, nil
+						}
 					}
-					if len(newSub) > 0 && !slices.Contains(newSub, ProofUnknown) && (sublen > len(newSub) || allowGrowthFlag) {
+					ar := acceptProof(step, sublen, newSub, &stepReachedF)
+					if ar == acceptStopNow {
+						if outBatch != nil {
+							return -1, 0, nil
+						}
 						return step, sublen, newSub
+					}
+					if ar == acceptContinueBatch {
+						r = 0
+						break
 					}
 					r = pa.unifier.UnifyH(pa.rsScheme, target, &pa.rsState, true)
 				}
 			}
 			if r == 2 {
+				if outBatch != nil {
+					canBatch = false
+					if len(*outBatch) > 0 {
+						return -1, 0, nil
+					}
+				}
 				pa.io.Print("Unification timed out.  Larger SET UNIFICATION_TIMEOUT may improve results.\n")
 				pa.unifier.UnifTrialCount = 1
 				if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
 					return step, sublen, nil
 				}
 			}
+			if outBatch != nil && stepReachedF && (len(*outBatch) == 0 || (*outBatch)[len(*outBatch)-1].Step != step) {
+				pushWatchAnc(step, sublen)
+			}
 			continue
 		}
 
+		if outBatch != nil {
+			canBatch = false
+		}
 		match := pa.CheckStmtMatch(repStatemNum, step)
 		if match == 0 {
 			continue
 		}
 		newSub := pa.ReplaceStatement(repStatemNum, step, prvStatemNum, true, false, false, 0, 2, true)
-		if pa.workerNeedsFallback || (pa.isMinimizeWorker && pa.io.PrintString.Len() > 0) {
-			return step, sublen, nil
+		stepReachedF := false
+		ar := acceptProof(step, sublen, newSub, &stepReachedF)
+		if ar == acceptStopNow {
+			if outBatch != nil {
+				return -1, 0, nil
+			}
+			return step, sublen, newSub
 		}
-		if len(newSub) == 0 || slices.Contains(newSub, ProofUnknown) {
+		if ar == acceptContinueBatch {
 			continue
 		}
-		if sublen > len(newSub) || allowGrowthFlag {
-			return step, sublen, newSub
+		if outBatch != nil && stepReachedF {
+			pushWatchAnc(step, sublen)
 		}
 	}
 	return -1, 0, nil
@@ -3439,6 +3667,151 @@ func (pa *ProofAssistant) PipIdxSnapshot() *pipIndex {
 func (pa *ProofAssistant) RestorePipIndexSnapshot(snap *pipIndex) {
 	pa.pipIdx = snap
 	pa.pipIndexValid = snap != nil
+	if snap != nil && pa.pipIdxPool == snap {
+		pa.pipIdxShared = true
+	}
+}
+
+// MinimizeEdit holds one non-overlapping replacement collected during a right-to-left batch scan.
+type MinimizeEdit struct {
+	Step   int
+	Lo     int
+	NewSub ProofString
+}
+
+// FindMinimizeBatch scans pip right-to-left and collects independent shrinking replacements.
+func (pa *ProofAssistant) FindMinimizeBatch(repStatemNum, prvStatemNum StmtId) []MinimizeEdit {
+	var edits []MinimizeEdit
+	pa.findMinimizeStepCore(repStatemNum, prvStatemNum, false, &edits)
+	return edits
+}
+
+func (pa *ProofAssistant) applyMinimizeBatch(edits []MinimizeEdit) {
+	if len(edits) == 0 {
+		return
+	}
+	oldPlen := len(pa.Pip.Proof)
+	type assignRange struct {
+		start int
+		len   int
+	}
+	assignRanges := make([]assignRange, 0, len(edits))
+	readPos := 0
+	writePos := 0
+	for ri := len(edits) - 1; ri >= 0; ri-- {
+		e := &edits[ri]
+		if pa.Pip.Proof[e.Step] == ProofUnknown {
+			pa.io.Bug(1831)
+		}
+		newLen := len(e.NewSub)
+		if writePos != readPos && e.Lo > readPos {
+			for p := readPos; p < e.Lo; p++ {
+				wp := writePos + (p - readPos)
+				pa.Pip.Proof[wp] = pa.Pip.Proof[p]
+				pa.Pip.Target[wp] = pa.Pip.Target[p]
+				pa.Pip.Source[wp] = pa.Pip.Source[p]
+				pa.Pip.User[wp] = pa.Pip.User[p]
+			}
+		}
+		writePos += e.Lo - readPos
+		savedTarget := pa.Pip.Target[e.Step]
+		savedUser := pa.Pip.User[e.Step]
+		insStart := writePos
+		for j := 0; j < newLen; j++ {
+			wp := insStart + j
+			pa.Pip.Proof[wp] = e.NewSub[j]
+			pa.Pip.Source[wp] = nil
+			if j+1 < newLen {
+				pa.Pip.Target[wp] = nil
+				pa.Pip.User[wp] = nil
+			} else {
+				pa.Pip.Target[wp] = savedTarget
+				pa.Pip.User[wp] = savedUser
+			}
+		}
+		assignRanges = append(assignRanges, assignRange{start: insStart, len: newLen})
+		writePos += newLen
+		readPos = e.Step + 1
+	}
+	if writePos != readPos && readPos < oldPlen {
+		for p := readPos; p < oldPlen; p++ {
+			wp := writePos + (p - readPos)
+			pa.Pip.Proof[wp] = pa.Pip.Proof[p]
+			pa.Pip.Target[wp] = pa.Pip.Target[p]
+			pa.Pip.Source[wp] = pa.Pip.Source[p]
+			pa.Pip.User[wp] = pa.Pip.User[p]
+		}
+	}
+	writePos += oldPlen - readPos
+	clear(pa.Pip.Target[writePos:])
+	clear(pa.Pip.Source[writePos:])
+	clear(pa.Pip.User[writePos:])
+	pa.Pip.Proof = pa.Pip.Proof[:writePos]
+	pa.Pip.Target = pa.Pip.Target[:writePos]
+	pa.Pip.Source = pa.Pip.Source[:writePos]
+	pa.Pip.User = pa.Pip.User[:writePos]
+	pa.InvalidatePipIndex()
+	for _, ar := range assignRanges {
+		pa.AssignKnownSteps(ar.start, ar.len)
+		if pa.workerNeedsFallback {
+			return
+		}
+	}
+}
+
+// MinimizeProofWithBatch applies initialBatch and continues batch-minimizing until fixed point.
+func (pa *ProofAssistant) MinimizeProofWithBatch(repStatemNum, prvStatemNum StmtId, initialBatch []MinimizeEdit) bool {
+	if repStatemNum < 1 || repStatemNum > pa.db.NumStatements {
+		return false
+	}
+	if len(initialBatch) == 0 {
+		return pa.MinimizeProofWithFirstHit(repStatemNum, prvStatemNum, false, MinimizeHit{})
+	}
+	pa.db.EnsureAssertionIndex()
+	repInfo := &pa.db.stmtMatchInfo[repStatemNum]
+	if repInfo.MinLen == 0 || repInfo.LacksDummyMap {
+		return false
+	}
+	pa.applyMinimizeBatch(initialBatch)
+	if pa.workerNeedsFallback {
+		return false
+	}
+	for {
+		pa.ensurePipIndex()
+		if len(pa.pipIdx.dummySteps) == 0 {
+			batch := pa.FindMinimizeBatch(repStatemNum, prvStatemNum)
+			if pa.workerNeedsFallback {
+				return false
+			}
+			if len(batch) == 0 {
+				break
+			}
+			pa.applyMinimizeBatch(batch)
+			if pa.workerNeedsFallback {
+				return false
+			}
+			continue
+		}
+		step, sublen, newSub := pa.findMinimizeStep(repStatemNum, prvStatemNum, false)
+		if pa.workerNeedsFallback {
+			return false
+		}
+		if step < 0 {
+			break
+		}
+		if pa.Pip.Proof[step] == ProofUnknown {
+			pa.io.Bug(1831)
+		} else {
+			pa.DeleteSubProof(step)
+		}
+		insertStep := step - sublen + 1
+		pa.AddSubProof(newSub, insertStep)
+		pa.AssignKnownSteps(insertStep, len(newSub))
+		if pa.workerNeedsFallback {
+			return false
+		}
+	}
+	return true
 }
 
 // MinimizeHit holds a pre-computed first replacement returned by ScreenCandidateHit.
@@ -3513,6 +3886,30 @@ func (pa *ProofAssistant) MinimizeProofWithFirstHit(repStatemNum, prvStatemNum S
 			step = firstHit.Step
 			sublen = firstHit.Sublen
 			newSub = firstHit.NewSub
+		} else if !allowGrowthFlag {
+			pa.ensurePipIndex()
+			if len(pa.pipIdx.dummySteps) == 0 {
+				batch := pa.FindMinimizeBatch(repStatemNum, prvStatemNum)
+				if pa.workerNeedsFallback {
+					return false
+				}
+				if len(batch) == 0 {
+					break
+				}
+				pa.applyMinimizeBatch(batch)
+				if pa.workerNeedsFallback {
+					return false
+				}
+				changed = true
+				continue
+			}
+			step, sublen, newSub = pa.findMinimizeStep(repStatemNum, prvStatemNum, false)
+			if pa.workerNeedsFallback {
+				return false
+			}
+			if step < 0 {
+				break
+			}
 		} else {
 			step, sublen, newSub = pa.findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag)
 			if pa.workerNeedsFallback {

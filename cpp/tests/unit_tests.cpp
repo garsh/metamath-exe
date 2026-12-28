@@ -838,6 +838,54 @@ bool test_unify_timeout_clears_stackpos() {
   return true;
 }
 
+bool test_squish_proof_hash_cons() {
+  ConsoleIO io;
+  io.outputToString = true;
+  Database db;
+  Parser parser(db, io);
+  db.sourceBuf =
+      "$c |- wff ( -> ) $. $v p q $. "
+      "wp $f wff p $. wq $f wff q $. "
+      "wi $a wff ( p -> q ) $. "
+      "ax0 $a |- ( p -> p ) $. "
+      "${ mk.1 $e wff p $. mk.2 $e wff q $. mk $a |- ( p -> q ) $. $}\n";
+  bool minZero = false;
+  CHECK(parser.readRawSource());
+  parser.parseKeywords();
+  parser.parseLabels();
+  parser.parseMathDecl();
+  parser.parseStatements(minZero);
+
+  const StmtId wp = db.lookupLabel("wp");
+  const StmtId wq = db.lookupLabel("wq");
+  const StmtId wi = db.lookupLabel("wi");
+  const StmtId ax0 = db.lookupLabel("ax0");
+  const StmtId mk = db.lookupLabel("mk");
+
+  // Nested repeated subproofs (mk takes 4 req hyps: wp, wq, mk.1, mk.2):
+  // wi takes 2 req hyps (wp, wq), so (wp wq wi) is a 3-step subproof.
+  // First inner copy is at [4,5,6], repeated at [7,8,9] -> -1006.
+  // Outer m1 ends at outPos=8; repeated in outer mk -> -1008.
+  ProofString p = {wp, wq, wp, wq, wp, wq, wi, wp, wq, wi, mk, wp, wq, wp, wq, wi, wp, wq, wi, mk, mk};
+  ProofString sq = squishProof(db, p, io);
+  ProofString expected = {wp, wq, wp, wq, wp, wq, wi, -1006, mk, -1008, mk};
+  CHECK(sq == expected);
+  CHECK(unsquishProof(db, sq, io) == p);
+
+  // 0-hyp assertions must never be squished; unknown steps stay intact.
+  ProofString p2 = {ax0, ax0, kProofUnknown, wp, wq, wi, wp, wq, wi};
+  ProofString sq2 = squishProof(db, p2, io);
+  ProofString expected2 = {ax0, ax0, kProofUnknown, wp, wq, wi, -1005};
+  CHECK(sq2 == expected2);
+  CHECK(unsquishProof(db, sq2, io) == p2);
+
+  // Malformed RPN (underflow) falls back cleanly to slow path without crashing.
+  ProofString bad = {wi};
+  ProofString sqBad = squishProof(db, bad, io);
+  CHECK(sqBad.size() == 1 && sqBad[0] == wi);
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -860,6 +908,7 @@ int main() {
   runTest(test_depth_runs_and_single_var_unify, "pa::depth_runs_and_single_var_unify");
   runTest(test_minimize_all_cli_and_worker_guards, "pa::minimize_all_cli_and_worker_guards");
   runTest(test_unify_timeout_clears_stackpos, "unifier::timeout_clears_stackpos");
+  runTest(test_squish_proof_hash_cons, "compress::squish_proof_hash_cons");
 
   if (g_failures > 0) {
     std::printf("\n%d test(s) failed.\n", g_failures);

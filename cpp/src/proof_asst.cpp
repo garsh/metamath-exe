@@ -1102,6 +1102,7 @@ ProofString ProofAssistant::replaceStatement(StmtId replStatemNum,
         }
         if (uFlag == 0 || uFlag == 2) {
           if (uFlag == 2) {
+            lastTryHitTimeout_ = true;
             io_.print("Unification timed out.  "
                       "SET UNIFICATION_TIMEOUT larger for better results.\n");
             unifier_.unifTrialCount = 1;
@@ -2270,6 +2271,8 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
                                          const Sol0Entry* cachedSol0,
                                          ProofString& outNewSub) {
   outNewSub.clear();
+  lastTryReachedF_ = (schReqHyps == 0);
+  lastTryHitTimeout_ = false;
   const ProofInProgress& ap = activePip();
   const long scanUpperBound = prfStep;
   const long scanLowerBound = scanUpperBound - sublen + 1;
@@ -2310,6 +2313,7 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
 
   bool noHypMatch = false;
   for (long hyp = 0; hyp < schReqHyps; ++hyp) {
+    if (hyp >= schEHyps) lastTryReachedF_ = true;
     const std::size_t uHyp = static_cast<std::size_t>(hyp);
     const std::size_t mapped = static_cast<std::size_t>(hypSortMap[uHyp]);
 
@@ -2603,6 +2607,7 @@ bool ProofAssistant::tryMinimizeSolution(StmtId repStatemNum, long prfStep, long
         }
         if (uFlag == 0 || uFlag == 2) {
           if (uFlag == 2) {
+            lastTryHitTimeout_ = true;
             io_.print("Unification timed out.  "
                       "SET UNIFICATION_TIMEOUT larger for better results.\n");
             unifier_.unifTrialCount = 1;
@@ -2732,9 +2737,27 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
                                       bool allowGrowthFlag,
                                       long& outStep, long& outSublen,
                                       ProofString& outNewSub) {
+  return findMinimizeStepCore(repStatemNum, prvStatemNum, allowGrowthFlag,
+                              outStep, outSublen, outNewSub, nullptr);
+}
+
+bool ProofAssistant::findMinimizeBatch(StmtId repStatemNum, StmtId prvStatemNum,
+                                       std::vector<MinimizeEdit>& outEdits) {
+  long dummyStep = -1, dummySublen = 0;
+  ProofString dummySub;
+  return findMinimizeStepCore(repStatemNum, prvStatemNum, false,
+                              dummyStep, dummySublen, dummySub, &outEdits);
+}
+
+bool ProofAssistant::findMinimizeStepCore(StmtId repStatemNum, StmtId prvStatemNum,
+                                          bool allowGrowthFlag,
+                                          long& outStep, long& outSublen,
+                                          ProofString& outNewSub,
+                                          std::vector<MinimizeEdit>* outBatch) {
   outStep = -1;
   outSublen = 0;
   outNewSub.clear();
+  if (outBatch) outBatch->clear();
 
   const ProofInProgress& ap = activePip();
   const auto& repInfo = db_.stmtMatchInfo()[static_cast<std::size_t>(repStatemNum)];
@@ -2753,6 +2776,45 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
   const long plen = static_cast<long>(ap.proof.size());
   if (!isMinimizeWorker_) ensurePipIndex();
   const PipIndex& idx = *pipIdx_;
+  if (outBatch && (allowGrowthFlag || isMinimizeWorker_ || !idx.dummySteps.empty())) {
+    outBatch = nullptr;
+  }
+  bool canBatch = false;
+  struct WatchAnc {
+    long step;
+    long lo;
+  };
+  std::vector<WatchAnc> watchAnc;
+  long maxAllowedStep = plen - 1;
+  if (outBatch) {
+    canBatch = true;
+    const std::size_t numDecl = static_cast<std::size_t>(db_.numMathTokens);
+    const uint8_t* isVar = db_.tokenIsVar.data();
+    for (StmtId hStmt : replReqHyps) {
+      if (hStmt < 1 || hStmt > db_.numStatements) {
+        canBatch = false;
+        break;
+      }
+      if (db_.statements[static_cast<std::size_t>(hStmt)].type != kStmtE) continue;
+      const auto hMath = db_.mathSpan(hStmt);
+      if (hMath.empty() || hMath[0] < 0 || static_cast<std::size_t>(hMath[0]) >= numDecl ||
+          isVar[static_cast<std::size_t>(hMath[0])] != 0 || db_.isFloatTypecode(hMath[0])) {
+        canBatch = false;
+        break;
+      }
+    }
+  }
+  auto popWatchAnc = [&](long curStep) {
+    while (!watchAnc.empty() && curStep < watchAnc.back().lo) {
+      watchAnc.pop_back();
+    }
+  };
+  auto pushWatchAnc = [&](long curStep, long curSublen) {
+    popWatchAnc(curStep);
+    if (watchAnc.empty() || watchAnc.back().step != curStep) {
+      watchAnc.push_back({curStep, curStep - curSublen + 1});
+    }
+  };
   const std::size_t numUnique = idx.uniqueRepStep.size();
   if (stmtMatchStamp_.size() < numUnique) {
     stmtMatchStamp_.resize(numUnique, 0);
@@ -2862,22 +2924,40 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
   std::size_t ci = 0, vi = 0;
   long scanStep = plen - 1;
 
-  auto acceptProof = [&](long step, long sublen, ProofString& cand) -> bool {
+  enum class AcceptRes : uint8_t { Reject, StopNow, ContinueBatch };
+  auto acceptProof = [&](long step, long sublen, ProofString& cand,
+                         bool& stepReachedF) -> AcceptRes {
     if (workerNeedsFallback_ || (isMinimizeWorker_ && !io_.printString.empty())) {
-      outStep = step;
-      outSublen = sublen;
-      outNewSub.clear();
-      return true;
+      if (outBatch) {
+        outBatch->clear();
+      } else {
+        outStep = step;
+        outSublen = sublen;
+        outNewSub.clear();
+      }
+      return AcceptRes::StopNow;
     }
-    if (cand.empty()) return false;
-    if (elementIn(1, std::span<const StmtId>(cand), kProofUnknown) != 0) return false;
-    if (sublen > static_cast<long>(cand.size()) || allowGrowthFlag) {
+    if (!cand.empty() && elementIn(1, std::span<const StmtId>(cand), kProofUnknown) == 0 &&
+        (sublen > static_cast<long>(cand.size()) || allowGrowthFlag)) {
+      if (outBatch) {
+        const long lo = step - sublen + 1;
+        outBatch->push_back(MinimizeEdit{step, lo, std::move(cand)});
+        popWatchAnc(step);
+        if (!canBatch || !watchAnc.empty()) {
+          return AcceptRes::StopNow;
+        }
+        maxAllowedStep = lo - 1;
+        return AcceptRes::ContinueBatch;
+      }
       outStep = step;
       outSublen = sublen;
       outNewSub = std::move(cand);
-      return true;
+      return AcceptRes::StopNow;
     }
-    return false;
+    if (outBatch && (lastTryReachedF_ || !cand.empty())) {
+      stepReachedF = true;
+    }
+    return AcceptRes::Reject;
   };
 
   while (true) {
@@ -2900,6 +2980,11 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
       if (scanStep < 0) break;
       step = scanStep--;
       if (idx.stepHasDummy[static_cast<std::size_t>(step)]) continue;
+    }
+
+    if (outBatch) {
+      if (step > maxAllowedStep) continue;
+      popWatchAnc(step);
     }
 
     const std::size_t uStep = static_cast<std::size_t>(step);
@@ -2959,6 +3044,10 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
           continue;
         }
         if (!ensurePrepared()) {
+          if (outBatch) {
+            outBatch->clear();
+            return false;
+          }
           outStep = step;
           outSublen = sublen;
           return true;
@@ -2972,6 +3061,10 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
           continue;
         }
         if (r0 == 2) {
+          if (outBatch) {
+            canBatch = false;
+            if (!outBatch->empty()) return true;
+          }
           io_.print("Unification timed out.  "
                     "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
           unifier_.unifTrialCount = 1;
@@ -2988,14 +3081,28 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
 
         const bool willRevisit = (idx.prevSameTarget[uStep] >= 0);
         if (!willRevisit) {
+          bool stepReachedF = false;
           char r = 1;
           while (r == 1) {
             (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                       schReqHyps, schEHyps, rsState_, nullptr, newSubProof);
-            if (acceptProof(step, sublen, newSubProof)) return true;
+            if (lastTryHitTimeout_) {
+              canBatch = false;
+              if (outBatch && !outBatch->empty()) return true;
+            }
+            const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+            if (ar == AcceptRes::StopNow) return true;
+            if (ar == AcceptRes::ContinueBatch) {
+              r = 0;
+              break;
+            }
             r = unifier_.unifyH(rsScheme_, target, rsState_, true);
           }
           if (r == 2) {
+            if (outBatch) {
+              canBatch = false;
+              if (!outBatch->empty()) return true;
+            }
             io_.print("Unification timed out.  "
                       "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
             unifier_.unifTrialCount = 1;
@@ -3004,6 +3111,9 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
               outSublen = sublen;
               return true;
             }
+          }
+          if (outBatch && stepReachedF && (outBatch->empty() || outBatch->back().step != step)) {
+            pushWatchAnc(step, sublen);
           }
           continue;
         }
@@ -3023,13 +3133,27 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
             continue;
           }
           stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::Sol0ImpHasMore);
+          bool stepReachedF = false;
           while (r == 1) {
             (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                       schReqHyps, schEHyps, rsState_, nullptr, newSubProof);
-            if (acceptProof(step, sublen, newSubProof)) return true;
+            if (lastTryHitTimeout_) {
+              canBatch = false;
+              if (outBatch && !outBatch->empty()) return true;
+            }
+            const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+            if (ar == AcceptRes::StopNow) return true;
+            if (ar == AcceptRes::ContinueBatch) {
+              r = 0;
+              break;
+            }
             r = unifier_.unifyH(rsScheme_, target, rsState_, true);
           }
           if (r == 2) {
+            if (outBatch) {
+              canBatch = false;
+              if (!outBatch->empty()) return true;
+            }
             io_.print("Unification timed out.  "
                       "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
             unifier_.unifTrialCount = 1;
@@ -3039,6 +3163,9 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
               return true;
             }
           }
+          if (outBatch && stepReachedF && (outBatch->empty() || outBatch->back().step != step)) {
+            pushWatchAnc(step, sublen);
+          }
           continue;
         }
 
@@ -3046,23 +3173,46 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
         stmtMatchSolIdx_[uUid] = entryIdx;
         stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::Sol0HasMore);
 
+        bool stepReachedF = false;
         (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                   schReqHyps, schEHyps, rsState_, &entry, newSubProof);
-        if (acceptProof(step, sublen, newSubProof)) return true;
+        if (lastTryHitTimeout_) {
+          canBatch = false;
+          if (outBatch && !outBatch->empty()) return true;
+        }
+        {
+          const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+          if (ar == AcceptRes::StopNow) return true;
+          if (ar == AcceptRes::ContinueBatch) continue;
+        }
 
         char r = unifier_.unifyH(rsScheme_, target, rsState_, true);
         if (r == 0) {
           stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::Sol0Exhausted);
+          if (outBatch && stepReachedF) pushWatchAnc(step, sublen);
           continue;
         }
         stmtMatchVal_[uUid] = static_cast<uint8_t>(UidState::Sol0HasMore);
         while (r == 1) {
           (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                     schReqHyps, schEHyps, rsState_, nullptr, newSubProof);
-          if (acceptProof(step, sublen, newSubProof)) return true;
+          if (lastTryHitTimeout_) {
+            canBatch = false;
+            if (outBatch && !outBatch->empty()) return true;
+          }
+          const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+          if (ar == AcceptRes::StopNow) return true;
+          if (ar == AcceptRes::ContinueBatch) {
+            r = 0;
+            break;
+          }
           r = unifier_.unifyH(rsScheme_, target, rsState_, true);
         }
         if (r == 2) {
+          if (outBatch) {
+            canBatch = false;
+            if (!outBatch->empty()) return true;
+          }
           io_.print("Unification timed out.  "
                     "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
           unifier_.unifTrialCount = 1;
@@ -3072,12 +3222,19 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
             return true;
           }
         }
+        if (outBatch && stepReachedF && (outBatch->empty() || outBatch->back().step != step)) {
+          pushWatchAnc(step, sublen);
+        }
         continue;
       }
 
       const UidState st = static_cast<UidState>(stmtMatchVal_[uUid]);
       if (st == UidState::NoMatch || st == UidState::Sol0ImpExhausted) continue;
       if (st == UidState::Sol0Timeout) {
+        if (outBatch) {
+          canBatch = false;
+          if (!outBatch->empty()) return true;
+        }
         io_.print("Unification timed out.  "
                   "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
         unifier_.unifTrialCount = 1;
@@ -3088,12 +3245,24 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
         }
         continue;
       }
+      bool stepReachedF = false;
       if (st != UidState::Sol0ImpHasMore) {
         const Sol0Entry& entry = sol0Pool_[static_cast<std::size_t>(stmtMatchSolIdx_[uUid])];
         (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                   schReqHyps, schEHyps, rsState_, &entry, newSubProof);
-        if (acceptProof(step, sublen, newSubProof)) return true;
-        if (st == UidState::Sol0Exhausted) continue;
+        if (lastTryHitTimeout_) {
+          canBatch = false;
+          if (outBatch && !outBatch->empty()) return true;
+        }
+        {
+          const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+          if (ar == AcceptRes::StopNow) return true;
+          if (ar == AcceptRes::ContinueBatch) continue;
+        }
+        if (st == UidState::Sol0Exhausted) {
+          if (outBatch && stepReachedF) pushWatchAnc(step, sublen);
+          continue;
+        }
       }
 
       unifier_.unifTrialCount = 1;
@@ -3103,11 +3272,24 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
         while (r == 1) {
           (void)tryMinimizeSolution(repStatemNum, step, sublen, prvStatemNum,
                                     schReqHyps, schEHyps, rsState_, nullptr, newSubProof);
-          if (acceptProof(step, sublen, newSubProof)) return true;
+          if (lastTryHitTimeout_) {
+            canBatch = false;
+            if (outBatch && !outBatch->empty()) return true;
+          }
+          const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+          if (ar == AcceptRes::StopNow) return true;
+          if (ar == AcceptRes::ContinueBatch) {
+            r = 0;
+            break;
+          }
           r = unifier_.unifyH(rsScheme_, target, rsState_, true);
         }
       }
       if (r == 2) {
+        if (outBatch) {
+          canBatch = false;
+          if (!outBatch->empty()) return true;
+        }
         io_.print("Unification timed out.  "
                   "Larger SET UNIFICATION_TIMEOUT may improve results.\n");
         unifier_.unifTrialCount = 1;
@@ -3117,9 +3299,13 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
           return true;
         }
       }
+      if (outBatch && stepReachedF && (outBatch->empty() || outBatch->back().step != step)) {
+        pushWatchAnc(step, sublen);
+      }
       continue;
     }
 
+    if (outBatch) canBatch = false;
     const char match = checkStmtMatch(repStatemNum, step);
     if (match == 0) continue;
 
@@ -3130,9 +3316,82 @@ bool ProofAssistant::findMinimizeStep(StmtId repStatemNum, StmtId prvStatemNum,
                                                0,      // improveDepth
                                                2,      // overrideFlag (silent)
                                                true);  // mathboxFlag
-    if (acceptProof(step, sublen, newSubProof)) return true;
+    bool stepReachedF = false;
+    const AcceptRes ar = acceptProof(step, sublen, newSubProof, stepReachedF);
+    if (ar == AcceptRes::StopNow) return true;
+    if (ar == AcceptRes::ContinueBatch) continue;
+    if (outBatch && stepReachedF) pushWatchAnc(step, sublen);
   }
-  return false;
+  return outBatch ? !outBatch->empty() : false;
+}
+
+void ProofAssistant::applyMinimizeBatch(std::vector<MinimizeEdit>& edits) {
+  if (edits.empty()) return;
+  const std::size_t oldPlen = pip.proof.size();
+  struct AssignRange {
+    long start;
+    long len;
+  };
+  std::vector<AssignRange> assignRanges;
+  assignRanges.reserve(edits.size());
+
+  std::size_t readPos = 0;
+  std::size_t writePos = 0;
+  for (std::size_t ri = edits.size(); ri-- > 0;) {
+    MinimizeEdit& e = edits[ri];
+    const std::size_t uStep = static_cast<std::size_t>(e.step);
+    const std::size_t uLo = static_cast<std::size_t>(e.lo);
+    if (pip.proof[uStep] == kProofUnknown) io_.bug(1831);
+    const std::size_t newLen = e.newSub.size();
+    if (writePos != readPos && uLo > readPos) {
+      for (std::size_t p = readPos; p < uLo; ++p) {
+        const std::size_t wp = writePos + (p - readPos);
+        pip.proof[wp] = pip.proof[p];
+        pip.target[wp] = std::move(pip.target[p]);
+        pip.source[wp] = std::move(pip.source[p]);
+        pip.user[wp] = std::move(pip.user[p]);
+      }
+    }
+    writePos += (uLo - readPos);
+    MathString savedTarget = std::move(pip.target[uStep]);
+    MathString savedUser = std::move(pip.user[uStep]);
+    const std::size_t insStart = writePos;
+    for (std::size_t j = 0; j < newLen; ++j) {
+      const std::size_t wp = insStart + j;
+      pip.proof[wp] = e.newSub[j];
+      pip.source[wp].clear();
+      if (j + 1 < newLen) {
+        pip.target[wp].clear();
+        pip.user[wp].clear();
+      } else {
+        pip.target[wp] = std::move(savedTarget);
+        pip.user[wp] = std::move(savedUser);
+      }
+    }
+    assignRanges.push_back({static_cast<long>(insStart), static_cast<long>(newLen)});
+    writePos += newLen;
+    readPos = uStep + 1;
+  }
+  if (writePos != readPos && readPos < oldPlen) {
+    for (std::size_t p = readPos; p < oldPlen; ++p) {
+      const std::size_t wp = writePos + (p - readPos);
+      pip.proof[wp] = pip.proof[p];
+      pip.target[wp] = std::move(pip.target[p]);
+      pip.source[wp] = std::move(pip.source[p]);
+      pip.user[wp] = std::move(pip.user[p]);
+    }
+  }
+  writePos += (oldPlen - readPos);
+  pip.proof.resize(writePos);
+  pip.target.resize(writePos);
+  pip.source.resize(writePos);
+  pip.user.resize(writePos);
+  invalidatePipIndex();
+
+  for (const AssignRange& ar : assignRanges) {
+    assignKnownSteps(ar.start, ar.len);
+    if (workerNeedsFallback_) return;
+  }
 }
 
 bool ProofAssistant::screenCandidate(StmtId repStatemNum, StmtId prvStatemNum,
@@ -3160,6 +3419,49 @@ bool ProofAssistant::screenCandidate(StmtId repStatemNum, StmtId prvStatemNum,
   return workerNeedsFallback_ || !io_.printString.empty();
 }
 
+bool ProofAssistant::minimizeProofWithBatch(StmtId repStatemNum,
+                                            StmtId prvStatemNum,
+                                            std::vector<MinimizeEdit>& initialBatch) {
+  if (repStatemNum < 1 || repStatemNum > db_.numStatements) return false;
+  if (initialBatch.empty()) return minimizeProof(repStatemNum, prvStatemNum, false, nullptr);
+  db_.ensureAssertionIndex();
+  const auto& repInfo = db_.stmtMatchInfo()[static_cast<std::size_t>(repStatemNum)];
+  if (repInfo.minLen == 0 || repInfo.lacksDummyMap) return false;
+
+  applyMinimizeBatch(initialBatch);
+  if (workerNeedsFallback_) return false;
+  bool changed = true;
+  std::vector<MinimizeEdit> batch;
+  while (true) {
+    ensurePipIndex();
+    if (pipIdx_->dummySteps.empty()) {
+      if (!findMinimizeBatch(repStatemNum, prvStatemNum, batch)) {
+        if (workerNeedsFallback_) return false;
+        break;
+      }
+      if (workerNeedsFallback_) return false;
+      applyMinimizeBatch(batch);
+      if (workerNeedsFallback_) return false;
+      continue;
+    }
+    long step = -1, sublen = 0;
+    ProofString newSubProof;
+    if (!findMinimizeStep(repStatemNum, prvStatemNum, false, step, sublen, newSubProof)) {
+      if (workerNeedsFallback_) return false;
+      break;
+    }
+    if (workerNeedsFallback_) return false;
+    const std::size_t uStep = static_cast<std::size_t>(step);
+    if (pip.proof[uStep] == kProofUnknown) io_.bug(1831);
+    else deleteSubProof(step);
+    const long insertStep = step - sublen + 1;
+    addSubProof(newSubProof, insertStep);
+    assignKnownSteps(insertStep, static_cast<long>(newSubProof.size()));
+    if (workerNeedsFallback_) return false;
+  }
+  return changed;
+}
+
 bool ProofAssistant::minimizeProof(StmtId repStatemNum,
                                    StmtId prvStatemNum,
                                    bool allowGrowthFlag,
@@ -3172,6 +3474,7 @@ bool ProofAssistant::minimizeProof(StmtId repStatemNum,
   const std::size_t startingPlen = allowGrowthFlag ? pip.proof.size() : 0;
   bool changed = false;
   bool usedFirstHit = false;
+  std::vector<MinimizeEdit> batch;
 
   while (true) {
     const std::size_t plen = pip.proof.size();
@@ -3183,6 +3486,22 @@ bool ProofAssistant::minimizeProof(StmtId repStatemNum,
       sublen = firstHit->sublen;
       newSubProof = std::move(firstHit->newSub);
       firstHit->clear();
+    } else if (!allowGrowthFlag) {
+      ensurePipIndex();
+      if (pipIdx_->dummySteps.empty()) {
+        if (!findMinimizeBatch(repStatemNum, prvStatemNum, batch)) {
+          if (workerNeedsFallback_) return false;
+          break;
+        }
+        if (workerNeedsFallback_) return false;
+        applyMinimizeBatch(batch);
+        if (workerNeedsFallback_) return false;
+        changed = true;
+        continue;
+      }
+      if (!findMinimizeStep(repStatemNum, prvStatemNum, false, step, sublen, newSubProof)) {
+        break;
+      }
     } else if (!findMinimizeStep(repStatemNum, prvStatemNum, allowGrowthFlag,
                                  step, sublen, newSubProof)) {
       break;

@@ -5,8 +5,7 @@ import (
 	"strings"
 )
 
-// SquishProof compresses repeated subproofs using local label references.
-func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
+func squishProofSlow(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
 	newProof := slices.Clone(proof)
 	dummyProof := slices.Clone(proof)
 	dummyStep := 0
@@ -72,6 +71,178 @@ func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
 		dummyStep++
 	}
 	return newProof
+}
+
+func squishHashMix(h, v uint64) uint64 {
+	h ^= v + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return h
+}
+
+// SquishProof compresses repeated subproofs using local label references in O(N) time.
+func SquishProof(db *Database, proof []StmtId, ioCtx *ConsoleIO) ProofString {
+	n := len(proof)
+	if n <= 1 {
+		return slices.Clone(proof)
+	}
+
+	// Pass 1: single O(N) bottom-up RPN tree + exact hash-consing.
+	stack := make([]int32, 0, min(n, 4096))
+	childOff := make([]int32, n)
+	childCnt := make([]int32, n)
+	childPool := make([]int32, 0, n)
+	canonId := make([]int32, n)
+
+	htCap := 64
+	for htCap < n*2 {
+		htCap <<= 1
+	}
+	ht := make([]int32, htCap)
+	for i := range ht {
+		ht[i] = -1
+	}
+	htMask := uint64(htCap - 1)
+
+	canonTok := make([]StmtId, 0, n)
+	canonKeyOff := make([]int32, 0, n)
+	canonKeyLen := make([]int32, 0, n)
+	canonKeyPool := make([]int32, 0, n)
+	canonHash := make([]uint64, 0, n)
+	var keyTmp []int32
+
+	for i := 0; i < n; i++ {
+		tok := proof[i]
+		if tok <= -1000 {
+			return squishProofSlow(db, proof, ioCtx)
+		}
+		nHyps := 0
+		if tok > 0 {
+			t := db.Statements[tok].Type
+			if t == StmtA || t == StmtP {
+				nHyps = len(db.ReqHypSpan(tok))
+			}
+		}
+		if nHyps > len(stack) {
+			return squishProofSlow(db, proof, ioCtx)
+		}
+
+		childCnt[i] = int32(nHyps)
+		h := squishHashMix(0x243f6a8885a308d3, uint64(int64(tok)))
+		if cap(keyTmp) < nHyps {
+			keyTmp = make([]int32, nHyps)
+		} else {
+			keyTmp = keyTmp[:nHyps]
+		}
+		if nHyps > 0 {
+			childOff[i] = int32(len(childPool))
+			base := len(stack) - nHyps
+			for j := 0; j < nHyps; j++ {
+				ch := stack[base+j]
+				childPool = append(childPool, ch)
+				cid := canonId[ch]
+				keyTmp[j] = cid
+				h = squishHashMix(h, uint64(uint32(cid)))
+			}
+			stack = stack[:base]
+		}
+
+		found := int32(-1)
+		slot := h & htMask
+		for ht[slot] >= 0 {
+			id := ht[slot]
+			if canonHash[id] == h && canonTok[id] == tok && int(canonKeyLen[id]) == nHyps {
+				eq := true
+				koff := int(canonKeyOff[id])
+				for j := 0; j < nHyps; j++ {
+					if canonKeyPool[koff+j] != keyTmp[j] {
+						eq = false
+						break
+					}
+				}
+				if eq {
+					found = id
+					break
+				}
+			}
+			slot = (slot + 1) & htMask
+		}
+
+		if found < 0 {
+			if (len(canonTok)+1)*2 >= htCap {
+				htCap <<= 1
+				htMask = uint64(htCap - 1)
+				ht = make([]int32, htCap)
+				for k := range ht {
+					ht[k] = -1
+				}
+				for id := range canonTok {
+					ns := canonHash[id] & htMask
+					for ht[ns] >= 0 {
+						ns = (ns + 1) & htMask
+					}
+					ht[ns] = int32(id)
+				}
+				slot = h & htMask
+				for ht[slot] >= 0 {
+					slot = (slot + 1) & htMask
+				}
+			}
+			found = int32(len(canonTok))
+			canonTok = append(canonTok, tok)
+			canonKeyOff = append(canonKeyOff, int32(len(canonKeyPool)))
+			canonKeyLen = append(canonKeyLen, int32(nHyps))
+			if nHyps > 0 {
+				canonKeyPool = append(canonKeyPool, keyTmp...)
+			}
+			canonHash = append(canonHash, h)
+			ht[slot] = found
+		}
+		canonId[i] = found
+		stack = append(stack, int32(i))
+	}
+
+	// Pass 2: iterative explicit-stack left-to-right DFS emission.
+	firstOutPos := make([]int32, len(canonTok))
+	for i := range firstOutPos {
+		firstOutPos[i] = -1
+	}
+	out := make(ProofString, 0, n)
+	type dfsFrame struct {
+		node      int32
+		nextChild int32
+	}
+	dfs := make([]dfsFrame, 0, min(n, 4096))
+
+	for _, root := range stack {
+		dfs = append(dfs, dfsFrame{node: root, nextChild: 0})
+		for len(dfs) > 0 {
+			f := &dfs[len(dfs)-1]
+			u := int(f.node)
+			nHyps := int(childCnt[u])
+			if f.nextChild == 0 && nHyps > 0 {
+				if prev := firstOutPos[canonId[u]]; prev >= 0 {
+					out = append(out, -1000-StmtId(prev))
+					dfs = dfs[:len(dfs)-1]
+					continue
+				}
+			}
+			if int(f.nextChild) < nHyps {
+				child := childPool[int(childOff[u])+int(f.nextChild)]
+				f.nextChild++
+				dfs = append(dfs, dfsFrame{node: child, nextChild: 0})
+				continue
+			}
+			outPos := int32(len(out))
+			out = append(out, proof[u])
+			if nHyps > 0 {
+				firstOutPos[canonId[u]] = outPos
+			}
+			dfs = dfs[:len(dfs)-1]
+		}
+	}
+	return out
 }
 
 // UnsquishProof expands local label references back to full RPN form.
